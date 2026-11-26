@@ -390,6 +390,29 @@ BEGIN
 END
 $$;
 
+-- An INSERT that already carries the merge pointer is accepted and stored.
+INSERT INTO designer (name) VALUES ('Insert Parent');
+INSERT INTO designer (name, merged_into_id)
+  SELECT 'Insert Child', id FROM designer WHERE name = 'Insert Parent';
+
+DO $$
+DECLARE
+  merged boolean;
+BEGIN
+  SELECT d.merged_into_id = p.id INTO merged
+    FROM designer d, designer p
+   WHERE d.name = 'Insert Child' AND p.name = 'Insert Parent';
+  IF merged IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'an INSERT carrying merged_into_id did not record the merge';
+  END IF;
+END
+$$;
+
+-- From here the merge rule is pinned to the trigger: a refused Merge must
+-- report no constraint name (GET STACKED DIAGNOSTICS gives '' for it), which is
+-- how the trigger's own RAISE reports, while a CHECK names itself. A self-merge
+-- would otherwise also trip designer_not_merged_into_itself.
+
 -- A two-record cycle is refused.
 INSERT INTO designer (name) VALUES ('Two A'), ('Two B');
 
@@ -398,6 +421,8 @@ UPDATE designer AS a SET merged_into_id = b.id
  WHERE a.name = 'Two A' AND b.name = 'Two B';
 
 DO $$
+DECLARE
+  came_from text;
 BEGIN
   BEGIN
     UPDATE designer AS b SET merged_into_id = a.id
@@ -405,8 +430,11 @@ BEGIN
      WHERE b.name = 'Two B' AND a.name = 'Two A';
     RAISE EXCEPTION 'a two-record merge cycle was accepted';
   EXCEPTION WHEN check_violation THEN
-    NULL;
+    GET STACKED DIAGNOSTICS came_from = CONSTRAINT_NAME;
   END;
+  IF came_from IS DISTINCT FROM '' THEN
+    RAISE EXCEPTION 'the two-record cycle was refused by %, not by the merge trigger', came_from;
+  END IF;
 END
 $$;
 
@@ -421,6 +449,8 @@ UPDATE designer AS b SET merged_into_id = c.id
  WHERE b.name = 'Three B' AND c.name = 'Three C';
 
 DO $$
+DECLARE
+  came_from text;
 BEGIN
   BEGIN
     UPDATE designer AS c SET merged_into_id = a.id
@@ -428,8 +458,11 @@ BEGIN
      WHERE c.name = 'Three C' AND a.name = 'Three A';
     RAISE EXCEPTION 'a three-record merge cycle was accepted';
   EXCEPTION WHEN check_violation THEN
-    NULL;
+    GET STACKED DIAGNOSTICS came_from = CONSTRAINT_NAME;
   END;
+  IF came_from IS DISTINCT FROM '' THEN
+    RAISE EXCEPTION 'the three-record cycle was refused by %, not by the merge trigger', came_from;
+  END IF;
 END
 $$;
 
@@ -437,13 +470,18 @@ $$;
 INSERT INTO designer (name) VALUES ('Self Merge');
 
 DO $$
+DECLARE
+  came_from text;
 BEGIN
   BEGIN
     UPDATE designer SET merged_into_id = id WHERE name = 'Self Merge';
     RAISE EXCEPTION 'a self-merge was accepted';
   EXCEPTION WHEN check_violation THEN
-    NULL;
+    GET STACKED DIAGNOSTICS came_from = CONSTRAINT_NAME;
   END;
+  IF came_from IS DISTINCT FROM '' THEN
+    RAISE EXCEPTION 'the self-merge was refused by %, not by the merge trigger', came_from;
+  END IF;
 END
 $$;
 
@@ -453,6 +491,46 @@ $$;
 -- designers in single statements leaves no link or merge pointer behind.
 DELETE FROM designer_source_link;
 DELETE FROM designer;
+
+-- Moving a Designer's only Source Link to another Designer is refused by the
+-- deferred check too, so a Source Link cannot be taken away from its Designer.
+-- The two Designers are linked to different Sources, so the move collides with
+-- no key. The deferred events of their inserts are run first, so only the move
+-- is pending when the check runs, and the move can only be refused by
+-- designer_source_link_required_after_link.
+DO $$
+DECLARE
+  came_from text;
+BEGIN
+  INSERT INTO designer (name) VALUES ('Moved From'), ('Moved To');
+  INSERT INTO designer_source_link (designer_id, source_id, name)
+    SELECT d.id, s.id, d.name
+      FROM designer d, source s
+     WHERE d.name = 'Moved From' AND s.name = 'firstview'
+    UNION ALL
+    SELECT d.id, s.id, d.name
+      FROM designer d, source s
+     WHERE d.name = 'Moved To' AND s.name = 'vogue';
+  SET CONSTRAINTS ALL IMMEDIATE;
+  SET CONSTRAINTS ALL DEFERRED;
+
+  BEGIN
+    UPDATE designer_source_link
+       SET designer_id = (SELECT id FROM designer WHERE name = 'Moved To')
+     WHERE designer_id = (SELECT id FROM designer WHERE name = 'Moved From');
+    SET CONSTRAINTS ALL IMMEDIATE;
+    RAISE EXCEPTION 'moving a designer''s only source link away was accepted';
+  EXCEPTION WHEN check_violation THEN
+    GET STACKED DIAGNOSTICS came_from = CONSTRAINT_NAME;
+  END;
+
+  IF came_from IS DISTINCT FROM '' THEN
+    RAISE EXCEPTION 'the moved source link was refused by %, not by a source-link trigger',
+      came_from;
+  END IF;
+  SET CONSTRAINTS ALL DEFERRED;
+END
+$$;
 
 -- A designer without any Source Link is refused when the deferred check runs.
 INSERT INTO designer (name) VALUES ('Unlinked');
