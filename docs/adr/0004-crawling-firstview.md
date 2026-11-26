@@ -1,0 +1,3 @@
+# Crawling firstVIEW: permission over robots.txt, speed, browser User-Agent
+
+firstVIEW's `robots.txt` disallows every crawler except search engines. The Operator has firstVIEW's permission to crawl it, so the Worker does not obey that `robots.txt`; do not "fix" this. The permission sets no conditions, and the Operator knows firstVIEW's servers have plenty of headroom. So the Worker crawls as fast as is reasonable: up to 8 concurrent requests by default (configurable) and no fixed rate. It backs off when the Source pushes back (429, 5xx, timeouts), honours `Retry-After`, and halves its concurrency before ramping back up. At the Operator's request it sends a common browser User-Agent and does not name the project.

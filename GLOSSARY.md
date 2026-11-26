@@ -1,0 +1,79 @@
+# Runway
+
+A catalogue of runway photography that fashion designers browse for inspiration, and the Workers that fill it from Sources such as firstVIEW. The catalogue does not depend on any one Source.
+
+## Language
+
+### Catalogue
+
+**Designer**:
+A fashion house or label that presents Collections, as named by a Source.
+_Avoid_: brand, house, label (as the term)
+
+**Collection**:
+One Designer's presentation for one Season, Category and Gender. Those four make it unique; City is optional.
+_Avoid_: show, line, firstVIEW "collection" (that is an Image Collection)
+
+**Season**:
+A year together with one of Spring / Summer, Prefall, Fall / Winter or Cruise.
+_Avoid_: period, drop
+
+**Category**:
+The market a Collection belongs to: Ready-to-Wear, Haute Couture, Swim or Bridal.
+_Avoid_: line, segment
+
+**Gender**:
+The Women's or Men's side a Collection is presented for.
+_Avoid_: sex, department
+
+**City**:
+Where a Collection was presented, when a Source says so.
+_Avoid_: location, place, fashion week
+
+**Image Collection**:
+One Source's set of Images of one Collection, of a single kind: runway, details, atmosphere, backstage or lookbook. A Collection can have several.
+_Avoid_: gallery, album, set, shoot
+
+**Image**:
+One photograph in an Image Collection, at a position within it.
+_Avoid_: photo, picture, look
+
+**Rendition**:
+One stored size of an Image: the full image, or the thumbnail we make from it.
+_Avoid_: variant, size, version
+
+### Sources
+
+**Source**:
+A website or archive that Images and their metadata come from, such as firstVIEW.
+_Avoid_: target, provider, site
+
+**Source Link**:
+The tie between a catalogue record and one Source, holding that Source's own id and URL for it. Designers and Collections can have several; Image Collections and Images have exactly one.
+_Avoid_: external id, reference, mapping
+
+**Merge**:
+Folding one Designer or Collection into another that stands for the same thing. The merged record keeps its Source Links and points to the one it was merged into.
+_Avoid_: dedupe, combine, alias
+
+### Crawling
+
+**Worker**:
+The long-running process that crawls Sources and stores what it finds in the catalogue.
+_Avoid_: scraper, bot, spider
+
+**Discovery**:
+The phase of a crawl that walks a Source's listings to learn which Image Collections exist and their metadata.
+_Avoid_: indexing, listing scan
+
+**Fetch**:
+The phase of a crawl that downloads an Image Collection's Images and stores their Renditions.
+_Avoid_: download job, scrape
+
+**Crawl Order**:
+The order in which Fetch takes Image Collections: oldest Season first, or random from a fixed seed.
+_Avoid_: priority, sort
+
+**Storage Budget**:
+The most bytes of Renditions the catalogue may hold; unset means no limit.
+_Avoid_: quota, cap, limit
