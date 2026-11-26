@@ -4,14 +4,15 @@ Observed by fetching https://www.firstview.com on 2026-11-26. firstVIEW has no A
 
 ## Scale
 
-- firstVIEW says its archive holds "more than eight million photographs", with runway photography since 1989 (https://www.firstview.com/).
+- firstVIEW says its archive holds "more than eight million photographs" (https://www.firstview.com/).
+- Its runway photography starts in 1989. The homepage does not say so; the listing does: `filter_year` runs 1989–2027, and the last Women's page holds Spring / Summer 1989.
 - Women's listing: 49,249 Image Collections on 2,463 pages of 20 (`collection_results.php?s_g=Women&b=date&clear=1` reports `49249 results - 2463 page(s)`). Men's listing: 6,696 on 335 pages (`s_g=Men`). Together: about 56,000 Image Collections on 2,798 pages.
 - A full image is about 245 KB and firstVIEW's thumbnail about 77 KB (`Content-Length` of `/files/58096/9234467-6ac40651e6d08.jpg` and its `thumb_` version). Full images alone: about 2 TB for the whole archive. Adding our own thumbnails, at about the size of firstVIEW's, brings it to about 2.5 TB.
 
 ## Listings (Discovery)
 
 - `collection_results.php?page=P&filter_year=&filter_season=&s_t=&s_p=&s_g=Women&s_n=&l=`, with `s_g` either `Women` or `Men`. `P` runs from 0 to the page count minus 1: page 0 is the first page, so a walk that starts at 1 misses 20 rows. `<div id="cd_results">49249 results - 2463 page(s)</div>` gives the totals.
-- Order: newest Season first, then Designer name A–Z within a Season. The last pages are less strict and mix 1989 to 1994. A new Image Collection lands inside its Season's block, not on page 0. firstVIEW also adds Image Collections to old Seasons: id 54773 is Chloe, Fall / Winter 1995. Adding or removing a row shifts every row after it by one, so a walk can see a row twice or miss one.
+- Order: newest Season first, then Designer name A–Z within a Season. The last pages are less strict and mix 1989 to 1995: pages 2460–2462 hold Seasons from Spring / Summer 1989 to Fall / Winter 1995. A new Image Collection lands inside its Season's block, not on page 0. firstVIEW also adds Image Collections to old Seasons: id 54773 is Chloe, Fall / Winter 1995. Adding or removing a row shifts every row after it by one, so a walk can see a row twice or miss one.
 - Each row is a title and an info paragraph:
   ```html
   <h3 class="collectTitle"><a href="collection_images.php?id=57820" title="57820"><strong>Andrea Lalanza</strong> - <span class="seasonX">Spring / Summer 2027</span> - <span class="gender">Women</span></a></h3>
@@ -36,7 +37,7 @@ Observed by fetching https://www.firstview.com on 2026-11-26. firstVIEW has no A
 ## Designers
 
 - `alpha_list.php?type=designer&deslist=1&l=C` lists the Designers whose names start with `C` (610), each as `<a href="collection_designer.php?s_d=6266" …>Chanel</a>`. `s_d` is firstVIEW's Designer id. `l` runs from `A` to `Z`, and `l=A` also holds the names that start with a digit or a symbol. The 26 letters list 8,688 Designers.
-- 21 names have two `s_d` each. `Chloe` is both 284 and 8068, and both have Spring / Summer 2027 Image Collections.
+- 21 names have two `s_d` each. `Chloe` is both 284 and 8068, and each has a Spring / Summer 2027 Image Collection.
 - `collection_designer.php?s_d=N&page=P` lists one Designer's Image Collections of both Genders, 20 per page, `P` from 0. It takes the same filter parameters and shows the same rows as the listing. Chanel (`s_d=6266`) reports `285 results - 15 page(s)`: pages 0–14, with 5 rows on the last.
 - No listing row and no Image Collection page carries `s_d`. Only these two pages do.
 
