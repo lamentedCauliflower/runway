@@ -548,7 +548,9 @@ END
 $$;
 
 -- The same designer, given a Source Link before the check runs, passes: the
--- rule is deferred, so the designer and its link may arrive in either order.
+-- rule is deferred, so the check reads the state at commit and the link may
+-- arrive later in the same transaction. The reverse order is impossible, since
+-- the link's foreign key needs its Designer first.
 INSERT INTO designer_source_link (designer_id, source_id, name)
   SELECT d.id, s.id, d.name
     FROM designer d, source s
