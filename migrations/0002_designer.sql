@@ -55,13 +55,31 @@
 --                               Designer has at most one link per Source.
 --   Join dependencies
 --     The attributes are {designer_id, source_id, name} and the only candidate
---     key is {designer_id, source_id}. The binary JD
---     *[{designer_id, name}][{source_id, name}] would say the name depends on
---     the Designer alone or on the Source alone; it does not hold, because the
---     name depends on the whole key, the pair. Its components share only
---     {name}, which is not a key, so no key implies it. Every other nontrivial
---     binary JD has a component containing the key and is implied by it. So no
---     nontrivial JD holds that a key does not imply.
+--     key is {designer_id, source_id}. A nontrivial binary JD splits them into
+--     two proper non-empty subsets whose union is all three, so there are six.
+--     Each puts at most one attribute in X ∩ Y, since two subsets of at most
+--     two attributes that union to three share at most one; a binary JD follows
+--     from a set of FDs only when X ∩ Y contains a candidate key (0001), and
+--     every candidate key holds two attributes, so no key implies any of the
+--     six and each must be shown not to hold. Write D, S and N for the three
+--     attributes:
+--       *[DS][N]     two Designers on one Source with different names: π_DS ×
+--                    π_N has 4 rows for the 2.
+--       *[DS][DN]    one Designer on two Sources with different names: the join
+--                    on D gives it each name under both Sources, 4 rows for 2.
+--       *[DS][SN]    two Designers on one Source with different names: the join
+--                    on S gives each Designer both names, 4 rows for the 2.
+--       *[DN][SN]    two Designers on different Sources whose links carry the
+--                    same name: the join on N crosses them, 4 rows for the 2.
+--       *[D][SN]     two Designers on one Source with different names: π_D ×
+--                    π_SN has 4 rows for the 2.
+--       *[S][DN]     one Designer on two Sources with different names: π_S ×
+--                    π_DN has 4 rows for the 2.
+--     Three two-row instances refute all six, and they show that the name
+--     depends on the whole key, the pair, and not on either part alone. A
+--     ternary JD *[D][S][N] implies *[D][SN], so the six cover every
+--     nontrivial JD: none holds, so no nontrivial JD holds that a key does not
+--     imply.
 --   Rules
 --     designer_id references designer.id and source_id references source.id,
 --     both ON DELETE RESTRICT.
@@ -79,12 +97,25 @@
 --                               Source.
 --   Join dependencies
 --     The attributes are {designer_id, source_id, ref}, with {designer_id,
---     source_id} and {source_id, ref} both candidate keys. Every nontrivial
---     binary JD has a component containing one of them, so a key implies it:
---     *[{designer_id, source_id}][{designer_id, ref}] and
---     *[{designer_id, source_id}][{source_id, ref}] by the first key, and
---     *[{designer_id, ref}][{source_id, ref}] by the second. So no nontrivial
---     JD holds that a key does not imply.
+--     source_id} and {source_id, ref} both candidate keys. The six nontrivial
+--     binary JDs are the six of designer_source_link with ref in place of name,
+--     and each again puts at most one attribute in X ∩ Y, so no candidate key
+--     lies there and no key implies any of them. With D, S and R for the three
+--     attributes:
+--       *[DS][R]     one Designer with a Source id under two Sources: π_DS ×
+--                    π_R has 4 rows for the 2.
+--       *[DS][DR]    that Designer: the join on D gives it each id under both
+--                    Sources, 4 rows for the 2.
+--       *[DS][SR]    two Designers with different Source ids under one Source:
+--                    the join on S gives each Designer both ids, 4 rows for 2.
+--       *[DR][SR]    two Designers with the same Source id under different
+--                    Sources: the join on R crosses them, 4 rows for the 2.
+--       *[D][SR]     those two rows: π_D × π_SR has 4 rows for the 2.
+--       *[S][DR]     one Designer with a Source id under two Sources: π_S ×
+--                    π_DR has 4 rows for the 2.
+--     Three two-row instances refute all six, so the Source's id is a fact
+--     about the Source Link, unique within its Source, and no nontrivial JD
+--     holds that a key does not imply.
 --   Rules
 --     (designer_id, source_id) references designer_source_link, ON DELETE
 --     CASCADE, so a Source id exists only beside its Source Link.
@@ -93,9 +124,17 @@
 --   Same shape as designer_source_ref with url http_url in place of ref:
 --   domains designer_id, source_id and url; candidate keys {designer_id,
 --   source_id} PRIMARY KEY (designer_source_url_pkey) and {source_id, url}
---   UNIQUE (designer_source_url_source_url_key); the same JD argument holds.
---   The composite foreign key to designer_source_link is likewise ON DELETE
---   CASCADE.
+--   UNIQUE (designer_source_url_source_url_key). The composite foreign key to
+--   designer_source_link is likewise ON DELETE CASCADE.
+--   Join dependencies
+--     The six nontrivial binary JDs of designer_source_ref, with url for ref,
+--     and the same three witnesses with a URL where the ref was:
+--     *[DS][U], *[DS][DU] and *[S][DU] on one Designer with a URL under two
+--     Sources; *[DS][SU] on two Designers with different URLs under one Source;
+--     *[DU][SU] and *[D][SU] on two Designers with the same URL under different
+--     Sources. As there, no candidate key lies in X ∩ Y, so no key implies any
+--     of the six, and none holds: no nontrivial JD holds that a key does not
+--     imply.
 --
 -- ref and url are independent optional facts, each in its own table, so a
 -- Source Link may have one, both or neither and no table needs a null.
@@ -231,9 +270,10 @@ CREATE TRIGGER designer_refuse_merge_cycle
   BEFORE INSERT OR UPDATE OF merged_into_id ON designer
   FOR EACH ROW EXECUTE FUNCTION refuse_merge_cycle();
 
--- A Designer row is checked when it is inserted; a Source Link row when it is
--- deleted or moved away. The check reads the current state, so it passes
--- whether the Designer or its link arrives first.
+-- A Designer row is checked when it is inserted, a Source Link row when it is
+-- deleted or moved away from its Designer. The check reads the state at commit,
+-- so the order within the transaction does not matter: a Designer written
+-- before its link still passes.
 CREATE FUNCTION designer_source_link_required() RETURNS trigger
   LANGUAGE plpgsql
 AS $$
