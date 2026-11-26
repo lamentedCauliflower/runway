@@ -19,10 +19,14 @@
 --     {id}    PRIMARY KEY (source_pkey)
 --     {name}  UNIQUE (source_name_key)
 --   Join dependencies
---     The table has two attributes and both are candidate keys, so every
---     nontrivial join dependency is implied by one of them: the only ones that
---     hold are {id} and {name} alone, and the trivial {id, name}. The table is
---     in BCNF and 5NF.
+--     The attributes are {id, name}, so a nontrivial join dependency splits
+--     them into two non-empty proper subsets, and the only candidate is
+--     *[{id}][{name}]. No key implies it: a binary JD follows from a set of
+--     FDs only when the two components share an attribute that determines one
+--     of them, and these share none. Nor does it hold: it holds only when the
+--     table equals the cross product of its two columns, which has 4 rows for
+--     two Sources. So no nontrivial JD holds, and the table is in BCNF and
+--     5NF.
 --
 -- Every later migration states the same three things, candidate keys, column
 -- domains and the join dependencies checked, in its header.
