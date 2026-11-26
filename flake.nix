@@ -1,0 +1,39 @@
+{
+  description = "Runway: the catalogue's Postgres schema as sqlx migrations, and its test harness";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+  outputs =
+    { self, nixpkgs }:
+    let
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
+      forEachSystem = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system} system);
+    in
+    {
+      packages = forEachSystem (
+        pkgs: _system: rec {
+          schema-test = pkgs.writeShellApplication {
+            name = "schema-test";
+            runtimeInputs = [ pkgs.sqlx-cli ];
+            text = ''
+              export RUNWAY_MIGRATIONS="${./migrations}"
+              export RUNWAY_TESTS="${./tests}"
+            '' + builtins.readFile ./scripts/schema-test.sh;
+          };
+          default = schema-test;
+        }
+      );
+
+      apps = forEachSystem (
+        _pkgs: system: {
+          default = {
+            type = "app";
+            program = "${self.packages.${system}.default}/bin/schema-test";
+          };
+        }
+      );
+    };
+}

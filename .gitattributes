@@ -1,0 +1,2 @@
+# sqlx records a checksum of each migration file, and CRLF would change it.
+*.sql text eol=lf
