@@ -449,9 +449,8 @@ $$;
 
 -- The "at least one Source Link" checks, on rows of their own. Delete the
 -- designers above first: they deliberately have no link, and the deferred
--- check fires for every pending designer. Unmerge first, because a merge
--- pointer holds a foreign key to its survivor.
-UPDATE designer SET merged_into_id = NULL;
+-- check fires for every pending designer. Deleting both the links and the
+-- designers in single statements leaves no link or merge pointer behind.
 DELETE FROM designer_source_link;
 DELETE FROM designer;
 
