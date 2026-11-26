@@ -24,7 +24,7 @@ Observed by fetching https://www.firstview.com on 2026-11-26. firstVIEW has no A
   - `place` was empty in 284 rows.
   - `nature` was empty in 15, all of them Bridal Collection. Across all 1,417 Women's Bridal Collection rows, `nature` is `Ready-to-Wear` in 1,245 and empty in 172.
   - Type `Street Style` appeared in 57 rows, though `s_t` has no value for it.
-  - `seasonX` held only a year (` 2004`) in 27 rows, 21 of them Bridal Collection and 6 Runway Collection (Victoria's Secret ` 2011`, several Designers ` 2004`). Across all Women's Bridal Collection rows it is 184 of 1,417. The glossary's Season needs one of the four terms, so these rows have no Season yet: see Open questions.
+  - `seasonX` held only a year (` 2004`) in 27 rows, 21 of them Bridal Collection and 6 Runway Collection (Victoria's Secret ` 2011`, several Designers ` 2004`). Across all Women's Bridal Collection rows it is 184 of 1,417. Each becomes a Season of the year alone, apart from that year's four terms (decided on ferro/runway#13).
 - Filters, all as query parameters:
   - `filter_year`: 1989–2027.
   - `filter_season`: `2` Spring / Summer, `5` Prefall, `1` Fall / Winter, `3` Cruise.
@@ -66,14 +66,11 @@ New Image Collections land inside the listing, in any Season, so a later walk fi
 | `nature` Ready-to-Wear / Haute Couture / Swim, when `type` is not Bridal Collection | Category |
 | `gender` Women / Men | Gender |
 | `seasonX`: year + Spring / Summer, Prefall, Fall / Winter or Cruise | Season |
+| `seasonX`: a year alone (` 2004`) | Season of the year alone, never a guessed term |
 | `place`, when not empty | City; none when empty |
 | image id + full image URL (Image Collection page) | Image, Source Link id and URL |
 
 `type` decides Category before `nature` does. A Bridal Collection row says `nature` Ready-to-Wear or nothing, and its Category is Bridal either way. That keeps one Bridal presentation in one Collection, apart from the Designer's Ready-to-Wear Collection of the same Season.
-
-## Open questions
-
-- A `seasonX` with only a year (` 2004`) fits no Season in the glossary. The Operator decides how the catalogue holds it, on ferro/runway#13.
 
 ## Out of scope
 

@@ -15,7 +15,7 @@ One Designer's presentation for one Season, Category and Gender. Those four make
 _Avoid_: show, line, firstVIEW "collection" (that is an Image Collection)
 
 **Season**:
-A year together with one of Spring / Summer, Prefall, Fall / Winter or Cruise.
+A year together with one of Spring / Summer, Prefall, Fall / Winter or Cruise, or the year alone when the Source gives no term. A year alone is a Season of its own, apart from that year's four.
 _Avoid_: period, drop
 
 **Category**:
