@@ -31,7 +31,11 @@ fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 cleanup() {
   docker rm --force "$CONTAINER" >/dev/null 2>&1 || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+command -v docker >/dev/null || fail "docker is not on PATH"
+command -v sqlx >/dev/null || fail "sqlx is not on PATH; run 'nix run .' from the repository root instead"
 
 migration_files=("$MIGRATIONS_DIR"/*.sql)
 [ "${#migration_files[@]}" -gt 0 ] || fail "no migrations in $MIGRATIONS_DIR"
@@ -62,6 +66,7 @@ fi
 
 PORT=$(docker port "$CONTAINER" 5432/tcp | head -n 1 | sed 's/.*://') ||
   fail "could not read the published port of $CONTAINER"
+[ -n "$PORT" ] || fail "$CONTAINER published no port"
 DATABASE_URL="postgres://$DB_USER:$DB_PASSWORD@127.0.0.1:$PORT/$DB_NAME?sslmode=disable"
 log "postgres is listening on 127.0.0.1:$PORT"
 
