@@ -19,11 +19,16 @@ const UNITS: [(&str, u64); 8] = [
 
 /// The budget from `RUNWAY_STORAGE_BUDGET`, in bytes; `None` when unset.
 pub fn from_env() -> Result<Option<i64>> {
-    match std::env::var("RUNWAY_STORAGE_BUDGET") {
+    from_value(std::env::var("RUNWAY_STORAGE_BUDGET"))
+}
+
+fn from_value(value: std::result::Result<String, std::env::VarError>) -> Result<Option<i64>> {
+    match value {
         Ok(value) => parse(&value)
             .map(Some)
             .with_context(|| format!("RUNWAY_STORAGE_BUDGET is not a byte size: {value}")),
-        Err(_) => Ok(None),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(err) => Err(err).with_context(|| "reading RUNWAY_STORAGE_BUDGET"),
     }
 }
 
@@ -69,6 +74,19 @@ mod tests {
         assert_eq!(parse("2KiB").expect("2KiB is a byte size"), 2 * 1024);
         assert_eq!(parse("3MiB").expect("3MiB is a byte size"), 3 << 20);
         assert_eq!(parse("4TiB").expect("4TiB is a byte size"), 4 << 40);
+    }
+
+    #[test]
+    fn an_unset_budget_is_no_limit_but_a_value_that_is_not_utf8_is_not_unset() {
+        assert_eq!(
+            from_value(Err(std::env::VarError::NotPresent)).expect("unset is no limit"),
+            None
+        );
+        let not_unicode = std::env::VarError::NotUnicode("10GB".into());
+        assert!(
+            from_value(Err(not_unicode)).is_err(),
+            "a value that is not UTF-8 is not a byte size"
+        );
     }
 
     #[test]
