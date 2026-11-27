@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT c.reported_count::integer AS \"reported_count!\"\n              FROM image_collection_check c\n              JOIN image_collection ic ON ic.id = c.image_collection_id\n             WHERE ic.source_id = $1::smallint AND ic.ref = $2::text::source_ref\n             FOR UPDATE OF c\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "reported_count!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int2",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c742a228ba8e5db4b9e3ac8070bbb59303dea7ef8b061e5ddf23031f314c3587"
+}
