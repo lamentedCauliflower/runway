@@ -120,6 +120,7 @@ pub struct ImageCollectionDescriptor {
     pub category: Category,
     pub gender: Gender,
     pub kind: ImageCollectionKind,
+    pub city: Option<City>,
     pub source_ref: String,
     pub source_url: String,
 }
@@ -622,6 +623,10 @@ async fn upsert_collection(
         })?,
     };
 
+    if let Some(city) = &descriptor.city {
+        set_collection_city(conn, collection_id, city).await?;
+    }
+
     sqlx::query!(
         "INSERT INTO collection_source_link (collection_id, source_id)
          VALUES ($1, $2::smallint)
@@ -633,6 +638,61 @@ async fn upsert_collection(
     .await
     .with_context(|| format!("linking Collection {collection_id} to its Source"))?;
     Ok(collection_id)
+}
+
+/// Record the Collection's City the first time a row names one. The schema
+/// allows a Collection one City, so a later row with another City keeps the
+/// first and logs a warning.
+async fn set_collection_city(
+    conn: &mut Transaction<'_, Postgres>,
+    collection_id: i64,
+    city: &City,
+) -> Result<()> {
+    let existing = sqlx::query!(
+        "SELECT city.country::text AS \"country!\", city.name::text AS \"name!\"
+           FROM collection_city
+           JOIN city ON city.id = collection_city.city_id
+          WHERE collection_city.collection_id = $1",
+        collection_id
+    )
+    .fetch_optional(&mut **conn)
+    .await
+    .with_context(|| format!("reading Collection {collection_id}'s City"))?;
+
+    if let Some(existing) = existing {
+        if existing.country != city.country || existing.name != city.name {
+            tracing::warn!(
+                collection_id,
+                kept = %format!("{}, {}", existing.country, existing.name),
+                given = %format!("{}, {}", city.country, city.name),
+                "keeping the first City a Collection was given"
+            );
+        }
+        return Ok(());
+    }
+
+    let city_id = sqlx::query_scalar!(
+        "INSERT INTO city (country, name) VALUES ($1::text, $2::text)
+         ON CONFLICT (country, name) DO UPDATE SET name = EXCLUDED.name
+         RETURNING id",
+        city.country,
+        city.name
+    )
+    .fetch_one(&mut **conn)
+    .await
+    .with_context(|| format!("upserting the City {} in {}", city.name, city.country))?;
+
+    sqlx::query!(
+        "INSERT INTO collection_city (collection_id, city_id)
+         VALUES ($1, $2)
+         ON CONFLICT (collection_id) DO NOTHING",
+        collection_id,
+        city_id
+    )
+    .execute(&mut **conn)
+    .await
+    .with_context(|| format!("giving Collection {collection_id} its City"))?;
+    Ok(())
 }
 
 async fn upsert_image_collection(

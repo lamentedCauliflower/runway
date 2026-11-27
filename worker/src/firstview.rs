@@ -2,11 +2,12 @@
 //!
 //! The structure and the field values are in `docs/research/firstview.md`.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use runway_storage::{
-    Category, Gender, ImageCollectionDescriptor, ImageCollectionKind, Season, SeasonTerm,
+    Category, City, Gender, ImageCollectionDescriptor, ImageCollectionKind, Season, SeasonTerm,
 };
 use scraper::{ElementRef, Html, Selector};
 
@@ -49,6 +50,7 @@ impl FirstView {
         &self,
         title: &ElementRef<'_>,
         info: &ElementRef<'_>,
+        labels: &HashMap<String, City>,
     ) -> Option<ImageCollectionDescriptor> {
         let href = title.select(&selector("a")).next()?.value().attr("href")?;
         let source_ref = href.split_once("id=")?.1.split('&').next()?.to_string();
@@ -60,7 +62,15 @@ impl FirstView {
         let gender_text = text_of(title.select(&selector("span.gender")).next())?;
         let nature = text_of(info.select(&selector("span.nature")).next()).unwrap_or_default();
         let type_text = text_of(info.select(&selector("span.type")).next()).unwrap_or_default();
+        let place = text_of(info.select(&selector("span.place")).next()).unwrap_or_default();
 
+        if type_text == "Street Style" {
+            tracing::debug!(
+                designer = %designer_name,
+                "skipping a Street Style listing row"
+            );
+            return None;
+        }
         let Some(season) = season(&season_text) else {
             tracing::warn!(
                 designer = %designer_name,
@@ -69,7 +79,7 @@ impl FirstView {
             );
             return None;
         };
-        let Some(kind) = kind(&type_text) else {
+        let Some(kind) = kind_of(&type_text) else {
             tracing::warn!(
                 designer = %designer_name,
                 kind = %type_text,
@@ -77,7 +87,7 @@ impl FirstView {
             );
             return None;
         };
-        let Some(category) = category(&nature) else {
+        let Some(category) = category_of(&type_text, &nature) else {
             tracing::warn!(
                 designer = %designer_name,
                 nature = %nature,
@@ -100,6 +110,7 @@ impl FirstView {
             category,
             gender,
             kind,
+            city: city_of(labels, &place),
             source_ref: source_ref.clone(),
             source_url: format!("{}/collection_images.php?id={source_ref}", self.base_url),
         })
@@ -138,6 +149,7 @@ impl Source for FirstView {
             .next()
             .context("no #cd_results in the listing page")?;
         let (result_count, page_count) = parse_counts(&results.text().collect::<String>())?;
+        let labels = city_labels(&document);
 
         let image_collections = if result_count == 0 {
             Vec::new()
@@ -151,7 +163,7 @@ impl Source for FirstView {
             titles
                 .iter()
                 .zip(&infos)
-                .filter_map(|(title, info)| self.row(title, info))
+                .filter_map(|(title, info)| self.row(title, info, &labels))
                 .collect()
         };
 
@@ -239,6 +251,83 @@ fn kind(text: &str) -> Option<ImageCollectionKind> {
     }
 }
 
+/// `type` decides before `nature` does: a Bridal presentation is Category Bridal
+/// and kind runway whatever its `nature` says, so it stays apart from the
+/// Designer's Ready-to-Wear Collection of the same Season.
+fn kind_of(type_text: &str) -> Option<ImageCollectionKind> {
+    match type_text {
+        "Bridal Collection" => Some(ImageCollectionKind::Runway),
+        _ => kind(type_text),
+    }
+}
+
+fn category_of(type_text: &str, nature: &str) -> Option<Category> {
+    match type_text {
+        "Bridal Collection" => Some(Category::Bridal),
+        _ => category(nature),
+    }
+}
+
+/// The page's `s_p` options, "Country - City", keyed by the City trimmed and
+/// lowercased. The page carries two identical selects, so a map de-duplicates
+/// them; odd labels such as "Bali - Bali" are taken as given.
+fn city_labels(document: &Html) -> HashMap<String, City> {
+    let mut labels = HashMap::new();
+    for option in document.select(&selector("select[name=s_p] option")) {
+        if option.value().attr("value").is_none_or(str::is_empty) {
+            continue; // the "All" option
+        }
+        let label = option.text().collect::<String>();
+        let Some((country, name)) = label.trim().split_once(" - ") else {
+            continue;
+        };
+        let (country, name) = (country.trim(), name.trim());
+        if name.is_empty() {
+            continue;
+        }
+        labels.insert(
+            name.to_lowercase(),
+            City {
+                country: country.to_string(),
+                name: name.to_string(),
+            },
+        );
+    }
+    labels
+}
+
+/// Cities the page does not label, seeded with the one the sample found.
+const FALLBACK_CITIES: [(&str, &str, &str); 1] = [("lima", "Peru", "Lima")];
+
+/// A place's City: its Country from an `s_p` label, else the fallback table,
+/// else none, with a warning naming the place so the table can grow.
+fn city_of(labels: &HashMap<String, City>, place: &str) -> Option<City> {
+    let place = place.trim();
+    if place.is_empty() {
+        return None;
+    }
+    let wanted = place.to_lowercase();
+    if let Some(city) = labels.get(&wanted) {
+        return Some(city.clone());
+    }
+    match FALLBACK_CITIES
+        .iter()
+        .find(|(name, _, _)| *name == wanted.as_str())
+    {
+        Some((_, country, name)) => Some(City {
+            country: country.to_string(),
+            name: name.to_string(),
+        }),
+        None => {
+            tracing::warn!(
+                place = %place,
+                "a place has no Country: no s_p label and no fallback"
+            );
+            None
+        }
+    }
+}
+
 fn category(text: &str) -> Option<Category> {
     match text {
         "Ready-to-Wear" => Some(Category::ReadyToWear),
@@ -305,13 +394,80 @@ mod tests {
             .collect()
     }
 
+    fn city(country: &str, name: &str) -> Option<City> {
+        Some(City {
+            country: country.to_string(),
+            name: name.to_string(),
+        })
+    }
+
+    fn labels(page: &str) -> std::collections::HashMap<String, City> {
+        city_labels(&Html::parse_document(page))
+    }
+
+    #[test]
+    fn parses_the_two_identical_city_selects_once() {
+        let labels = labels(WOMEN_0);
+
+        assert_eq!(
+            labels.len(),
+            10,
+            "the two identical selects give ten Cities"
+        );
+        assert_eq!(labels["paris"], city("France", "Paris").unwrap());
+        assert_eq!(labels["new york"], city("USA", "New York").unwrap());
+        assert_eq!(
+            labels["gran canaria"],
+            city("Spain", "Gran Canaria").unwrap(),
+            "the City is everything after the first ' - '"
+        );
+        assert_eq!(
+            labels["bali"],
+            city("Bali", "Bali").unwrap(),
+            "an odd label is taken as given"
+        );
+        assert_eq!(labels["india"], city("India", "India").unwrap());
+    }
+
+    #[test]
+    fn splits_a_city_label_at_the_first_dash() {
+        let labels = labels(
+            r#"<select name="s_p">
+                 <option value="">All</option>
+                 <option value="1">USA - New York - Brooklyn</option>
+               </select>"#,
+        );
+
+        assert_eq!(
+            labels["new york - brooklyn"],
+            city("USA", "New York - Brooklyn").unwrap()
+        );
+    }
+
+    #[test]
+    fn matches_a_place_case_insensitively_after_trimming() {
+        let labels = labels(WOMEN_0);
+
+        assert_eq!(city_of(&labels, "  pArIs "), city("France", "Paris"));
+        assert_eq!(
+            city_of(&labels, "LIMA"),
+            city("Peru", "Lima"),
+            "the fallback"
+        );
+        assert_eq!(city_of(&labels, "Atlantis"), None, "an unknown place");
+        assert_eq!(city_of(&labels, "  "), None, "an empty place");
+    }
+
     #[test]
     fn parses_the_rows_and_the_page_count_of_page_0() {
         let page = firstview()
             .parse_listing(&url("women", 0), WOMEN_0)
             .expect("the listing parses");
 
-        assert_eq!(refs(&page), ["58096", "2063", "58106", "3421", "4102"]);
+        assert_eq!(
+            refs(&page),
+            ["58096", "2063", "58106", "3421", "4102", "58104"]
+        );
         assert_eq!(
             page.further_pages,
             [url("women", 1)],
@@ -338,6 +494,7 @@ mod tests {
                 ImageCollectionKind::Runway
             )
         );
+        assert_eq!(chanel.city, city("France", "Paris"));
         assert_eq!(
             chanel.source_url,
             "https://fake.test/collection_images.php?id=58096"
@@ -365,6 +522,7 @@ mod tests {
                 ImageCollectionKind::Backstage,
                 ImageCollectionKind::Atmosphere,
                 ImageCollectionKind::Lookbook,
+                ImageCollectionKind::Runway,
             ]
         );
     }
@@ -375,7 +533,14 @@ mod tests {
             .parse_listing(&url("women", 1), WOMEN_1)
             .expect("the listing parses");
 
-        assert_eq!(refs(&page), ["58097", "3001", "54773", "57934"]);
+        assert_eq!(
+            refs(&page),
+            [
+                "58097", "3001", "54773", "57934", "57819", "57818", "2046", "58101", "58102",
+                "58103", "58105"
+            ],
+            "every row but the Street Style one"
+        );
         assert!(page.further_pages.is_empty());
         assert_eq!(
             page.image_collections[0].designer_name, "Chanel",
@@ -398,6 +563,85 @@ mod tests {
     }
 
     #[test]
+    fn maps_the_city_rows() {
+        let page = firstview()
+            .parse_listing(&url("women", 1), WOMEN_1)
+            .expect("the listing parses");
+        let row = |reference: &str| {
+            page.image_collections
+                .iter()
+                .find(|descriptor| descriptor.source_ref == reference)
+                .unwrap_or_else(|| panic!("row {reference} is parsed"))
+        };
+
+        assert_eq!(row("58101").city, city("Peru", "Lima"), "the fallback");
+        assert_eq!(row("58102").city, None, "an empty place has no City");
+        assert_eq!(row("58103").city, None, "an unknown place has no City");
+        assert_eq!(row("58105").city, city("Italy", "Milan"));
+    }
+
+    #[test]
+    fn maps_bridal_rows_regardless_of_their_nature() {
+        let page = firstview()
+            .parse_listing(&url("women", 1), WOMEN_1)
+            .expect("the listing parses");
+        let row = |reference: &str| {
+            page.image_collections
+                .iter()
+                .find(|descriptor| descriptor.source_ref == reference)
+                .unwrap_or_else(|| panic!("row {reference} is parsed"))
+        };
+
+        let ready_to_wear = row("57819");
+        assert_eq!(
+            (ready_to_wear.category, ready_to_wear.kind),
+            (Category::Bridal, ImageCollectionKind::Runway),
+            "nature Ready-to-Wear does not decide a Bridal Collection's Category"
+        );
+        assert_eq!(ready_to_wear.city, city("Spain", "Barcelona"));
+
+        let no_nature = row("2046");
+        assert_eq!(
+            (no_nature.category, no_nature.kind),
+            (Category::Bridal, ImageCollectionKind::Runway),
+            "an empty nature does not decide it either"
+        );
+        assert_eq!(
+            no_nature.season,
+            Season {
+                year: 2004,
+                term: SeasonTerm::YearOnly
+            }
+        );
+        assert_eq!(no_nature.city, city("USA", "New York"));
+    }
+
+    #[test]
+    fn skips_a_street_style_row() {
+        let page = firstview()
+            .parse_listing(&url("women", 1), WOMEN_1)
+            .expect("a Street Style row is not an error");
+
+        assert!(
+            !refs(&page).contains(&"58100"),
+            "the Street Style row stores nothing"
+        );
+    }
+
+    #[test]
+    fn maps_the_bridal_page() {
+        let page = firstview()
+            .parse_listing(&url("women", 0), BRIDAL)
+            .expect("the page parses");
+
+        assert_eq!(refs(&page), ["57820"]);
+        let row = &page.image_collections[0];
+        assert_eq!(row.category, Category::Bridal);
+        assert_eq!(row.kind, ImageCollectionKind::Runway);
+        assert_eq!(row.city, city("Spain", "Barcelona"));
+    }
+
+    #[test]
     fn parses_the_mens_listing() {
         let page = firstview()
             .parse_listing(&url("men", 0), MEN_0)
@@ -409,6 +653,11 @@ mod tests {
             page.image_collections
                 .iter()
                 .all(|descriptor| descriptor.gender == Gender::Men)
+        );
+        assert!(
+            page.image_collections
+                .iter()
+                .all(|descriptor| descriptor.city == city("France", "Paris"))
         );
     }
 
@@ -430,16 +679,5 @@ mod tests {
             .expect("a really empty listing parses");
         assert!(page.image_collections.is_empty());
         assert!(page.further_pages.is_empty());
-    }
-
-    #[test]
-    fn an_unmapped_row_is_skipped() {
-        let page = firstview()
-            .parse_listing(&url("women", 0), BRIDAL)
-            .expect("the page itself parses");
-        assert!(
-            page.image_collections.is_empty(),
-            "the Bridal row waits for #22"
-        );
     }
 }

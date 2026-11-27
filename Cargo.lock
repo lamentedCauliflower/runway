@@ -2841,6 +2841,7 @@ dependencies = [
  "aws-sdk-s3",
  "chrono",
  "sqlx",
+ "tracing",
 ]
 
 [[package]]
