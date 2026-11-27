@@ -1180,7 +1180,10 @@ async fn a_crawl_stops_at_the_storage_budget_and_a_restart_without_one_completes
     );
 
     let (status, logs, stderr) = worker.sigterm_and_wait().await;
-    assert!(status.success(), "the capped crawl exits 0; stderr: {stderr}");
+    assert!(
+        status.success(),
+        "the capped crawl exits 0; stderr: {stderr}"
+    );
     assert_every_line_is_json(&logs);
 
     let warnings = logs
@@ -1190,7 +1193,9 @@ async fn a_crawl_stops_at_the_storage_budget_and_a_restart_without_one_completes
     assert_eq!(warnings, 1, "the budget is logged once: {logs:?}");
     let warning = budget_warning(&logs);
     assert_eq!(
-        warning.pointer("/fields/stored_bytes").and_then(Value::as_i64),
+        warning
+            .pointer("/fields/stored_bytes")
+            .and_then(Value::as_i64),
         Some(budget),
         "the warning gives the total: {warning}"
     );

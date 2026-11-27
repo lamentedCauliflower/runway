@@ -88,9 +88,15 @@ async fn run() -> Result<()> {
         return Ok(());
     }
 
-    let downloaded =
-        download::download(&source, &storage, source_id, lease_seconds, &mut shutdown, budget)
-            .await?;
+    let downloaded = download::download(
+        &source,
+        &storage,
+        source_id,
+        lease_seconds,
+        &mut shutdown,
+        budget,
+    )
+    .await?;
     tracing::info!(
         step = "fetch",
         fetched,
