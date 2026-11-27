@@ -6,6 +6,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
 mod discovery;
+mod fetch;
 mod firstview;
 mod source;
 
@@ -70,6 +71,9 @@ async fn run() -> Result<()> {
         discovered,
         "walked the Source's listings"
     );
+
+    let fetched = fetch::fetch(&source, &storage, source_id).await?;
+    tracing::info!(step = "fetch", fetched, "fetched the Image Collections");
 
     wait_for_shutdown().await;
     Ok(())

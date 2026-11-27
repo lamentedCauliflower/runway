@@ -1,0 +1,49 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT i.ref::text AS \"source_ref!\",\n                   i.url::text AS \"source_url!\",\n                   i.position::integer AS \"position!\",\n                   i.listed\n              FROM image i\n              JOIN image_collection ic\n                ON ic.source_id = i.source_id\n               AND ic.ref = i.image_collection_ref\n             WHERE ic.id = $1\n             ORDER BY i.position, i.id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "source_ref!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "source_url!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "position!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "listed",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "image",
+            "name": "listed"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      false
+    ]
+  },
+  "hash": "c13bcea07935be2afaa291913ff0ecf809b5e091d04a977439a70dfee6883f2c"
+}

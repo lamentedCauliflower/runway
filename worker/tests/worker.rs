@@ -3,13 +3,14 @@
 //! and S3.
 
 use std::process::{ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aws_sdk_s3::Client as S3;
 use aws_sdk_s3::config::{Credentials, Region};
 use runway_storage::{
-    Category, Gender, ImageCollectionKind, Season, SeasonTerm, Settings, Storage,
+    Category, Gender, Image, ImageCollectionKind, Season, SeasonTerm, Settings, Storage,
 };
 use serde_json::Value;
 use testcontainers::core::IntoContainerPort;
@@ -33,7 +34,8 @@ struct Containers {
 }
 
 static CONTAINERS: OnceCell<Containers> = OnceCell::const_new();
-static FAKE_FIRSTVIEW: std::sync::OnceLock<FakeFirstView> = std::sync::OnceLock::new();
+/// The three listing pages the fake knows; Fetch waits for all of them.
+const LISTING_PAGES: usize = 3;
 
 /// A tiny HTTP server on loopback serving trimmed, saved firstVIEW pages.
 /// Tests never contact the real firstVIEW. It runs on its own thread and
@@ -41,17 +43,21 @@ static FAKE_FIRSTVIEW: std::sync::OnceLock<FakeFirstView> = std::sync::OnceLock:
 /// tests' workers still need pages.
 struct FakeFirstView {
     base_url: String,
+    state: Arc<FakeState>,
+}
+
+#[derive(Default)]
+struct FakeState {
+    listing_pages_answered: AtomicUsize,
+    image_collections_before_listings: AtomicUsize,
+    requests: Mutex<Vec<String>>,
 }
 
 impl FakeFirstView {
-    fn base_url(&self) -> &str {
-        &self.base_url
-    }
-}
-
-fn fake_firstview() -> &'static FakeFirstView {
-    FAKE_FIRSTVIEW.get_or_init(|| {
+    fn start() -> Self {
+        let state = Arc::new(FakeState::default());
         let (addresses, address) = std::sync::mpsc::channel();
+        let server_state = Arc::clone(&state);
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -65,6 +71,7 @@ fn fake_firstview() -> &'static FakeFirstView {
                     .send(listener.local_addr().expect("the fake firstVIEW's address"))
                     .expect("the test reads the fake firstVIEW's address");
                 while let Ok((mut socket, _)) = listener.accept().await {
+                    let state = Arc::clone(&server_state);
                     tokio::spawn(async move {
                         let mut request = Vec::new();
                         let mut chunk = [0u8; 1024];
@@ -81,12 +88,15 @@ fn fake_firstview() -> &'static FakeFirstView {
                         }
                         let request = String::from_utf8_lossy(&request);
                         let target = request.split_whitespace().nth(1).unwrap_or("/");
-                        let (status, reason, body) = route_firstview(target);
+                        let (status, reason, body) = route_firstview(&state, target);
                         let response = format!(
                             "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
                         let _ = socket.write_all(response.as_bytes()).await;
+                        if status == 200 && target.starts_with("/collection_results.php") {
+                            state.listing_pages_answered.fetch_add(1, Ordering::SeqCst);
+                        }
                     });
                 }
             });
@@ -94,22 +104,86 @@ fn fake_firstview() -> &'static FakeFirstView {
         let address = address.recv().expect("the fake firstVIEW starts");
         FakeFirstView {
             base_url: format!("http://{address}"),
+            state,
         }
-    })
+    }
+
+    fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn image_collections_before_listings(&self) -> usize {
+        self.state
+            .image_collections_before_listings
+            .load(Ordering::SeqCst)
+    }
+
+    fn image_collection_requests(&self) -> Vec<String> {
+        self.state
+            .requests
+            .lock()
+            .expect("the fake firstVIEW's request log")
+            .iter()
+            .filter(|request| request.starts_with("/collection_images.php"))
+            .cloned()
+            .collect()
+    }
 }
 
-fn route_firstview(target: &str) -> (u16, &'static str, &'static str) {
+fn fake_firstview() -> &'static FakeFirstView {
+    static FAKE_FIRSTVIEW: std::sync::OnceLock<FakeFirstView> = std::sync::OnceLock::new();
+    FAKE_FIRSTVIEW.get_or_init(FakeFirstView::start)
+}
+
+fn route_firstview(state: &FakeState, target: &str) -> (u16, &'static str, String) {
+    if target.starts_with("/collection_images.php")
+        && state.listing_pages_answered.load(Ordering::SeqCst) < LISTING_PAGES
+    {
+        state
+            .image_collections_before_listings
+            .fetch_add(1, Ordering::SeqCst);
+    }
+    state
+        .requests
+        .lock()
+        .expect("the fake firstVIEW's request log")
+        .push(target.to_string());
+
     let query = target.split_once('?').map(|(_, query)| query).unwrap_or("");
     let parameter = |name: &str| {
         query
             .split('&')
             .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
     };
+    if target.starts_with("/collection_images.php") {
+        if parameter("list") != Some("all") {
+            return (404, "Not Found", String::new());
+        }
+        let body = match parameter("id") {
+            Some("58096") => include_str!("fixtures/firstview/collection-58096.html"),
+            Some("58097") => include_str!("fixtures/firstview/collection-58097.html"),
+            _ => include_str!("fixtures/firstview/collection-empty.html"),
+        };
+        return (200, "OK", body.to_string());
+    }
+
     match (parameter("s_g"), parameter("page").unwrap_or("0")) {
-        (Some("Women"), "0") => (200, "OK", include_str!("fixtures/firstview/women-0.html")),
-        (Some("Women"), "1") => (200, "OK", include_str!("fixtures/firstview/women-1.html")),
-        (Some("Men"), "0") => (200, "OK", include_str!("fixtures/firstview/men-0.html")),
-        _ => (404, "Not Found", ""),
+        (Some("Women"), "0") => (
+            200,
+            "OK",
+            include_str!("fixtures/firstview/women-0.html").to_string(),
+        ),
+        (Some("Women"), "1") => (
+            200,
+            "OK",
+            include_str!("fixtures/firstview/women-1.html").to_string(),
+        ),
+        (Some("Men"), "0") => (
+            200,
+            "OK",
+            include_str!("fixtures/firstview/men-0.html").to_string(),
+        ),
+        _ => (404, "Not Found", String::new()),
     }
 }
 
@@ -251,7 +325,10 @@ async fn admin_connection(pg_port: u16) -> sqlx::PgConnection {
 }
 
 fn worker_command(settings: &Settings) -> Command {
-    let fake = fake_firstview();
+    worker_command_with(settings, fake_firstview())
+}
+
+fn worker_command_with(settings: &Settings, fake: &FakeFirstView) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_runway-worker"));
     command
         .env("DATABASE_URL", &settings.database_url)
@@ -277,7 +354,11 @@ struct Worker {
 
 impl Worker {
     async fn start(settings: &Settings) -> Self {
-        let mut child = worker_command(settings)
+        Self::start_with(settings, fake_firstview()).await
+    }
+
+    async fn start_with(settings: &Settings, fake: &FakeFirstView) -> Self {
+        let mut child = worker_command_with(settings, fake)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -526,10 +607,15 @@ async fn every_log_line_is_json_and_names_the_steps() {
     }
 }
 
-/// Run one full crawl: the Worker walks both listings, then waits for SIGTERM.
+/// Run one full crawl: the Worker walks both listings, then fetches every
+/// Image Collection, then waits for SIGTERM.
 async fn crawl(settings: &Settings) {
-    let mut worker = Worker::start(settings).await;
-    worker.until_step("discovery").await;
+    crawl_with(settings, fake_firstview()).await
+}
+
+async fn crawl_with(settings: &Settings, fake: &FakeFirstView) {
+    let mut worker = Worker::start_with(settings, fake).await;
+    worker.until_step("fetch").await;
     let (status, _logs, stderr) = worker.sigterm_and_wait().await;
     assert!(status.success(), "the crawl exits 0; stderr: {stderr}");
 }
@@ -563,6 +649,168 @@ fn chanel(designers: &[runway_storage::Designer]) -> &runway_storage::Designer {
         .iter()
         .find(|designer| designer.name.trim().eq_ignore_ascii_case("chanel"))
         .expect("the two CHANEL spellings give one Designer")
+}
+
+async fn image_collection(storage: &Storage, reference: &str) -> runway_storage::ImageCollection {
+    for designer in storage.designers().await.expect("read the Designers") {
+        for collection in storage
+            .designer_collections(designer.id)
+            .await
+            .expect("read a Designer's Collections")
+        {
+            for image_collection in storage
+                .collection_image_collections(collection.id)
+                .await
+                .expect("read a Collection's Image Collections")
+            {
+                if image_collection.source_ref == reference {
+                    return image_collection;
+                }
+            }
+        }
+    }
+    panic!("the crawl stores Image Collection {reference}");
+}
+
+#[tokio::test]
+async fn a_crawl_fetches_every_image_collection_in_page_order() {
+    let env = fresh_env().await;
+    crawl(&env.settings).await;
+
+    let storage = Storage::connect(&env.settings)
+        .await
+        .expect("the storage crate connects");
+    let fake = fake_firstview();
+
+    let runway = image_collection(&storage, "58096").await;
+    assert_eq!(runway.reported_count, Some(3));
+    assert!(
+        runway.checked_at.is_some(),
+        "the Fetch records when it checked"
+    );
+    assert_eq!(
+        storage
+            .image_collection_images(runway.id)
+            .await
+            .expect("read the Image Collection's Images"),
+        [
+            Image {
+                source_ref: "9234467".to_string(),
+                source_url: format!("{}/files/58096/9234467-6ac40651e6d08.jpg", fake.base_url()),
+                position: 0,
+                listed: true,
+            },
+            Image {
+                source_ref: "9234468".to_string(),
+                source_url: format!("{}/files/58096/9234468-6ac4065447579.jpg", fake.base_url()),
+                position: 1,
+                listed: true,
+            },
+            Image {
+                source_ref: "9234469".to_string(),
+                source_url: format!("{}/files/58096/9234469-6ac406568475d.jpg", fake.base_url()),
+                position: 2,
+                listed: true,
+            },
+        ],
+        "the Images keep firstVIEW's order, ids and full URLs"
+    );
+
+    let details = image_collection(&storage, "58097").await;
+    assert_eq!(details.reported_count, Some(2));
+    assert_eq!(
+        storage
+            .image_collection_images(details.id)
+            .await
+            .expect("read the Details Images")
+            .iter()
+            .map(|image| image.source_ref.as_str())
+            .collect::<Vec<_>>(),
+        ["9234582", "9234584"]
+    );
+
+    // Every Image Collection was checked, including the fake's empty ones.
+    let mut checked = 0;
+    for designer in storage.designers().await.expect("read the Designers") {
+        for collection in storage
+            .designer_collections(designer.id)
+            .await
+            .expect("read a Designer's Collections")
+        {
+            checked += storage
+                .collection_image_collections(collection.id)
+                .await
+                .expect("read a Collection's Image Collections")
+                .into_iter()
+                .filter(|image_collection| image_collection.checked_at.is_some())
+                .count();
+        }
+    }
+    assert_eq!(checked, 12, "every Image Collection has a check");
+}
+
+#[tokio::test]
+async fn fetch_waits_for_every_listing_page() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    crawl_with(&env.settings, &fake).await;
+
+    assert_eq!(
+        fake.image_collections_before_listings(),
+        0,
+        "no collection_images.php request before the last listing page answered"
+    );
+    let requests = fake.image_collection_requests();
+    assert_eq!(
+        requests.len(),
+        12,
+        "one page per discovered Image Collection"
+    );
+    for request in requests {
+        assert!(
+            request.contains("list=all"),
+            "the Fake asked for all Images: {request}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_second_crawl_keeps_the_images_and_queues_no_second_download() {
+    let env = fresh_env().await;
+    crawl(&env.settings).await;
+    crawl(&env.settings).await;
+
+    let storage = Storage::connect(&env.settings)
+        .await
+        .expect("the storage crate connects");
+    let images = storage
+        .image_collection_images(image_collection(&storage, "58096").await.id)
+        .await
+        .expect("read the Images");
+    assert_eq!(
+        images
+            .iter()
+            .map(|image| image.source_ref.as_str())
+            .collect::<Vec<_>>(),
+        ["9234467", "9234468", "9234469"],
+        "the second crawl creates no duplicate Image"
+    );
+
+    let (total_images, total_downloads, pending): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM image),
+                (SELECT count(*) FROM image_download_work),
+                (SELECT count(*) FROM image_download_work
+                  WHERE state IN ('queued', 'running'))",
+    )
+    .fetch_one(&mut connection(&env.settings).await)
+    .await
+    .expect("count the Images and their downloads");
+    assert_eq!(total_images, 5, "the fake's five Images, once each");
+    assert_eq!(
+        (total_downloads, pending),
+        (5, 5),
+        "each Image has one pending download, never a second"
+    );
 }
 
 #[tokio::test]
@@ -637,8 +885,14 @@ async fn a_crawl_stores_designers_collections_and_image_collections() {
             format!("{}/collection_images.php?id={reference}", fake.base_url()),
             "the Source Link holds firstVIEW's id and URL"
         );
-        assert_eq!(found.reported_count, None, "nothing checked it yet");
-        assert_eq!(found.checked_at, None);
+        assert!(
+            found.reported_count.is_some(),
+            "the Fetch recorded the reported count"
+        );
+        assert!(
+            found.checked_at.is_some(),
+            "the Fetch recorded when it checked"
+        );
     }
 
     // Every row of both listings is discovered, page 0 included.
@@ -748,8 +1002,8 @@ async fn a_second_crawl_creates_no_duplicates_and_no_second_pending_fetch() {
 
     assert_eq!(
         fetch_work(&env.settings).await,
-        (12, 12),
-        "one pending Fetch per Image Collection, never a second"
+        (12, 0),
+        "the first crawl fetched every Image Collection, so no Fetch is pending"
     );
 }
 
