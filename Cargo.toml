@@ -10,6 +10,9 @@ rust-version = "1.99"
 [workspace.dependencies]
 anyhow = "1"
 aws-sdk-s3 = "1.162"
+chrono = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+scraper = "0.29"
 serde_json = "1"
 sqlx = { version = "0.9.1", default-features = false, features = [
   "runtime-tokio",
@@ -17,6 +20,7 @@ sqlx = { version = "0.9.1", default-features = false, features = [
   "postgres",
   "macros",
   "migrate",
+  "chrono",
 ] }
 testcontainers = "0.28"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "signal"] }

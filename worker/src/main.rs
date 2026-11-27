@@ -5,7 +5,12 @@ use runway_storage::{Settings, Storage};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
-const SOURCE: &str = "firstview";
+mod discovery;
+mod firstview;
+mod source;
+
+use firstview::FirstView;
+use source::Source;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -41,13 +46,29 @@ async fn run() -> Result<()> {
     );
     storage.ensure_bucket().await?;
 
-    tracing::info!(step = "source", source = SOURCE, "registering the Source");
-    let source_id = storage.register_source(SOURCE).await?;
+    let source = FirstView::new(&or_default(
+        "RUNWAY_FIRSTVIEW_BASE_URL",
+        "https://www.firstview.com",
+    ));
+
     tracing::info!(
         step = "source",
-        source = SOURCE,
+        source = source.name(),
+        "registering the Source"
+    );
+    let source_id = storage.register_source(source.name()).await?;
+    tracing::info!(
+        step = "source",
+        source = source.name(),
         source_id,
         "Source registered"
+    );
+
+    let discovered = discovery::discover(&source, &storage, source_id).await?;
+    tracing::info!(
+        step = "discovery",
+        discovered,
+        "walked the Source's listings"
     );
 
     wait_for_shutdown().await;

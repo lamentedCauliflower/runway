@@ -1,0 +1,120 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT c.id AS \"id!\",\n                   c.season_year::smallint AS \"season_year!\",\n                   c.season_term AS \"season_term!: SeasonTerm\",\n                   c.category AS \"category!: Category\",\n                   c.gender AS \"gender!: Gender\",\n                   city.country::text AS \"country\",\n                   city.name::text AS \"city_name\"\n              FROM collection c\n              LEFT JOIN collection_city cc ON cc.collection_id = c.id\n              LEFT JOIN city ON city.id = cc.city_id\n             WHERE c.designer_id = $1 AND c.merged_into_id IS NULL\n             ORDER BY c.season_year DESC, c.season_term, c.category, c.gender, c.id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "collection",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "season_year!",
+        "type_info": "Int2",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "season_term!: SeasonTerm",
+        "type_info": {
+          "Custom": {
+            "name": "season_term",
+            "kind": {
+              "Enum": [
+                "year_only",
+                "cruise",
+                "spring_summer",
+                "prefall",
+                "fall_winter"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "collection",
+            "name": "season_term"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "category!: Category",
+        "type_info": {
+          "Custom": {
+            "name": "category",
+            "kind": {
+              "Enum": [
+                "ready_to_wear",
+                "haute_couture",
+                "swim",
+                "bridal"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "collection",
+            "name": "category"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "gender!: Gender",
+        "type_info": {
+          "Custom": {
+            "name": "gender",
+            "kind": {
+              "Enum": [
+                "women",
+                "men"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "collection",
+            "name": "gender"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "country",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "city_name",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      false,
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "fab2fddce27c3af0af3636367f38f41c0baeea497c74aa9f1f657adbb4cdc53a"
+}

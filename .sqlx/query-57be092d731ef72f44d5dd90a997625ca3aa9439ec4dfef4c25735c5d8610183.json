@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT url::text AS \"url!\" FROM listing_page_work\n              WHERE source_id = $1::smallint AND state IN ('queued', 'running')\n              ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "url!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int2"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "57be092d731ef72f44d5dd90a997625ca3aa9439ec4dfef4c25735c5d8610183"
+}

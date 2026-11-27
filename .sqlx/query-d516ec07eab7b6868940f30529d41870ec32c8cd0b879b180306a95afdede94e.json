@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO listing_page_work (source_id, url, order_key)\n             VALUES ($1::smallint, $2::text::http_url, 0)\n             ON CONFLICT (source_id, url) WHERE state IN ('queued', 'running')\n             DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int2",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d516ec07eab7b6868940f30529d41870ec32c8cd0b879b180306a95afdede94e"
+}

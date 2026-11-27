@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO designer_source_link (designer_id, source_id, name)\n         VALUES ($1, $2::smallint, $3::text)\n         ON CONFLICT (designer_id, source_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int2",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3fc32c64c4f56196ba71f606c737f8f5aebdce6a5c8e4c2f74fab0b4f7febdfc"
+}

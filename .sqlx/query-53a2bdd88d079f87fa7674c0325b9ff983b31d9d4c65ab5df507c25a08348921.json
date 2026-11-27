@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO collection\n                 (designer_id, season_year, season_term, category, gender)\n             VALUES ($1, $2::smallint, $3::text::season_term,\n                     $4::text::category, $5::text::gender)\n             RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "collection",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int2",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "53a2bdd88d079f87fa7674c0325b9ff983b31d9d4c65ab5df507c25a08348921"
+}
