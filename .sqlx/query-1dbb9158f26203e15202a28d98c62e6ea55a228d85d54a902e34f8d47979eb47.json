@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT city.country::text AS \"country!\", city.name::text AS \"name!\"\n           FROM collection_city\n           JOIN city ON city.id = collection_city.city_id\n          WHERE collection_city.collection_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "country!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "1dbb9158f26203e15202a28d98c62e6ea55a228d85d54a902e34f8d47979eb47"
+}

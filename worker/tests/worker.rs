@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use aws_sdk_s3::Client as S3;
 use aws_sdk_s3::config::{Credentials, Region};
 use runway_storage::{
-    Category, Gender, Image, ImageCollectionKind, Rendition, RenditionKind, Season, SeasonTerm,
-    Settings, Storage,
+    Category, City, Gender, Image, ImageCollectionKind, Rendition, RenditionKind, Season,
+    SeasonTerm, Settings, Storage,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -714,15 +714,17 @@ async fn every_log_line_is_json_and_names_the_steps() {
 
 /// Run one full crawl: the Worker walks both listings, then fetches every
 /// Image Collection, then waits for SIGTERM.
-async fn crawl(settings: &Settings) {
+/// Returns the JSON log lines, for the warnings Discovery logs.
+async fn crawl(settings: &Settings) -> Vec<String> {
     crawl_with(settings, fake_firstview()).await
 }
 
-async fn crawl_with(settings: &Settings, fake: &FakeFirstView) {
+async fn crawl_with(settings: &Settings, fake: &FakeFirstView) -> Vec<String> {
     let mut worker = Worker::start_with(settings, fake).await;
     worker.until_step("fetch").await;
-    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    let (status, logs, stderr) = worker.sigterm_and_wait().await;
     assert!(status.success(), "the crawl exits 0; stderr: {stderr}");
+    logs
 }
 
 async fn connection(settings: &Settings) -> sqlx::PgConnection {
@@ -851,7 +853,7 @@ async fn a_crawl_fetches_every_image_collection_in_page_order() {
                 .count();
         }
     }
-    assert_eq!(checked, 12, "every Image Collection has a check");
+    assert_eq!(checked, 20, "every Image Collection has a check");
 }
 
 #[tokio::test]
@@ -868,7 +870,7 @@ async fn fetch_waits_for_every_listing_page() {
     let requests = fake.image_collection_requests();
     assert_eq!(
         requests.len(),
-        12,
+        20,
         "one page per discovered Image Collection"
     );
     for request in requests {
@@ -1069,7 +1071,7 @@ async fn a_crawl_stores_designers_collections_and_image_collections() {
     let designers = storage.designers().await.expect("read the Designers");
     assert_eq!(
         designers.len(),
-        10,
+        15,
         "every row's Designer once: {:?}",
         designers.iter().map(|d| &d.name).collect::<Vec<_>>()
     );
@@ -1080,12 +1082,17 @@ async fn a_crawl_stores_designers_collections_and_image_collections() {
         .collect();
     for expected in [
         "Acne",
+        "Amarca",
+        "Angel Sanchez",
         "Ashlyn",
         "Chloe",
         "Comme des Garcons",
         "Dior",
         "Egonlab",
+        "Fashion East",
+        "Fendi",
         "Gucci",
+        "Loewe",
         "Prada",
         "Victoria's Secret",
     ] {
@@ -1170,12 +1177,13 @@ async fn a_crawl_stores_designers_collections_and_image_collections() {
     assert_eq!(
         all_refs,
         [
-            "2063", "3001", "3421", "4102", "54773", "57861", "57865", "57879", "57934", "58096",
-            "58097", "58106",
+            "2046", "2063", "3001", "3421", "4102", "54773", "57818", "57819", "57861", "57865",
+            "57879", "57934", "58096", "58097", "58101", "58102", "58103", "58104", "58105",
+            "58106",
         ],
-        "every listing row, both pages of Women and the Men page"
+        "every listing row but the Street Style one, both pages of Women and the Men page"
     );
-    assert_eq!(collection_count, 11);
+    assert_eq!(collection_count, 18);
     assert_eq!(kinds.len(), 5, "rows cover every kind: {kinds:?}");
     men_refs.sort();
     assert_eq!(men_refs, ["57861", "57865", "57879"], "the Men's rows");
@@ -1223,7 +1231,7 @@ async fn a_second_crawl_creates_no_duplicates_and_no_second_pending_fetch() {
         .await
         .expect("the storage crate connects");
     let designers = storage.designers().await.expect("read the Designers");
-    assert_eq!(designers.len(), 10);
+    assert_eq!(designers.len(), 15);
 
     let mut collection_count = 0;
     let mut image_collection_count = 0;
@@ -1241,12 +1249,12 @@ async fn a_second_crawl_creates_no_duplicates_and_no_second_pending_fetch() {
                 .len();
         }
     }
-    assert_eq!(collection_count, 11, "the second crawl adds no Collection");
-    assert_eq!(image_collection_count, 12);
+    assert_eq!(collection_count, 18, "the second crawl adds no Collection");
+    assert_eq!(image_collection_count, 20);
 
     assert_eq!(
         fetch_work(&env.settings).await,
-        (12, 0),
+        (20, 0),
         "the first crawl fetched every Image Collection, so no Fetch is pending"
     );
 }
@@ -1293,7 +1301,7 @@ async fn a_re_crawl_follows_a_merged_designer_to_the_survivor() {
     crawl(&env.settings).await;
 
     let designers = storage.designers().await.expect("read the Designers");
-    assert_eq!(designers.len(), 10, "the Merge changed no surviving count");
+    assert_eq!(designers.len(), 15, "the Merge changed no surviving count");
     assert!(
         designers.iter().any(|designer| designer.id == survivor),
         "the survivor is read"
@@ -1325,7 +1333,7 @@ async fn a_re_crawl_follows_a_merged_designer_to_the_survivor() {
         .fetch_one(&mut connection)
         .await
         .expect("count every Designer");
-    assert_eq!(total, 11, "the re-crawl creates no Designer");
+    assert_eq!(total, 16, "the re-crawl creates no Designer");
 }
 
 #[tokio::test]
@@ -1416,4 +1424,206 @@ async fn a_re_crawl_keeps_the_survivors_own_collection() {
             .await
             .expect("count the failed pages");
     assert_eq!(failed, 0, "no page fails: {failed}");
+}
+
+fn city(country: &str, name: &str) -> City {
+    City {
+        country: country.to_string(),
+        name: name.to_string(),
+    }
+}
+
+/// Whether the Worker logged a warning that contains the fragment.
+fn warned(logs: &[String], fragment: &str) -> bool {
+    logs.iter().any(|line| {
+        let value: Value = serde_json::from_str(line).expect("a JSON log line");
+        value.get("level").and_then(Value::as_str) == Some("WARN") && line.contains(fragment)
+    })
+}
+
+async fn image_collection_refs(
+    storage: &Storage,
+    designers: &[runway_storage::Designer],
+) -> Vec<String> {
+    let mut refs = Vec::new();
+    for designer in designers {
+        for collection in storage
+            .designer_collections(designer.id)
+            .await
+            .expect("read a Designer's Collections")
+        {
+            for image_collection in storage
+                .collection_image_collections(collection.id)
+                .await
+                .expect("read a Collection's Image Collections")
+            {
+                refs.push(image_collection.source_ref);
+            }
+        }
+    }
+    refs.sort();
+    refs
+}
+
+#[tokio::test]
+async fn a_crawl_gives_each_collection_the_city_of_its_place() {
+    let env = fresh_env().await;
+    let logs = crawl(&env.settings).await;
+
+    let storage = Storage::connect(&env.settings)
+        .await
+        .expect("the storage crate connects");
+    let designers = storage.designers().await.expect("read the Designers");
+
+    let chanel = designs_with(&storage, &designers, "CHANEL").await;
+    assert_eq!(
+        chanel[0].city,
+        Some(city("France", "Paris")),
+        "the s_p label gives the place's country"
+    );
+
+    let fashion_east = designs_with(&storage, &designers, "Fashion East").await;
+    assert_eq!(
+        fashion_east[0].city,
+        Some(city("Peru", "Lima")),
+        "the fallback table gives Lima its country"
+    );
+
+    let loewe = designs_with(&storage, &designers, "Loewe").await;
+    assert_eq!(loewe[0].city, None, "an empty place means no City");
+
+    let fendi = designs_with(&storage, &designers, "Fendi").await;
+    assert_eq!(fendi[0].city, None, "an unknown place means no City");
+    assert!(
+        warned(&logs, "Atlantis"),
+        "the Worker warns, naming the place: {logs:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_bridal_row_is_a_bridal_collection_of_kind_runway() {
+    let env = fresh_env().await;
+    crawl(&env.settings).await;
+
+    let storage = Storage::connect(&env.settings)
+        .await
+        .expect("the storage crate connects");
+    let designers = storage.designers().await.expect("read the Designers");
+
+    let amarca = designs_with(&storage, &designers, "Amarca").await;
+    assert_eq!(
+        amarca.len(),
+        2,
+        "the Bridal presentation is apart from the Ready-to-Wear one"
+    );
+    let bridal = amarca
+        .iter()
+        .find(|collection| collection.category == Category::Bridal)
+        .expect("nature Ready-to-Wear gives Category Bridal");
+    let ready_to_wear = amarca
+        .iter()
+        .find(|collection| collection.category == Category::ReadyToWear)
+        .expect("the Runway Collection row gives Category Ready-to-Wear");
+    assert_ne!(bridal.id, ready_to_wear.id);
+    for collection in [bridal, ready_to_wear] {
+        assert_eq!(
+            collection.season,
+            Season {
+                year: 2027,
+                term: SeasonTerm::SpringSummer
+            }
+        );
+        assert_eq!(collection.gender, Gender::Women);
+        assert_eq!(collection.city, Some(city("Spain", "Barcelona")));
+    }
+    let bridal_images = storage
+        .collection_image_collections(bridal.id)
+        .await
+        .expect("read the Bridal Collection's Image Collections");
+    assert_eq!(bridal_images.len(), 1);
+    assert_eq!(bridal_images[0].kind, ImageCollectionKind::Runway);
+
+    let angel_sanchez = designs_with(&storage, &designers, "Angel Sanchez").await;
+    assert_eq!(angel_sanchez.len(), 1);
+    assert_eq!(
+        angel_sanchez[0].category,
+        Category::Bridal,
+        "an empty nature gives Category Bridal too"
+    );
+    assert_eq!(
+        angel_sanchez[0].season,
+        Season {
+            year: 2004,
+            term: SeasonTerm::YearOnly
+        }
+    );
+    assert_eq!(angel_sanchez[0].city, Some(city("USA", "New York")));
+    let images = storage
+        .collection_image_collections(angel_sanchez[0].id)
+        .await
+        .expect("read the Bridal Collection's Image Collections");
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].kind, ImageCollectionKind::Runway);
+}
+
+#[tokio::test]
+async fn a_street_style_row_stores_nothing() {
+    let env = fresh_env().await;
+    crawl(&env.settings).await;
+
+    let storage = Storage::connect(&env.settings)
+        .await
+        .expect("the storage crate connects");
+    let designers = storage.designers().await.expect("read the Designers");
+    assert!(
+        designers
+            .iter()
+            .all(|designer| !designer.name.trim().eq_ignore_ascii_case("Off-White")),
+        "the skipped row creates no Designer"
+    );
+
+    let refs = image_collection_refs(&storage, &designers).await;
+    assert!(
+        !refs.contains(&"58100".to_string()),
+        "the Street Style row stores no Image Collection: {refs:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_second_crawl_creates_no_duplicate_city_and_keeps_the_first() {
+    let env = fresh_env().await;
+    crawl(&env.settings).await;
+    let logs = crawl(&env.settings).await;
+
+    let storage = Storage::connect(&env.settings)
+        .await
+        .expect("the storage crate connects");
+
+    let cities: i64 = sqlx::query_scalar("SELECT count(*) FROM city")
+        .fetch_one(&mut connection(&env.settings).await)
+        .await
+        .expect("count the Cities");
+    assert_eq!(cities, 6, "the second crawl adds no City");
+
+    let designers = storage.designers().await.expect("read the Designers");
+    let prada = designs_with(&storage, &designers, "Prada").await;
+    let spring_2027 = prada
+        .iter()
+        .find(|collection| {
+            collection.season
+                == Season {
+                    year: 2027,
+                    term: SeasonTerm::SpringSummer,
+                }
+        })
+        .expect("Prada's Spring / Summer 2027 Collection");
+    assert_eq!(
+        spring_2027.city,
+        Some(city("France", "Paris")),
+        "page 0's City stays when page 1 gives another"
+    );
+    assert!(
+        warned(&logs, "Milan"),
+        "the later row's City is logged: {logs:?}"
+    );
 }
