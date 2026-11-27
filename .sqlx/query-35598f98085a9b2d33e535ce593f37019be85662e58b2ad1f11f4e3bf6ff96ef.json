@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH RECURSIVE\n            designers AS (\n                SELECT $1::bigint AS id\n                UNION\n                SELECT d.id\n                  FROM designer d\n                  JOIN designers ON d.merged_into_id = designers.id\n            ),\n            matches AS (\n                SELECT c.id, c.merged_into_id\n                  FROM collection c\n                 WHERE c.designer_id IN (SELECT id FROM designers)\n                   AND c.season_year = $2::smallint\n                   AND c.season_term = $3::text::season_term\n                   AND c.category = $4::text::category\n                   AND c.gender = $5::text::gender\n            ),\n            chain AS (\n                SELECT id, merged_into_id FROM matches\n                UNION\n                SELECT c.id, c.merged_into_id\n                  FROM collection c\n                  JOIN chain ON c.id = chain.merged_into_id\n            )\n        SELECT id AS \"id!\" FROM chain WHERE merged_into_id IS NULL\n        ORDER BY id\n        LIMIT 1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int2",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "35598f98085a9b2d33e535ce593f37019be85662e58b2ad1f11f4e3bf6ff96ef"
+}

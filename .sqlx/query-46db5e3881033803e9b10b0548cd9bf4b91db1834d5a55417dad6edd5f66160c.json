@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO collection_source_link (collection_id, source_id)\n         VALUES ($1, $2::smallint)\n         ON CONFLICT (collection_id, source_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int2"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "46db5e3881033803e9b10b0548cd9bf4b91db1834d5a55417dad6edd5f66160c"
+}

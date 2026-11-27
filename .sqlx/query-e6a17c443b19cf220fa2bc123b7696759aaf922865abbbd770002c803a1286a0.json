@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO image_collection (source_id, ref, url, collection_id, kind)\n         VALUES ($1::smallint, $2::text::source_ref, $3::text::http_url, $4,\n                 $5::text::image_collection_kind)\n         ON CONFLICT (source_id, ref) DO UPDATE\n            SET url = EXCLUDED.url,\n                collection_id = EXCLUDED.collection_id,\n                kind = EXCLUDED.kind\n         RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "image_collection",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int2",
+        "Text",
+        "Text",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e6a17c443b19cf220fa2bc123b7696759aaf922865abbbd770002c803a1286a0"
+}

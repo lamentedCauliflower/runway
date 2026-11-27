@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE collection SET designer_id = $1\n                  WHERE id = $2 AND designer_id <> $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a2c8fd91a9a79b7ceeb07510e2cde5b154829a1ce02552cb00cc7f172b066e69"
+}

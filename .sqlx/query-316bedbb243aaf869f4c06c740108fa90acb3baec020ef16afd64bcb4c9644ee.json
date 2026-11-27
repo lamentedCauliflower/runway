@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE listing_page_work\n                SET state = 'done', claimed_at = NULL, lease_expires_at = NULL\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "316bedbb243aaf869f4c06c740108fa90acb3baec020ef16afd64bcb4c9644ee"
+}

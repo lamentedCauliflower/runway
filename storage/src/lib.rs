@@ -1,13 +1,16 @@
 //! The catalogue's only way in and out of Postgres and S3.
 //!
-//! This slice offers the Worker skeleton's needs: connect, apply the embedded
-//! migrations, ensure the bucket, register a Source and list Sources.
+//! This slice offers Discovery's needs: the Source's listing walk, upserting
+//! Designers, Collections and Image Collections, enqueuing the Fetches they
+//! need, and the catalogue reads the Worker and its tests use.
 
 use anyhow::{Context, Result};
 use aws_sdk_s3::Client as S3;
 use aws_sdk_s3::config::{Credentials, Region};
+use chrono::{DateTime, Utc};
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::{Postgres, Transaction};
 
 /// The migrations are the catalogue's schema contract (0001 onwards).
 static MIGRATIONS: Migrator = sqlx::migrate!("../migrations");
@@ -20,6 +23,142 @@ pub struct Settings {
     pub s3_bucket: String,
     pub s3_access_key_id: String,
     pub s3_secret_access_key: String,
+}
+
+/// The four terms a Season may add to its year, or the year alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(type_name = "season_term", rename_all = "snake_case")]
+pub enum SeasonTerm {
+    YearOnly,
+    Cruise,
+    SpringSummer,
+    Prefall,
+    FallWinter,
+}
+
+impl SeasonTerm {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::YearOnly => "year_only",
+            Self::Cruise => "cruise",
+            Self::SpringSummer => "spring_summer",
+            Self::Prefall => "prefall",
+            Self::FallWinter => "fall_winter",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Season {
+    pub year: i16,
+    pub term: SeasonTerm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(type_name = "category", rename_all = "snake_case")]
+pub enum Category {
+    ReadyToWear,
+    HauteCouture,
+    Swim,
+    Bridal,
+}
+
+impl Category {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadyToWear => "ready_to_wear",
+            Self::HauteCouture => "haute_couture",
+            Self::Swim => "swim",
+            Self::Bridal => "bridal",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(type_name = "gender", rename_all = "snake_case")]
+pub enum Gender {
+    Women,
+    Men,
+}
+
+impl Gender {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Women => "women",
+            Self::Men => "men",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(type_name = "image_collection_kind", rename_all = "snake_case")]
+pub enum ImageCollectionKind {
+    Runway,
+    Details,
+    Atmosphere,
+    Backstage,
+    Lookbook,
+}
+
+impl ImageCollectionKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Runway => "runway",
+            Self::Details => "details",
+            Self::Atmosphere => "atmosphere",
+            Self::Backstage => "backstage",
+            Self::Lookbook => "lookbook",
+        }
+    }
+}
+
+/// One listing row's catalogue meaning, as a Source reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageCollectionDescriptor {
+    pub designer_name: String,
+    pub season: Season,
+    pub category: Category,
+    pub gender: Gender,
+    pub kind: ImageCollectionKind,
+    pub source_ref: String,
+    pub source_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Designer {
+    pub id: i64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct City {
+    pub country: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Collection {
+    pub id: i64,
+    pub season: Season,
+    pub category: Category,
+    pub gender: Gender,
+    pub city: Option<City>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageCollection {
+    pub id: i64,
+    pub kind: ImageCollectionKind,
+    pub source_ref: String,
+    pub source_url: String,
+    pub reported_count: Option<i32>,
+    pub checked_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListingPageWork {
+    pub id: i64,
+    pub url: String,
 }
 
 pub struct Storage {
@@ -97,4 +236,464 @@ impl Storage {
             .await
             .context("listing the Sources")
     }
+
+    /// Store one listing row's Image Collection, with its Designer and
+    /// Collection, and enqueue the Fetch it needs, in one transaction.
+    pub async fn discover_image_collection(
+        &self,
+        source_id: i16,
+        descriptor: &ImageCollectionDescriptor,
+    ) -> Result<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("starting a Discovery transaction")?;
+        let designer_id = upsert_designer(&mut tx, source_id, &descriptor.designer_name).await?;
+        let collection_id = upsert_collection(&mut tx, source_id, designer_id, descriptor).await?;
+        let image_collection_id =
+            upsert_image_collection(&mut tx, source_id, collection_id, descriptor).await?;
+        enqueue_fetch(
+            &mut tx,
+            source_id,
+            image_collection_id,
+            &descriptor.source_ref,
+        )
+        .await?;
+        tx.commit()
+            .await
+            .context("committing a Discovery transaction")
+    }
+
+    /// Every surviving Designer, in normalised name order.
+    pub async fn designers(&self) -> Result<Vec<Designer>> {
+        sqlx::query_as!(
+            Designer,
+            "SELECT id, name::text AS \"name!\" FROM designer
+              WHERE merged_into_id IS NULL
+              ORDER BY normalise_name(name), id"
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("reading the Designers")
+    }
+
+    /// One surviving Designer's surviving Collections.
+    pub async fn designer_collections(&self, designer_id: i64) -> Result<Vec<Collection>> {
+        let rows = sqlx::query!(
+            r#"
+            SELECT c.id AS "id!",
+                   c.season_year::smallint AS "season_year!",
+                   c.season_term AS "season_term!: SeasonTerm",
+                   c.category AS "category!: Category",
+                   c.gender AS "gender!: Gender",
+                   city.country::text AS "country",
+                   city.name::text AS "city_name"
+              FROM collection c
+              LEFT JOIN collection_city cc ON cc.collection_id = c.id
+              LEFT JOIN city ON city.id = cc.city_id
+             WHERE c.designer_id = $1 AND c.merged_into_id IS NULL
+             ORDER BY c.season_year DESC, c.season_term, c.category, c.gender, c.id
+            "#,
+            designer_id
+        )
+        .fetch_all(&self.pool)
+        .await
+        .with_context(|| format!("reading Designer {designer_id}'s Collections"))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| Collection {
+                id: row.id,
+                season: Season {
+                    year: row.season_year,
+                    term: row.season_term,
+                },
+                category: row.category,
+                gender: row.gender,
+                city: match (row.country, row.city_name) {
+                    (Some(country), Some(name)) => Some(City { country, name }),
+                    _ => None,
+                },
+            })
+            .collect())
+    }
+
+    /// One Collection's Image Collections, with the check when one was made.
+    pub async fn collection_image_collections(
+        &self,
+        collection_id: i64,
+    ) -> Result<Vec<ImageCollection>> {
+        let rows = sqlx::query!(
+            r#"
+            SELECT ic.id AS "id!",
+                   ic.kind AS "kind!: ImageCollectionKind",
+                   ic.ref::text AS "source_ref!",
+                   ic.url::text AS "source_url!",
+                   (SELECT reported_count::integer
+                      FROM image_collection_check
+                     WHERE image_collection_id = ic.id) AS "reported_count",
+                   (SELECT checked_at
+                      FROM image_collection_check
+                     WHERE image_collection_id = ic.id) AS "checked_at"
+              FROM image_collection ic
+             WHERE ic.collection_id = $1
+             ORDER BY ic.kind, ic.ref
+            "#,
+            collection_id
+        )
+        .fetch_all(&self.pool)
+        .await
+        .with_context(|| format!("reading Collection {collection_id}'s Image Collections"))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| ImageCollection {
+                id: row.id,
+                kind: row.kind,
+                source_ref: row.source_ref,
+                source_url: row.source_url,
+                reported_count: row.reported_count,
+                checked_at: row.checked_at,
+            })
+            .collect())
+    }
+
+    /// Enqueue one listing page; a page already pending is a no-op.
+    pub async fn enqueue_listing_page(&self, source_id: i16, url: &str) -> Result<()> {
+        sqlx::query!(
+            "INSERT INTO listing_page_work (source_id, url, order_key)
+             VALUES ($1::smallint, $2::text::http_url, 0)
+             ON CONFLICT (source_id, url) WHERE state IN ('queued', 'running')
+             DO NOTHING",
+            source_id,
+            url
+        )
+        .execute(&self.pool)
+        .await
+        .with_context(|| format!("enqueuing the listing page {url}"))?;
+        Ok(())
+    }
+
+    /// Claim one pending listing page under a lease, if there is one.
+    pub async fn claim_listing_page(
+        &self,
+        source_id: i16,
+        lease_seconds: f64,
+    ) -> Result<Option<ListingPageWork>> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("starting a claim transaction")?;
+        let claimed = sqlx::query_as!(
+            ListingPageWork,
+            r#"
+            WITH claimed AS (
+                SELECT id
+                  FROM listing_page_work
+                 WHERE source_id = $1::smallint
+                   AND state IN ('queued', 'running')
+                   AND ((state = 'queued' AND not_before <= now())
+                     OR (state = 'running' AND lease_expires_at <= now()))
+                 ORDER BY order_key, id
+                 LIMIT 1
+                 FOR UPDATE SKIP LOCKED
+            )
+            UPDATE listing_page_work w
+               SET state = 'running',
+                   claimed_at = now(),
+                   lease_expires_at = now() + make_interval(secs => $2),
+                   attempts = w.attempts + 1
+              FROM claimed
+             WHERE w.id = claimed.id
+            RETURNING w.id, w.url::text AS "url!"
+            "#,
+            source_id,
+            lease_seconds
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .context("claiming a listing page")?;
+        tx.commit().await.context("committing a claim")?;
+        Ok(claimed)
+    }
+
+    pub async fn complete_listing_page(&self, id: i64) -> Result<()> {
+        sqlx::query!(
+            "UPDATE listing_page_work
+                SET state = 'done', claimed_at = NULL, lease_expires_at = NULL
+              WHERE id = $1",
+            id
+        )
+        .execute(&self.pool)
+        .await
+        .with_context(|| format!("completing listing page work {id}"))?;
+        Ok(())
+    }
+
+    pub async fn fail_listing_page(&self, id: i64, error: &str) -> Result<()> {
+        sqlx::query!(
+            "UPDATE listing_page_work
+                SET state = 'failed', last_error = $2::text::error_text,
+                    claimed_at = NULL, lease_expires_at = NULL
+              WHERE id = $1",
+            id,
+            error
+        )
+        .execute(&self.pool)
+        .await
+        .with_context(|| format!("failing listing page work {id}"))?;
+        Ok(())
+    }
+
+    /// The URLs of the Source's pending listing pages.
+    pub async fn pending_listing_page_urls(&self, source_id: i16) -> Result<Vec<String>> {
+        sqlx::query_scalar!(
+            "SELECT url::text AS \"url!\" FROM listing_page_work
+              WHERE source_id = $1::smallint AND state IN ('queued', 'running')
+              ORDER BY id",
+            source_id
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("reading the pending listing pages")
+    }
+
+    /// Record that a listing's latest walk completed.
+    pub async fn record_listing_walk(&self, source_id: i16, listing: &str) -> Result<()> {
+        sqlx::query!(
+            "INSERT INTO source_listing_walk (source_id, listing, completed_at)
+             VALUES ($1::smallint, $2::text::listing_key, now())
+             ON CONFLICT (source_id, listing)
+             DO UPDATE SET completed_at = EXCLUDED.completed_at",
+            source_id,
+            listing
+        )
+        .execute(&self.pool)
+        .await
+        .with_context(|| format!("recording the completed {listing} walk"))?;
+        Ok(())
+    }
+}
+
+/// Find the Designer by normalised name among all Designers, follow its Merge
+/// chain to the survivor, and create one only when there is none.
+async fn upsert_designer(
+    conn: &mut Transaction<'_, Postgres>,
+    source_id: i16,
+    name: &str,
+) -> Result<i64> {
+    let survivor = sqlx::query_scalar!(
+        r#"
+        WITH RECURSIVE chain AS (
+            SELECT id, merged_into_id
+              FROM designer
+             WHERE normalise_name(name) = normalise_name($1)
+            UNION
+            SELECT d.id, d.merged_into_id
+              FROM designer d
+              JOIN chain ON d.id = chain.merged_into_id
+        )
+        SELECT id AS "id!" FROM chain WHERE merged_into_id IS NULL
+        "#,
+        name
+    )
+    .fetch_optional(&mut **conn)
+    .await
+    .with_context(|| format!("finding the Designer named {name:?}"))?;
+
+    let designer_id = match survivor {
+        Some(id) => id,
+        None => sqlx::query_scalar!(
+            "INSERT INTO designer (name) VALUES ($1::text) RETURNING id",
+            name.trim()
+        )
+        .fetch_one(&mut **conn)
+        .await
+        .with_context(|| format!("creating the Designer named {name:?}"))?,
+    };
+
+    // firstVIEW wrote the name; keep it on the link, even if another row's
+    // spelling got there first.
+    sqlx::query!(
+        "INSERT INTO designer_source_link (designer_id, source_id, name)
+         VALUES ($1, $2::smallint, $3::text)
+         ON CONFLICT (designer_id, source_id) DO NOTHING",
+        designer_id,
+        source_id,
+        name
+    )
+    .execute(&mut **conn)
+    .await
+    .with_context(|| format!("linking Designer {designer_id} to its Source"))?;
+    Ok(designer_id)
+}
+
+/// Upsert the Collection on the surviving Designer, following the Collection's
+/// own Merge pointers too.
+async fn upsert_collection(
+    conn: &mut Transaction<'_, Postgres>,
+    source_id: i16,
+    designer_id: i64,
+    descriptor: &ImageCollectionDescriptor,
+) -> Result<i64> {
+    let survivor = sqlx::query_scalar!(
+        r#"
+        WITH RECURSIVE
+            designers AS (
+                SELECT $1::bigint AS id
+                UNION
+                SELECT d.id
+                  FROM designer d
+                  JOIN designers ON d.merged_into_id = designers.id
+            ),
+            matches AS (
+                SELECT c.id, c.merged_into_id
+                  FROM collection c
+                 WHERE c.designer_id IN (SELECT id FROM designers)
+                   AND c.season_year = $2::smallint
+                   AND c.season_term = $3::text::season_term
+                   AND c.category = $4::text::category
+                   AND c.gender = $5::text::gender
+            ),
+            chain AS (
+                SELECT id, merged_into_id FROM matches
+                UNION
+                SELECT c.id, c.merged_into_id
+                  FROM collection c
+                  JOIN chain ON c.id = chain.merged_into_id
+            )
+        SELECT id AS "id!" FROM chain WHERE merged_into_id IS NULL
+        ORDER BY id
+        LIMIT 1
+        "#,
+        designer_id,
+        descriptor.season.year,
+        descriptor.season.term.as_str(),
+        descriptor.category.as_str(),
+        descriptor.gender.as_str()
+    )
+    .fetch_optional(&mut **conn)
+    .await
+    .with_context(|| {
+        format!(
+            "finding {}'s {:?} Collection",
+            descriptor.designer_name, descriptor.season
+        )
+    })?;
+
+    let collection_id = match survivor {
+        Some(id) => {
+            // A Merge may have left this Collection on a Designer that was
+            // folded into the survivor; Discovery attaches it to the survivor
+            // when it re-observes the Collection.
+            sqlx::query!(
+                "UPDATE collection SET designer_id = $1
+                  WHERE id = $2 AND designer_id <> $1",
+                designer_id,
+                id
+            )
+            .execute(&mut **conn)
+            .await
+            .with_context(|| format!("attaching Collection {id} to Designer {designer_id}"))?;
+            id
+        }
+        None => sqlx::query_scalar!(
+            "INSERT INTO collection
+                 (designer_id, season_year, season_term, category, gender)
+             VALUES ($1, $2::smallint, $3::text::season_term,
+                     $4::text::category, $5::text::gender)
+             RETURNING id",
+            designer_id,
+            descriptor.season.year,
+            descriptor.season.term.as_str(),
+            descriptor.category.as_str(),
+            descriptor.gender.as_str()
+        )
+        .fetch_one(&mut **conn)
+        .await
+        .with_context(|| {
+            format!(
+                "creating {}'s {:?} Collection",
+                descriptor.designer_name, descriptor.season
+            )
+        })?,
+    };
+
+    sqlx::query!(
+        "INSERT INTO collection_source_link (collection_id, source_id)
+         VALUES ($1, $2::smallint)
+         ON CONFLICT (collection_id, source_id) DO NOTHING",
+        collection_id,
+        source_id
+    )
+    .execute(&mut **conn)
+    .await
+    .with_context(|| format!("linking Collection {collection_id} to its Source"))?;
+    Ok(collection_id)
+}
+
+async fn upsert_image_collection(
+    conn: &mut Transaction<'_, Postgres>,
+    source_id: i16,
+    collection_id: i64,
+    descriptor: &ImageCollectionDescriptor,
+) -> Result<i64> {
+    sqlx::query_scalar!(
+        "INSERT INTO image_collection (source_id, ref, url, collection_id, kind)
+         VALUES ($1::smallint, $2::text::source_ref, $3::text::http_url, $4,
+                 $5::text::image_collection_kind)
+         ON CONFLICT (source_id, ref) DO UPDATE
+            SET url = EXCLUDED.url,
+                collection_id = EXCLUDED.collection_id,
+                kind = EXCLUDED.kind
+         RETURNING id",
+        source_id,
+        descriptor.source_ref,
+        descriptor.source_url,
+        collection_id,
+        descriptor.kind.as_str()
+    )
+    .fetch_one(&mut **conn)
+    .await
+    .with_context(|| {
+        format!(
+            "storing Image Collection {} for Collection {collection_id}",
+            descriptor.source_ref
+        )
+    })
+}
+
+/// Enqueue a Fetch for an Image Collection that has never been checked.
+async fn enqueue_fetch(
+    conn: &mut Transaction<'_, Postgres>,
+    source_id: i16,
+    image_collection_id: i64,
+    source_ref: &str,
+) -> Result<()> {
+    let checked = sqlx::query_scalar!(
+        "SELECT EXISTS (SELECT 1 FROM image_collection_check
+                         WHERE image_collection_id = $1) AS \"checked!\"",
+        image_collection_id
+    )
+    .fetch_one(&mut **conn)
+    .await
+    .with_context(|| format!("reading Image Collection {image_collection_id}'s check"))?;
+    if checked {
+        return Ok(());
+    }
+
+    sqlx::query!(
+        "INSERT INTO image_collection_fetch_work
+             (source_id, image_collection_ref, order_key)
+         VALUES ($1::smallint, $2::text::source_ref, 0)
+         ON CONFLICT (source_id, image_collection_ref)
+             WHERE state IN ('queued', 'running')
+         DO NOTHING",
+        source_id,
+        source_ref
+    )
+    .execute(&mut **conn)
+    .await
+    .with_context(|| format!("enqueuing Image Collection {image_collection_id}'s Fetch"))?;
+    Ok(())
 }

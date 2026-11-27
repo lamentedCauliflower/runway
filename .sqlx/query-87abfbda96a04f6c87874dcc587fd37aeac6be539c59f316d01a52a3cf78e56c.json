@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO source_listing_walk (source_id, listing, completed_at)\n             VALUES ($1::smallint, $2::text::listing_key, now())\n             ON CONFLICT (source_id, listing)\n             DO UPDATE SET completed_at = EXCLUDED.completed_at",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int2",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "87abfbda96a04f6c87874dcc587fd37aeac6be539c59f316d01a52a3cf78e56c"
+}
