@@ -50,6 +50,7 @@ pub async fn fetch<S: Source>(
                 source_id,
                 &work.source_url,
                 &work.source_ref,
+                work.order_key,
             ))
             .await
         {
@@ -82,6 +83,7 @@ async fn fetch_one<S: Source>(
     source_id: i16,
     image_collection_url: &str,
     image_collection_ref: &str,
+    order_key: i64,
 ) -> Result<()> {
     let url = source.image_collection_page_url(image_collection_url);
     let body = source.fetch(&url).await?;
@@ -91,6 +93,7 @@ async fn fetch_one<S: Source>(
             source_id,
             image_collection_ref,
             page.reported_count,
+            order_key,
             &page.images,
         )
         .await

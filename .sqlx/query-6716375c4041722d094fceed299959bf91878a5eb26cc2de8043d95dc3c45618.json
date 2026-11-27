@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO image_collection_fetch_work\n             (source_id, image_collection_ref, order_key)\n         VALUES ($1::smallint, $2::text::source_ref, $3)\n         ON CONFLICT (source_id, image_collection_ref)\n             WHERE state IN ('queued', 'running')\n         DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int2",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6716375c4041722d094fceed299959bf91878a5eb26cc2de8043d95dc3c45618"
+}

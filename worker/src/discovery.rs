@@ -3,6 +3,7 @@
 use anyhow::Result;
 use runway_storage::Storage;
 
+use crate::order::CrawlOrder;
 use crate::shutdown::{POLL, Shutdown};
 use crate::source::Source;
 
@@ -10,6 +11,7 @@ pub async fn discover<S: Source>(
     source: &S,
     storage: &Storage,
     source_id: i16,
+    order: CrawlOrder,
     lease_seconds: f64,
     shutdown: &mut Shutdown,
 ) -> Result<usize> {
@@ -43,6 +45,7 @@ pub async fn discover<S: Source>(
                 source,
                 storage,
                 source_id,
+                order,
                 &page.url,
                 &mut discovered,
             ))
@@ -74,6 +77,7 @@ async fn walk_page<S: Source>(
     source: &S,
     storage: &Storage,
     source_id: i16,
+    order: CrawlOrder,
     url: &str,
     discovered: &mut usize,
 ) -> Result<()> {
@@ -81,8 +85,9 @@ async fn walk_page<S: Source>(
     let page = source.parse_listing(url, &body)?;
 
     for descriptor in &page.image_collections {
+        let order_key = order.key(source.name(), &descriptor.source_ref, descriptor.season);
         storage
-            .discover_image_collection(source_id, descriptor)
+            .discover_image_collection(source_id, descriptor, order_key)
             .await?;
         *discovered += 1;
     }
