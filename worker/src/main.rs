@@ -73,9 +73,15 @@ async fn run() -> Result<()> {
     );
 
     let lease_seconds = lease.as_secs_f64();
-    let discovered =
-        discovery::discover(&source, &storage, source_id, order, lease_seconds, &mut shutdown)
-            .await?;
+    let discovered = discovery::discover(
+        &source,
+        &storage,
+        source_id,
+        order,
+        lease_seconds,
+        &mut shutdown,
+    )
+    .await?;
     tracing::info!(
         step = "discovery",
         discovered,

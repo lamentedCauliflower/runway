@@ -38,7 +38,8 @@ impl CrawlOrder {
                 };
                 let season = (i64::from(season.year) - 1900) * 5 + term;
                 let tiebreak = digest(&[source.as_bytes(), b"\0", source_ref.as_bytes()]);
-                let within = u32::from_be_bytes(tiebreak[..4].try_into().expect("sha256 is 32 bytes"));
+                let within =
+                    u32::from_be_bytes(tiebreak[..4].try_into().expect("sha256 is 32 bytes"));
                 (season << 32) | i64::from(within)
             }
             // A fixed algorithm, so every run and every build agrees on the
@@ -106,8 +107,10 @@ mod tests {
 
     #[test]
     fn oldest_breaks_a_tie_by_the_source_id() {
-        let one = CrawlOrder::Oldest.key("firstview", "58096", season(2027, SeasonTerm::SpringSummer));
-        let other = CrawlOrder::Oldest.key("firstview", "58097", season(2027, SeasonTerm::SpringSummer));
+        let one =
+            CrawlOrder::Oldest.key("firstview", "58096", season(2027, SeasonTerm::SpringSummer));
+        let other =
+            CrawlOrder::Oldest.key("firstview", "58097", season(2027, SeasonTerm::SpringSummer));
         assert_ne!(one, other, "two Image Collections of one Season keep apart");
     }
 
@@ -116,7 +119,11 @@ mod tests {
         // sha256(42_u64.to_be_bytes() ++ "firstview" ++ 0 ++ "58096")'s first
         // 8 bytes, an independent source of truth for the fixed algorithm.
         assert_eq!(
-            key(CrawlOrder::Random { seed: 42 }, 2027, SeasonTerm::SpringSummer),
+            key(
+                CrawlOrder::Random { seed: 42 },
+                2027,
+                SeasonTerm::SpringSummer
+            ),
             -6220545082590778899
         );
     }
@@ -124,8 +131,16 @@ mod tests {
     #[test]
     fn another_seed_gives_another_key() {
         assert_ne!(
-            key(CrawlOrder::Random { seed: 42 }, 2027, SeasonTerm::SpringSummer),
-            key(CrawlOrder::Random { seed: 43 }, 2027, SeasonTerm::SpringSummer)
+            key(
+                CrawlOrder::Random { seed: 42 },
+                2027,
+                SeasonTerm::SpringSummer
+            ),
+            key(
+                CrawlOrder::Random { seed: 43 },
+                2027,
+                SeasonTerm::SpringSummer
+            )
         );
     }
 }

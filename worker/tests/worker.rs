@@ -448,8 +448,7 @@ impl Worker {
         lease: Option<&str>,
     ) -> Self {
         let envs = lease.map(|lease| ("RUNWAY_LEASE_DURATION", lease));
-        Self::start_with_env(settings, fake, &envs.into_iter().collect::<Vec<_>>())
-            .await
+        Self::start_with_env(settings, fake, &envs.into_iter().collect::<Vec<_>>()).await
     }
 
     async fn start_with_env(
@@ -964,7 +963,10 @@ async fn random_crawl(seed: &str) -> Vec<String> {
     crawl_with_env(
         &env.settings,
         &fake,
-        &[("RUNWAY_CRAWL_ORDER", "random"), ("RUNWAY_CRAWL_SEED", seed)],
+        &[
+            ("RUNWAY_CRAWL_ORDER", "random"),
+            ("RUNWAY_CRAWL_SEED", seed),
+        ],
     )
     .await;
     fetched(&fake)
@@ -1324,9 +1326,9 @@ async fn a_crawl_stores_designers_collections_and_image_collections() {
     assert_eq!(
         all_refs,
         [
-            "1001", "1002", "1003", "2046", "2063", "3001", "3421", "4102", "54773",
-            "57818", "57819", "57861", "57865", "57879", "57934", "58096", "58097",
-            "58101", "58102", "58103", "58104", "58105", "58106",
+            "1001", "1002", "1003", "2046", "2063", "3001", "3421", "4102", "54773", "57818",
+            "57819", "57861", "57865", "57879", "57934", "58096", "58097", "58101", "58102",
+            "58103", "58104", "58105", "58106",
         ],
         "every listing row but the Street Style one, both pages of Women and the Men page"
     );
