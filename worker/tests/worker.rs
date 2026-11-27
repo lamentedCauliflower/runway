@@ -849,16 +849,17 @@ async fn crawl_with_recheck(
     logs
 }
 
-/// Make one Image Collection's check old enough for the Recheck to find it.
-async fn age_check(settings: &Settings, reference: &str) {
+/// Make one Image Collection's check `age` old, so the Recheck finds it.
+async fn age_check(settings: &Settings, reference: &str, age: &str) {
     sqlx::query(
         "UPDATE image_collection_check c
-            SET checked_at = now() - interval '1 hour'
+            SET checked_at = now() - $2::text::interval
            FROM image_collection ic
           WHERE ic.id = c.image_collection_id
             AND ic.ref = $1::text::source_ref",
     )
     .bind(reference)
+    .bind(age)
     .execute(&mut connection(settings).await)
     .await
     .unwrap_or_else(|err| panic!("age Image Collection {reference}'s check: {err}"));
@@ -1123,6 +1124,26 @@ async fn within_one_year_the_year_alone_comes_before_cruise_and_spring_summer() 
 }
 
 #[tokio::test]
+async fn a_recheck_enqueued_fetch_follows_the_crawl_order() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    crawl_with(&env.settings, &fake).await;
+    let before = fetched(&fake).len();
+
+    // Only these two checks are due: the 2027 one ages first, so insertion
+    // order would fetch it first, and the Season's key puts 1989 first.
+    age_check(&env.settings, "58096", "2 hours").await;
+    age_check(&env.settings, "1001", "3 hours").await;
+    crawl_with_recheck(&env.settings, &fake, "5400s").await;
+
+    assert_eq!(
+        fetched(&fake)[before..],
+        ["1001", "58096"],
+        "a Recheck enqueues its Fetch under the Season's Crawl Order key"
+    );
+}
+
+#[tokio::test]
 async fn a_second_crawl_keeps_the_images_and_queues_no_second_download() {
     let env = fresh_env().await;
     crawl(&env.settings).await;
@@ -1178,7 +1199,7 @@ async fn a_recheck_of_an_unchanged_image_collection_updates_only_its_check_time(
     let pages_before = collection_page_requests(&fake, "58096").len();
     let files_before = image_file_requests(&fake, "58096").len();
 
-    age_check(&env.settings, "58096").await;
+    age_check(&env.settings, "58096", "1 hour").await;
     crawl_with_recheck(&env.settings, &fake, "2s").await;
 
     let after = image_collection(&storage, "58096").await;
@@ -1219,7 +1240,7 @@ async fn a_recheck_of_a_grown_image_collection_adds_its_new_images_and_rendition
         "58096",
         include_str!("fixtures/firstview/collection-58096-grown.html"),
     );
-    age_check(&env.settings, "58096").await;
+    age_check(&env.settings, "58096", "1 hour").await;
     crawl_with_recheck(&env.settings, &fake, "2s").await;
 
     let storage = Storage::connect(&env.settings)
@@ -1260,7 +1281,7 @@ async fn a_recheck_of_a_shrunk_image_collection_keeps_the_vanished_image() {
         "58096",
         include_str!("fixtures/firstview/collection-58096-shrunk.html"),
     );
-    age_check(&env.settings, "58096").await;
+    age_check(&env.settings, "58096", "1 hour").await;
     crawl_with_recheck(&env.settings, &fake, "2s").await;
 
     let storage = Storage::connect(&env.settings)

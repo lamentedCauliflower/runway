@@ -96,6 +96,7 @@ async fn run() -> Result<()> {
         &source,
         &storage,
         source_id,
+        order,
         lease_seconds,
         recheck_age,
         &mut shutdown,

@@ -430,34 +430,67 @@ impl Storage {
             .collect())
     }
 
-    /// Enqueue a Fetch for every Image Collection whose last check is older
-    /// than `age_seconds`; one already pending is left alone.
-    pub async fn enqueue_due_image_collection_rechecks(
+    /// Every Image Collection whose last check is older than `age_seconds`,
+    /// with the Season its Crawl Order key needs.
+    pub async fn due_image_collection_rechecks(
         &self,
         source_id: i16,
         age_seconds: f64,
-    ) -> Result<usize> {
-        let enqueued = sqlx::query_scalar!(
+    ) -> Result<Vec<DueRecheck>> {
+        let rows = sqlx::query!(
             r#"
-            INSERT INTO image_collection_fetch_work
-                (source_id, image_collection_ref, order_key)
-            SELECT ic.source_id, ic.ref, 0
+            SELECT ic.ref::text AS "source_ref!",
+                   c.season_year::smallint AS "season_year!",
+                   c.season_term AS "season_term!: SeasonTerm"
               FROM image_collection ic
-              JOIN image_collection_check c ON c.image_collection_id = ic.id
+              JOIN collection c ON c.id = ic.collection_id
+              JOIN image_collection_check k ON k.image_collection_id = ic.id
              WHERE ic.source_id = $1::smallint
-               AND c.checked_at < now() - make_interval(secs => $2)
-            ON CONFLICT (source_id, image_collection_ref)
-                WHERE state IN ('queued', 'running')
-            DO NOTHING
-            RETURNING id
+               AND k.checked_at < now() - make_interval(secs => $2)
+             ORDER BY ic.ref
             "#,
             source_id,
             age_seconds
         )
         .fetch_all(&self.pool)
         .await
-        .context("enqueuing the due Image Collection rechecks")?;
-        Ok(enqueued.len())
+        .context("reading the due Image Collection rechecks")?;
+        Ok(rows
+            .into_iter()
+            .map(|row| DueRecheck {
+                source_ref: row.source_ref,
+                season: Season {
+                    year: row.season_year,
+                    term: row.season_term,
+                },
+            })
+            .collect())
+    }
+
+    /// Enqueue one Image Collection's recheck Fetch under its Crawl Order key;
+    /// one already pending is left alone. Returns whether a unit became due.
+    pub async fn enqueue_image_collection_recheck(
+        &self,
+        source_id: i16,
+        source_ref: &str,
+        order_key: i64,
+    ) -> Result<bool> {
+        let enqueued = sqlx::query_scalar!(
+            "INSERT INTO image_collection_fetch_work
+                 (source_id, image_collection_ref, order_key)
+             VALUES ($1::smallint, $2::text::source_ref, $3)
+             ON CONFLICT (source_id, image_collection_ref)
+                 WHERE state IN ('queued', 'running')
+             DO NOTHING
+             RETURNING id",
+            source_id,
+            source_ref,
+            order_key
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .with_context(|| format!("enqueuing Image Collection {source_ref}'s recheck"))?;
+        Ok(enqueued.is_some())
     }
 
     /// Enqueue one listing page; a page already pending is a no-op.

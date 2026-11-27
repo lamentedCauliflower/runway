@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::Result;
 use runway_storage::Storage;
 
+use crate::order::CrawlOrder;
 use crate::shutdown::{POLL, Shutdown};
 use crate::source::Source;
 
@@ -12,6 +13,7 @@ pub async fn fetch<S: Source>(
     source: &S,
     storage: &Storage,
     source_id: i16,
+    order: CrawlOrder,
     lease_seconds: f64,
     recheck_age: Duration,
     shutdown: &mut Shutdown,
@@ -29,9 +31,19 @@ pub async fn fetch<S: Source>(
         return Ok(0);
     }
 
-    let rechecks = storage
-        .enqueue_due_image_collection_rechecks(source_id, recheck_age.as_secs_f64())
+    let due = storage
+        .due_image_collection_rechecks(source_id, recheck_age.as_secs_f64())
         .await?;
+    let mut rechecks = 0;
+    for recheck in due {
+        let order_key = order.key(source.name(), &recheck.source_ref, recheck.season);
+        if storage
+            .enqueue_image_collection_recheck(source_id, &recheck.source_ref, order_key)
+            .await?
+        {
+            rechecks += 1;
+        }
+    }
     if rechecks > 0 {
         tracing::info!(rechecks, "enqueued the stale Image Collection rechecks");
     }
