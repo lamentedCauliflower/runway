@@ -11,6 +11,7 @@ rust-version = "1.99"
 anyhow = "1"
 aws-sdk-s3 = "1.162"
 chrono = "0.4"
+humantime = "2"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 scraper = "0.29"

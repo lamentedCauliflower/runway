@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE image_collection_fetch_work\n                SET state = 'queued', claimed_at = NULL, lease_expires_at = NULL,\n                    attempts = GREATEST(attempts - 1, 0)::attempt_count\n              WHERE id = $1 AND state = 'running'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7f56eeceb9c44952af6c200ed63c28911d0cec933084bf6d10d0c8686f7b11d0"
+}

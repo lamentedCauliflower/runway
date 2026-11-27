@@ -3,13 +3,19 @@
 use anyhow::Result;
 use runway_storage::Storage;
 
+use crate::shutdown::{POLL, Shutdown};
 use crate::source::Source;
 
-/// Long enough that another task does not take a page this one is fetching.
-/// The setting that makes this configurable comes with the retry ticket.
-const LEASE_SECONDS: f64 = 300.0;
-
-pub async fn discover<S: Source>(source: &S, storage: &Storage, source_id: i16) -> Result<usize> {
+pub async fn discover<S: Source>(
+    source: &S,
+    storage: &Storage,
+    source_id: i16,
+    lease_seconds: f64,
+    shutdown: &mut Shutdown,
+) -> Result<usize> {
+    if shutdown.requested() {
+        return Ok(0);
+    }
     for listing in source.listings() {
         storage
             .enqueue_listing_page(source_id, &listing.first_page_url)
@@ -19,13 +25,35 @@ pub async fn discover<S: Source>(source: &S, storage: &Storage, source_id: i16) 
     let mut discovered = 0;
     loop {
         record_completed_walks(source, storage, source_id).await?;
-        let Some(page) = storage.claim_listing_page(source_id, LEASE_SECONDS).await? else {
+        if shutdown.requested() {
             break;
+        }
+        let Some(page) = storage.claim_listing_page(source_id, lease_seconds).await? else {
+            // Another task may still hold the lease on a page, or a backoff
+            // may end; a stop request ends the wait at once.
+            if !storage.pending_listing_pages(source_id).await? {
+                break;
+            }
+            shutdown.pause(POLL).await;
+            continue;
         };
 
-        match walk_page(source, storage, source_id, &page.url, &mut discovered).await {
-            Ok(()) => storage.complete_listing_page(page.id).await?,
-            Err(err) => {
+        match shutdown
+            .run(walk_page(
+                source,
+                storage,
+                source_id,
+                &page.url,
+                &mut discovered,
+            ))
+            .await
+        {
+            None => {
+                storage.release_listing_page(page.id).await?;
+                break;
+            }
+            Some(Ok(())) => storage.complete_listing_page(page.id).await?,
+            Some(Err(err)) => {
                 tracing::warn!(
                     page = %page.url,
                     error = format!("{err:#}"),

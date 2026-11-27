@@ -3,13 +3,19 @@
 use anyhow::Result;
 use runway_storage::Storage;
 
+use crate::shutdown::{POLL, Shutdown};
 use crate::source::Source;
 
-/// Long enough that another task does not take a Fetch this one is reading.
-/// The setting that makes this configurable comes with the retry ticket.
-const LEASE_SECONDS: f64 = 300.0;
-
-pub async fn fetch<S: Source>(source: &S, storage: &Storage, source_id: i16) -> Result<usize> {
+pub async fn fetch<S: Source>(
+    source: &S,
+    storage: &Storage,
+    source_id: i16,
+    lease_seconds: f64,
+    shutdown: &mut Shutdown,
+) -> Result<usize> {
+    if shutdown.requested() {
+        return Ok(0);
+    }
     let listings = source
         .listings()
         .iter()
@@ -22,27 +28,40 @@ pub async fn fetch<S: Source>(source: &S, storage: &Storage, source_id: i16) -> 
 
     let mut fetched = 0;
     loop {
+        if shutdown.requested() {
+            break;
+        }
         let Some(work) = storage
-            .claim_image_collection_fetch(source_id, LEASE_SECONDS)
+            .claim_image_collection_fetch(source_id, lease_seconds)
             .await?
         else {
-            break;
+            // Another task may still hold a lease on the last Fetch.
+            if !storage.pending_image_collection_fetches(source_id).await? {
+                break;
+            }
+            shutdown.pause(POLL).await;
+            continue;
         };
 
-        match fetch_one(
-            source,
-            storage,
-            source_id,
-            &work.source_url,
-            &work.source_ref,
-        )
-        .await
+        match shutdown
+            .run(fetch_one(
+                source,
+                storage,
+                source_id,
+                &work.source_url,
+                &work.source_ref,
+            ))
+            .await
         {
-            Ok(()) => {
+            None => {
+                storage.release_image_collection_fetch(work.id).await?;
+                break;
+            }
+            Some(Ok(())) => {
                 storage.complete_image_collection_fetch(work.id).await?;
                 fetched += 1;
             }
-            Err(err) => {
+            Some(Err(err)) => {
                 tracing::warn!(
                     image_collection = %work.source_ref,
                     error = format!("{err:#}"),

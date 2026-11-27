@@ -7,11 +7,9 @@ use anyhow::{Context, Result};
 use image::{DynamicImage, GenericImageView, ImageFormat, imageops::FilterType};
 use runway_storage::{ImageDownloadWork, RenditionKind, Storage};
 
+use crate::shutdown::{POLL, Shutdown};
 use crate::source::Source;
 
-/// Long enough that another task does not take an Image this one is storing.
-/// The setting that makes this configurable comes with the retry ticket.
-const LEASE_SECONDS: f64 = 300.0;
 const THUMBNAIL_LONGEST_SIDE: u32 = 512;
 
 struct DecodedImage {
@@ -25,22 +23,40 @@ struct Thumbnail {
     height: i32,
 }
 
-pub async fn download<S: Source>(source: &S, storage: &Storage, source_id: i16) -> Result<usize> {
+pub async fn download<S: Source>(
+    source: &S,
+    storage: &Storage,
+    source_id: i16,
+    lease_seconds: f64,
+    shutdown: &mut Shutdown,
+) -> Result<usize> {
     let mut downloaded = 0;
     loop {
+        if shutdown.requested() {
+            break;
+        }
         let Some(work) = storage
-            .claim_image_download(source_id, LEASE_SECONDS)
+            .claim_image_download(source_id, lease_seconds)
             .await?
         else {
-            break;
+            // Another task may still hold a lease on the last download.
+            if !storage.pending_image_downloads(source_id).await? {
+                break;
+            }
+            shutdown.pause(POLL).await;
+            continue;
         };
 
-        match download_one(source, storage, &work).await {
-            Ok(()) => {
+        match shutdown.run(download_one(source, storage, &work)).await {
+            None => {
+                storage.release_image_download(work.id).await?;
+                break;
+            }
+            Some(Ok(())) => {
                 storage.complete_image_download(work.id).await?;
                 downloaded += 1;
             }
-            Err(err) => {
+            Some(Err(err)) => {
                 tracing::warn!(
                     image = %work.source_ref,
                     error = format!("{err:#}"),

@@ -505,6 +505,35 @@ impl Storage {
         Ok(())
     }
 
+    /// Return a claimed listing page to its queue for a clean stop. The
+    /// interrupted try is not a failure, so it gives its attempt back.
+    pub async fn release_listing_page(&self, id: i64) -> Result<()> {
+        sqlx::query!(
+            "UPDATE listing_page_work
+                SET state = 'queued', claimed_at = NULL, lease_expires_at = NULL,
+                    attempts = GREATEST(attempts - 1, 0)::attempt_count
+              WHERE id = $1 AND state = 'running'",
+            id
+        )
+        .execute(&self.pool)
+        .await
+        .with_context(|| format!("releasing listing page work {id}"))?;
+        Ok(())
+    }
+
+    /// Whether any of the Source's listing pages is still queued or running.
+    pub async fn pending_listing_pages(&self, source_id: i16) -> Result<bool> {
+        let pending = sqlx::query_scalar!(
+            "SELECT count(*) AS \"pending!\" FROM listing_page_work
+              WHERE source_id = $1::smallint AND state IN ('queued', 'running')",
+            source_id
+        )
+        .fetch_one(&self.pool)
+        .await
+        .context("counting the pending listing pages")?;
+        Ok(pending > 0)
+    }
+
     /// The URLs of the Source's pending listing pages.
     pub async fn pending_listing_page_urls(&self, source_id: i16) -> Result<Vec<String>> {
         sqlx::query_scalar!(
@@ -643,6 +672,35 @@ impl Storage {
         .await
         .with_context(|| format!("failing Image Collection Fetch work {id}"))?;
         Ok(())
+    }
+
+    /// Return a claimed Fetch to its queue for a clean stop, giving its
+    /// attempt back because the stop is not a failure.
+    pub async fn release_image_collection_fetch(&self, id: i64) -> Result<()> {
+        sqlx::query!(
+            "UPDATE image_collection_fetch_work
+                SET state = 'queued', claimed_at = NULL, lease_expires_at = NULL,
+                    attempts = GREATEST(attempts - 1, 0)::attempt_count
+              WHERE id = $1 AND state = 'running'",
+            id
+        )
+        .execute(&self.pool)
+        .await
+        .with_context(|| format!("releasing Image Collection Fetch work {id}"))?;
+        Ok(())
+    }
+
+    /// Whether any of the Source's Fetches is still queued or running.
+    pub async fn pending_image_collection_fetches(&self, source_id: i16) -> Result<bool> {
+        let pending = sqlx::query_scalar!(
+            "SELECT count(*) AS \"pending!\" FROM image_collection_fetch_work
+              WHERE source_id = $1::smallint AND state IN ('queued', 'running')",
+            source_id
+        )
+        .fetch_one(&self.pool)
+        .await
+        .context("counting the pending Fetches")?;
+        Ok(pending > 0)
     }
 
     /// Apply one page of Images: upsert them in order, keep the ones the
@@ -837,6 +895,53 @@ impl Storage {
         .await
         .with_context(|| format!("failing Image download work {id}"))?;
         Ok(())
+    }
+
+    /// Return a claimed Image download to its queue for a clean stop, giving
+    /// its attempt back because the stop is not a failure.
+    pub async fn release_image_download(&self, id: i64) -> Result<()> {
+        sqlx::query!(
+            "UPDATE image_download_work
+                SET state = 'queued', claimed_at = NULL, lease_expires_at = NULL,
+                    attempts = GREATEST(attempts - 1, 0)::attempt_count
+              WHERE id = $1 AND state = 'running'",
+            id
+        )
+        .execute(&self.pool)
+        .await
+        .with_context(|| format!("releasing Image download work {id}"))?;
+        Ok(())
+    }
+
+    /// Whether any of the Source's Image downloads is still queued or running.
+    pub async fn pending_image_downloads(&self, source_id: i16) -> Result<bool> {
+        let pending = sqlx::query_scalar!(
+            "SELECT count(*) AS \"pending!\" FROM image_download_work
+              WHERE source_id = $1::smallint AND state IN ('queued', 'running')",
+            source_id
+        )
+        .fetch_one(&self.pool)
+        .await
+        .context("counting the pending Image downloads")?;
+        Ok(pending > 0)
+    }
+
+    /// How many of the Source's units are running, over every queue.
+    pub async fn running_work(&self, source_id: i16) -> Result<usize> {
+        let running = sqlx::query_scalar!(
+            "SELECT (SELECT count(*) FROM listing_page_work
+                      WHERE source_id = $1::smallint AND state = 'running')
+                  + (SELECT count(*) FROM image_collection_fetch_work
+                      WHERE source_id = $1::smallint AND state = 'running')
+                  + (SELECT count(*) FROM image_download_work
+                      WHERE source_id = $1::smallint AND state = 'running')
+                  AS \"running!\"",
+            source_id
+        )
+        .fetch_one(&self.pool)
+        .await
+        .context("counting the running work")?;
+        Ok(running as usize)
     }
 
     /// Store a Rendition's bytes once under their sha256, then record the

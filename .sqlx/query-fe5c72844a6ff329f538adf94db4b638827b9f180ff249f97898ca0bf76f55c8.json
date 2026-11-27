@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE listing_page_work\n                SET state = 'queued', claimed_at = NULL, lease_expires_at = NULL,\n                    attempts = GREATEST(attempts - 1, 0)::attempt_count\n              WHERE id = $1 AND state = 'running'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fe5c72844a6ff329f538adf94db4b638827b9f180ff249f97898ca0bf76f55c8"
+}
