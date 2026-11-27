@@ -1,5 +1,7 @@
 //! Fetch: read each discovered Image Collection's page and store its Images.
 
+use std::time::Duration;
+
 use anyhow::Result;
 use runway_storage::Storage;
 
@@ -11,6 +13,7 @@ pub async fn fetch<S: Source>(
     storage: &Storage,
     source_id: i16,
     lease_seconds: f64,
+    recheck_age: Duration,
     shutdown: &mut Shutdown,
 ) -> Result<usize> {
     if shutdown.requested() {
@@ -24,6 +27,13 @@ pub async fn fetch<S: Source>(
     if !storage.has_completed_walks(source_id, &listings).await? {
         tracing::info!("not fetching: Discovery has not walked every listing yet");
         return Ok(0);
+    }
+
+    let rechecks = storage
+        .enqueue_due_image_collection_rechecks(source_id, recheck_age.as_secs_f64())
+        .await?;
+    if rechecks > 0 {
+        tracing::info!(rechecks, "enqueued the stale Image Collection rechecks");
     }
 
     let mut fetched = 0;

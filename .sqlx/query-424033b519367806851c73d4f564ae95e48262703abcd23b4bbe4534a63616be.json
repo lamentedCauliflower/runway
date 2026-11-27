@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE image_collection_check c\n                    SET checked_at = now()\n                   FROM image_collection ic\n                  WHERE ic.id = c.image_collection_id\n                    AND ic.source_id = $1::smallint\n                    AND ic.ref = $2::text::source_ref",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int2",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "424033b519367806851c73d4f564ae95e48262703abcd23b4bbe4534a63616be"
+}

@@ -223,6 +223,14 @@ pub struct ImageCollectionFetchWork {
     pub order_key: i64,
 }
 
+/// One Image Collection whose last check is old enough for a Recheck, with
+/// what its Crawl Order key needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DueRecheck {
+    pub source_ref: String,
+    pub season: Season,
+}
+
 pub struct Storage {
     pool: PgPool,
     s3: S3,
@@ -420,6 +428,36 @@ impl Storage {
                 checked_at: row.checked_at,
             })
             .collect())
+    }
+
+    /// Enqueue a Fetch for every Image Collection whose last check is older
+    /// than `age_seconds`; one already pending is left alone.
+    pub async fn enqueue_due_image_collection_rechecks(
+        &self,
+        source_id: i16,
+        age_seconds: f64,
+    ) -> Result<usize> {
+        let enqueued = sqlx::query_scalar!(
+            r#"
+            INSERT INTO image_collection_fetch_work
+                (source_id, image_collection_ref, order_key)
+            SELECT ic.source_id, ic.ref, 0
+              FROM image_collection ic
+              JOIN image_collection_check c ON c.image_collection_id = ic.id
+             WHERE ic.source_id = $1::smallint
+               AND c.checked_at < now() - make_interval(secs => $2)
+            ON CONFLICT (source_id, image_collection_ref)
+                WHERE state IN ('queued', 'running')
+            DO NOTHING
+            RETURNING id
+            "#,
+            source_id,
+            age_seconds
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("enqueuing the due Image Collection rechecks")?;
+        Ok(enqueued.len())
     }
 
     /// Enqueue one listing page; a page already pending is a no-op.
@@ -725,6 +763,45 @@ impl Storage {
             .begin()
             .await
             .context("starting an Image Collection apply transaction")?;
+        let previous = sqlx::query_scalar!(
+            r#"
+            SELECT c.reported_count::integer AS "reported_count!"
+              FROM image_collection_check c
+              JOIN image_collection ic ON ic.id = c.image_collection_id
+             WHERE ic.source_id = $1::smallint AND ic.ref = $2::text::source_ref
+             FOR UPDATE OF c
+            "#,
+            source_id,
+            image_collection_ref
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .with_context(|| format!("reading Image Collection {image_collection_ref}'s last count"))?;
+
+        // An unchanged count means nothing on the page moved, so leave the
+        // Images alone and record only that the page was read again.
+        if previous == Some(reported_count) {
+            sqlx::query!(
+                "UPDATE image_collection_check c
+                    SET checked_at = now()
+                   FROM image_collection ic
+                  WHERE ic.id = c.image_collection_id
+                    AND ic.source_id = $1::smallint
+                    AND ic.ref = $2::text::source_ref",
+                source_id,
+                image_collection_ref
+            )
+            .execute(&mut *tx)
+            .await
+            .with_context(|| {
+                format!("recording Image Collection {image_collection_ref}'s check")
+            })?;
+            tx.commit()
+                .await
+                .context("committing an unchanged Image Collection check")?;
+            return Ok(());
+        }
+
         // A reordered show moves positions past each other before it settles.
         sqlx::query("SET CONSTRAINTS image_listed_position_excl DEFERRED")
             .execute(&mut *tx)

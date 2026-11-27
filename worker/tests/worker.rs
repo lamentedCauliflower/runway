@@ -59,6 +59,8 @@ struct FakeState {
     image_delay_ms: AtomicU64,
     requests: Mutex<Vec<String>>,
     images: Mutex<HashMap<String, Vec<u8>>>,
+    /// Image Collection pages a test changed since the first crawl.
+    pages: Mutex<HashMap<String, String>>,
 }
 
 impl FakeFirstView {
@@ -151,6 +153,14 @@ impl FakeFirstView {
             .store(delay.as_millis() as u64, Ordering::SeqCst);
     }
 
+    fn set_image_collection_page(&self, reference: &str, body: &str) {
+        self.state
+            .pages
+            .lock()
+            .expect("the fake firstVIEW's page overrides")
+            .insert(reference.to_string(), body.to_string());
+    }
+
     fn image_requests(&self) -> Vec<String> {
         self.state
             .requests
@@ -207,10 +217,20 @@ fn route_firstview(state: &FakeState, target: &str) -> (u16, &'static str, &'sta
         if parameter("list") != Some("all") {
             return (404, "Not Found", "text/plain", Vec::new());
         }
-        let body = match parameter("id") {
-            Some("58096") => include_str!("fixtures/firstview/collection-58096.html"),
-            Some("58097") => include_str!("fixtures/firstview/collection-58097.html"),
-            Some("1001") => include_str!("fixtures/firstview/collection-1001.html"),
+        let id = parameter("id").unwrap_or("");
+        if let Some(body) = state
+            .pages
+            .lock()
+            .expect("the fake firstVIEW's page overrides")
+            .get(id)
+        {
+            let body = body.clone();
+            return html(&body);
+        }
+        let body = match id {
+            "58096" => include_str!("fixtures/firstview/collection-58096.html"),
+            "58097" => include_str!("fixtures/firstview/collection-58097.html"),
+            "1001" => include_str!("fixtures/firstview/collection-1001.html"),
             _ => include_str!("fixtures/firstview/collection-empty.html"),
         };
         return html(body);
@@ -407,6 +427,15 @@ fn worker_command_with(
     fake: &FakeFirstView,
     envs: &[(&str, &str)],
 ) -> Command {
+    worker_command_with_options(settings, fake, envs, None)
+}
+
+fn worker_command_with_options(
+    settings: &Settings,
+    fake: &FakeFirstView,
+    envs: &[(&str, &str)],
+    recheck_age: Option<&str>,
+) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_runway-worker"));
     command
         .env("DATABASE_URL", &settings.database_url)
@@ -421,6 +450,9 @@ fn worker_command_with(
         .env("RUNWAY_FIRSTVIEW_BASE_URL", fake.base_url());
     for (name, value) in envs {
         command.env(name, value);
+    }
+    if let Some(recheck_age) = recheck_age {
+        command.env("RUNWAY_RECHECK_AGE", recheck_age);
     }
     command.env("RUST_LOG", "info");
     command
@@ -451,12 +483,29 @@ impl Worker {
         Self::start_with_env(settings, fake, &envs.into_iter().collect::<Vec<_>>()).await
     }
 
+    async fn start_with_recheck(
+        settings: &Settings,
+        fake: &FakeFirstView,
+        recheck_age: &str,
+    ) -> Self {
+        Self::start_with_options(settings, fake, &[], Some(recheck_age)).await
+    }
+
     async fn start_with_env(
         settings: &Settings,
         fake: &FakeFirstView,
         envs: &[(&str, &str)],
     ) -> Self {
-        let mut child = worker_command_with(settings, fake, envs)
+        Self::start_with_options(settings, fake, envs, None).await
+    }
+
+    async fn start_with_options(
+        settings: &Settings,
+        fake: &FakeFirstView,
+        envs: &[(&str, &str)],
+        recheck_age: Option<&str>,
+    ) -> Self {
+        let mut child = worker_command_with_options(settings, fake, envs, recheck_age)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -788,6 +837,49 @@ async fn crawl_with_env(
     logs
 }
 
+async fn crawl_with_recheck(
+    settings: &Settings,
+    fake: &FakeFirstView,
+    recheck_age: &str,
+) -> Vec<String> {
+    let mut worker = Worker::start_with_recheck(settings, fake, recheck_age).await;
+    worker.until_step("fetch").await;
+    let (status, logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "the crawl exits 0; stderr: {stderr}");
+    logs
+}
+
+/// Make one Image Collection's check old enough for the Recheck to find it.
+async fn age_check(settings: &Settings, reference: &str) {
+    sqlx::query(
+        "UPDATE image_collection_check c
+            SET checked_at = now() - interval '1 hour'
+           FROM image_collection ic
+          WHERE ic.id = c.image_collection_id
+            AND ic.ref = $1::text::source_ref",
+    )
+    .bind(reference)
+    .execute(&mut connection(settings).await)
+    .await
+    .unwrap_or_else(|err| panic!("age Image Collection {reference}'s check: {err}"));
+}
+
+fn collection_page_requests(fake: &FakeFirstView, reference: &str) -> Vec<String> {
+    let id = format!("id={reference}");
+    fake.image_collection_requests()
+        .into_iter()
+        .filter(|request| request.contains(&id))
+        .collect()
+}
+
+fn image_file_requests(fake: &FakeFirstView, reference: &str) -> Vec<String> {
+    let collection = format!("/files/{reference}/");
+    fake.image_requests()
+        .into_iter()
+        .filter(|request| request.starts_with(&collection))
+        .collect()
+}
+
 async fn connection(settings: &Settings) -> sqlx::PgConnection {
     <sqlx::PgConnection as sqlx::Connection>::connect(&settings.database_url)
         .await
@@ -1066,6 +1158,137 @@ async fn a_second_crawl_keeps_the_images_and_queues_no_second_download() {
         (total_downloads, pending),
         (7, 0),
         "each Image has one download, and the second crawl queues none"
+    );
+}
+
+#[tokio::test]
+async fn a_recheck_of_an_unchanged_image_collection_updates_only_its_check_time() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    crawl_with(&env.settings, &fake).await;
+
+    let storage = Storage::connect(&env.settings)
+        .await
+        .expect("the storage crate connects");
+    let before = image_collection(&storage, "58096").await;
+    let images_before = storage
+        .image_collection_images(before.id)
+        .await
+        .expect("read the Images before the Recheck");
+    let pages_before = collection_page_requests(&fake, "58096").len();
+    let files_before = image_file_requests(&fake, "58096").len();
+
+    age_check(&env.settings, "58096").await;
+    crawl_with_recheck(&env.settings, &fake, "2s").await;
+
+    let after = image_collection(&storage, "58096").await;
+    assert_eq!(after.reported_count, before.reported_count);
+    assert!(
+        after.checked_at > before.checked_at,
+        "the Recheck records the new check time: {:?} then {:?}",
+        before.checked_at,
+        after.checked_at
+    );
+    assert_eq!(
+        storage
+            .image_collection_images(after.id)
+            .await
+            .expect("read the Images after the Recheck"),
+        images_before,
+        "an unchanged count leaves the Images untouched"
+    );
+    assert_eq!(
+        collection_page_requests(&fake, "58096").len(),
+        pages_before + 1,
+        "the stale Image Collection page is read once more"
+    );
+    assert_eq!(
+        image_file_requests(&fake, "58096").len(),
+        files_before,
+        "an unchanged count requests no Image"
+    );
+}
+
+#[tokio::test]
+async fn a_recheck_of_a_grown_image_collection_adds_its_new_images_and_renditions() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    crawl_with(&env.settings, &fake).await;
+
+    fake.set_image_collection_page(
+        "58096",
+        include_str!("fixtures/firstview/collection-58096-grown.html"),
+    );
+    age_check(&env.settings, "58096").await;
+    crawl_with_recheck(&env.settings, &fake, "2s").await;
+
+    let storage = Storage::connect(&env.settings)
+        .await
+        .expect("the storage crate connects");
+    let image_collection = image_collection(&storage, "58096").await;
+    assert_eq!(image_collection.reported_count, Some(4));
+    assert_eq!(
+        storage
+            .image_collection_images(image_collection.id)
+            .await
+            .expect("read the grown Image Collection's Images")
+            .iter()
+            .map(|image| (image.source_ref.as_str(), image.position, image.listed))
+            .collect::<Vec<_>>(),
+        [
+            ("9234467", 0, true),
+            ("9234468", 1, true),
+            ("9234469", 2, true),
+            ("9234470", 3, true),
+        ],
+        "the new Image is added at its position"
+    );
+
+    let renditions = image_renditions(&storage, &env.settings, "9234470").await;
+    assert_eq!(renditions.len(), 2, "the new Image gets both Renditions");
+    assert_eq!(rendition(&renditions, RenditionKind::Full).width, 1200);
+    assert_eq!(rendition(&renditions, RenditionKind::Thumbnail).width, 512);
+}
+
+#[tokio::test]
+async fn a_recheck_of_a_shrunk_image_collection_keeps_the_vanished_image() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    crawl_with(&env.settings, &fake).await;
+
+    fake.set_image_collection_page(
+        "58096",
+        include_str!("fixtures/firstview/collection-58096-shrunk.html"),
+    );
+    age_check(&env.settings, "58096").await;
+    crawl_with_recheck(&env.settings, &fake, "2s").await;
+
+    let storage = Storage::connect(&env.settings)
+        .await
+        .expect("the storage crate connects");
+    let image_collection = image_collection(&storage, "58096").await;
+    assert_eq!(image_collection.reported_count, Some(2));
+    assert_eq!(
+        storage
+            .image_collection_images(image_collection.id)
+            .await
+            .expect("read the shrunk Image Collection's Images")
+            .iter()
+            .map(|image| (image.source_ref.as_str(), image.position, image.listed))
+            .collect::<Vec<_>>(),
+        [
+            ("9234467", 0, true),
+            ("9234468", 1, false),
+            ("9234469", 1, true),
+        ],
+        "the remaining Images move and the vanished one keeps its last position"
+    );
+
+    let vanished = image_renditions(&storage, &env.settings, "9234468").await;
+    assert_eq!(
+        vanished.len(),
+        2,
+        "the vanished Image keeps its full Rendition and thumbnail"
     );
 }
 
