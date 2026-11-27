@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use image::{DynamicImage, GenericImageView, ImageFormat, imageops::FilterType};
 use runway_storage::{ImageDownloadWork, RenditionKind, Storage};
 
+use crate::retry::Retry;
 use crate::shutdown::{POLL, Shutdown};
 use crate::source::Source;
 
@@ -28,6 +29,7 @@ pub async fn download<S: Source>(
     storage: &Storage,
     source_id: i16,
     lease_seconds: f64,
+    retry: &Retry,
     shutdown: &mut Shutdown,
 ) -> Result<usize> {
     let mut downloaded = 0;
@@ -63,7 +65,12 @@ pub async fn download<S: Source>(
                     "Image download failed"
                 );
                 storage
-                    .fail_image_download(work.id, &format!("{err:#}"))
+                    .fail_image_download(
+                        work.id,
+                        &format!("{err:#}"),
+                        retry.max_attempts,
+                        retry.delay(work.attempts).as_secs_f64(),
+                    )
                     .await?;
             }
         }

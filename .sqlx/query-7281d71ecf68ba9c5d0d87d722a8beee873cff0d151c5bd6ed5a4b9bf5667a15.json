@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE listing_page_work\n                SET state = CASE WHEN attempts >= $3 THEN 'failed'::work_state\n                                 ELSE 'queued'::work_state END,\n                    last_error = $2::text::error_text,\n                    not_before = CASE WHEN attempts >= $3 THEN not_before\n                                      ELSE now() + make_interval(secs => $4) END,\n                    claimed_at = NULL, lease_expires_at = NULL\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Int4",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7281d71ecf68ba9c5d0d87d722a8beee873cff0d151c5bd6ed5a4b9bf5667a15"
+}

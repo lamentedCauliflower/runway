@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+fastrand.workspace = true
 humantime.workspace = true
 image.workspace = true
 runway-storage = { path = "../storage" }

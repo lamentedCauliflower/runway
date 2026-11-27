@@ -9,10 +9,12 @@ mod discovery;
 mod download;
 mod fetch;
 mod firstview;
+mod retry;
 mod shutdown;
 mod source;
 
 use firstview::FirstView;
+use retry::Retry;
 use source::Source;
 
 #[tokio::main]
@@ -36,6 +38,11 @@ async fn main() -> ExitCode {
 async fn run() -> Result<()> {
     let settings = settings()?;
     let lease = duration("RUNWAY_LEASE_DURATION", "5m")?;
+    let retry = Retry {
+        max_attempts: attempts("RUNWAY_MAX_ATTEMPTS", 5)?,
+        base: duration("RUNWAY_BACKOFF_BASE", "1s")?,
+        cap: duration("RUNWAY_BACKOFF_CAP", "5m")?,
+    };
     let mut shutdown = shutdown::install();
 
     tracing::info!(step = "connect", "connecting to Postgres and S3");
@@ -70,8 +77,15 @@ async fn run() -> Result<()> {
     );
 
     let lease_seconds = lease.as_secs_f64();
-    let discovered =
-        discovery::discover(&source, &storage, source_id, lease_seconds, &mut shutdown).await?;
+    let discovered = discovery::discover(
+        &source,
+        &storage,
+        source_id,
+        lease_seconds,
+        &retry,
+        &mut shutdown,
+    )
+    .await?;
     tracing::info!(
         step = "discovery",
         discovered,
@@ -81,13 +95,28 @@ async fn run() -> Result<()> {
         return Ok(());
     }
 
-    let fetched = fetch::fetch(&source, &storage, source_id, lease_seconds, &mut shutdown).await?;
+    let fetched = fetch::fetch(
+        &source,
+        &storage,
+        source_id,
+        lease_seconds,
+        &retry,
+        &mut shutdown,
+    )
+    .await?;
     if shutdown.requested() {
         return Ok(());
     }
 
-    let downloaded =
-        download::download(&source, &storage, source_id, lease_seconds, &mut shutdown).await?;
+    let downloaded = download::download(
+        &source,
+        &storage,
+        source_id,
+        lease_seconds,
+        &retry,
+        &mut shutdown,
+    )
+    .await?;
     tracing::info!(
         step = "fetch",
         fetched,
@@ -117,6 +146,17 @@ fn required(name: &str) -> Result<String> {
 
 fn or_default(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
+}
+
+fn attempts(name: &str, default: i32) -> Result<i32> {
+    let value = std::env::var(name).unwrap_or_else(|_| default.to_string());
+    let attempts = value
+        .parse::<i32>()
+        .with_context(|| format!("{name} is not a whole number: {value}"))?;
+    if attempts < 1 {
+        bail!("{name} must be at least 1: {value}");
+    }
+    Ok(attempts)
 }
 
 fn duration(name: &str, default: &str) -> Result<Duration> {

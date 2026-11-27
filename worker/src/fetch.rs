@@ -3,6 +3,7 @@
 use anyhow::Result;
 use runway_storage::Storage;
 
+use crate::retry::Retry;
 use crate::shutdown::{POLL, Shutdown};
 use crate::source::Source;
 
@@ -11,6 +12,7 @@ pub async fn fetch<S: Source>(
     storage: &Storage,
     source_id: i16,
     lease_seconds: f64,
+    retry: &Retry,
     shutdown: &mut Shutdown,
 ) -> Result<usize> {
     if shutdown.requested() {
@@ -68,7 +70,12 @@ pub async fn fetch<S: Source>(
                     "Image Collection Fetch failed"
                 );
                 storage
-                    .fail_image_collection_fetch(work.id, &format!("{err:#}"))
+                    .fail_image_collection_fetch(
+                        work.id,
+                        &format!("{err:#}"),
+                        retry.max_attempts,
+                        retry.delay(work.attempts).as_secs_f64(),
+                    )
                     .await?;
             }
         }
