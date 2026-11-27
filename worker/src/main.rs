@@ -6,6 +6,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
 mod discovery;
+mod download;
 mod fetch;
 mod firstview;
 mod source;
@@ -73,7 +74,13 @@ async fn run() -> Result<()> {
     );
 
     let fetched = fetch::fetch(&source, &storage, source_id).await?;
-    tracing::info!(step = "fetch", fetched, "fetched the Image Collections");
+    let downloaded = download::download(&source, &storage, source_id).await?;
+    tracing::info!(
+        step = "fetch",
+        fetched,
+        downloaded,
+        "fetched the Image Collections and stored their Images' Renditions"
+    );
 
     wait_for_shutdown().await;
     Ok(())

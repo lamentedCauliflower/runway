@@ -40,4 +40,6 @@ pub trait Source {
     fn parse_image_collection(&self, url: &str, body: &str) -> Result<ImageCollectionPage>;
 
     async fn fetch(&self, url: &str) -> Result<String>;
+
+    async fn fetch_bytes(&self, url: &str) -> Result<Vec<u8>>;
 }

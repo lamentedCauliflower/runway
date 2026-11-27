@@ -238,6 +238,11 @@ impl Source for FirstView {
     }
 
     async fn fetch(&self, url: &str) -> Result<String> {
+        String::from_utf8(self.fetch_bytes(url).await?)
+            .with_context(|| format!("reading {url} as text"))
+    }
+
+    async fn fetch_bytes(&self, url: &str) -> Result<Vec<u8>> {
         let response = self
             .client
             .get(url)
@@ -246,10 +251,11 @@ impl Source for FirstView {
             .with_context(|| format!("fetching {url}"))?
             .error_for_status()
             .with_context(|| format!("fetching {url}"))?;
-        response
-            .text()
+        let bytes = response
+            .bytes()
             .await
-            .with_context(|| format!("reading the body of {url}"))
+            .with_context(|| format!("reading the body of {url}"))?;
+        Ok(bytes.to_vec())
     }
 }
 

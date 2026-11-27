@@ -2,6 +2,8 @@
 //! containers, driven by its environment, asserted through the storage crate
 //! and S3.
 
+use std::collections::HashMap;
+use std::io::Cursor;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,9 +12,11 @@ use std::time::{Duration, Instant};
 use aws_sdk_s3::Client as S3;
 use aws_sdk_s3::config::{Credentials, Region};
 use runway_storage::{
-    Category, City, Gender, Image, ImageCollectionKind, Season, SeasonTerm, Settings, Storage,
+    Category, City, Gender, Image, ImageCollectionKind, Rendition, RenditionKind, Season,
+    SeasonTerm, Settings, Storage,
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use testcontainers::core::IntoContainerPort;
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
@@ -51,6 +55,7 @@ struct FakeState {
     listing_pages_answered: AtomicUsize,
     image_collections_before_listings: AtomicUsize,
     requests: Mutex<Vec<String>>,
+    images: Mutex<HashMap<String, Vec<u8>>>,
 }
 
 impl FakeFirstView {
@@ -88,12 +93,14 @@ impl FakeFirstView {
                         }
                         let request = String::from_utf8_lossy(&request);
                         let target = request.split_whitespace().nth(1).unwrap_or("/");
-                        let (status, reason, body) = route_firstview(&state, target);
-                        let response = format!(
-                            "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        let (status, reason, content_type, body) = route_firstview(&state, target);
+                        let mut response = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len()
-                        );
-                        let _ = socket.write_all(response.as_bytes()).await;
+                        )
+                        .into_bytes();
+                        response.extend_from_slice(&body);
+                        let _ = socket.write_all(&response).await;
                         if status == 200 && target.starts_with("/collection_results.php") {
                             state.listing_pages_answered.fetch_add(1, Ordering::SeqCst);
                         }
@@ -128,6 +135,17 @@ impl FakeFirstView {
             .cloned()
             .collect()
     }
+
+    fn image_requests(&self) -> Vec<String> {
+        self.state
+            .requests
+            .lock()
+            .expect("the fake firstVIEW's request log")
+            .iter()
+            .filter(|request| request.starts_with("/files/"))
+            .cloned()
+            .collect()
+    }
 }
 
 fn fake_firstview() -> &'static FakeFirstView {
@@ -135,7 +153,7 @@ fn fake_firstview() -> &'static FakeFirstView {
     FAKE_FIRSTVIEW.get_or_init(FakeFirstView::start)
 }
 
-fn route_firstview(state: &FakeState, target: &str) -> (u16, &'static str, String) {
+fn route_firstview(state: &FakeState, target: &str) -> (u16, &'static str, &'static str, Vec<u8>) {
     if target.starts_with("/collection_images.php")
         && state.listing_pages_answered.load(Ordering::SeqCst) < LISTING_PAGES
     {
@@ -149,42 +167,82 @@ fn route_firstview(state: &FakeState, target: &str) -> (u16, &'static str, Strin
         .expect("the fake firstVIEW's request log")
         .push(target.to_string());
 
+    if target.starts_with("/files/") {
+        return match fake_image(state, target) {
+            Some(body) => (200, "OK", "image/jpeg", body),
+            None => (404, "Not Found", "text/plain", Vec::new()),
+        };
+    }
+
     let query = target.split_once('?').map(|(_, query)| query).unwrap_or("");
     let parameter = |name: &str| {
         query
             .split('&')
             .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
     };
+    let html = |body: &str| {
+        (
+            200,
+            "OK",
+            "text/html; charset=UTF-8",
+            body.as_bytes().to_vec(),
+        )
+    };
     if target.starts_with("/collection_images.php") {
         if parameter("list") != Some("all") {
-            return (404, "Not Found", String::new());
+            return (404, "Not Found", "text/plain", Vec::new());
         }
         let body = match parameter("id") {
             Some("58096") => include_str!("fixtures/firstview/collection-58096.html"),
             Some("58097") => include_str!("fixtures/firstview/collection-58097.html"),
             _ => include_str!("fixtures/firstview/collection-empty.html"),
         };
-        return (200, "OK", body.to_string());
+        return html(body);
     }
 
     match (parameter("s_g"), parameter("page").unwrap_or("0")) {
-        (Some("Women"), "0") => (
-            200,
-            "OK",
-            include_str!("fixtures/firstview/women-0.html").to_string(),
-        ),
-        (Some("Women"), "1") => (
-            200,
-            "OK",
-            include_str!("fixtures/firstview/women-1.html").to_string(),
-        ),
-        (Some("Men"), "0") => (
-            200,
-            "OK",
-            include_str!("fixtures/firstview/men-0.html").to_string(),
-        ),
-        _ => (404, "Not Found", String::new()),
+        (Some("Women"), "0") => html(include_str!("fixtures/firstview/women-0.html")),
+        (Some("Women"), "1") => html(include_str!("fixtures/firstview/women-1.html")),
+        (Some("Men"), "0") => html(include_str!("fixtures/firstview/men-0.html")),
+        _ => (404, "Not Found", "text/plain", Vec::new()),
     }
+}
+
+/// A full image generated at test time. The two Image Collections' first
+/// Images share bytes, so the crawl can prove the object is stored once.
+fn fake_image(state: &FakeState, target: &str) -> Option<Vec<u8>> {
+    let filename = target.rsplit('/').next()?;
+    if filename.contains("thumb_") {
+        return None;
+    }
+    let id = filename.split('-').next()?;
+
+    let mut images = state
+        .images
+        .lock()
+        .expect("the fake firstVIEW's image cache");
+    if let Some(bytes) = images.get(id) {
+        return Some(bytes.clone());
+    }
+
+    let seed = match id {
+        "9234467" | "9234582" => 1,
+        other => other.bytes().map(u32::from).sum::<u32>(),
+    };
+    let mut pixels = image::RgbImage::new(1200, 800);
+    for (x, y, pixel) in pixels.enumerate_pixels_mut() {
+        *pixel = image::Rgb([
+            ((x / 8 + seed * 17) % 256) as u8,
+            ((y / 8 + seed * 31) % 256) as u8,
+            (((x + y) / 16 + seed * 47) % 256) as u8,
+        ]);
+    }
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgb8(pixels)
+        .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Jpeg)
+        .expect("the fake JPEG encodes");
+    images.insert(id.to_string(), bytes.clone());
+    Some(bytes)
 }
 
 async fn containers() -> &'static Containers {
@@ -479,6 +537,53 @@ async fn migrated_versions(settings: &Settings) -> Vec<i64> {
         .fetch_all(&mut connection)
         .await
         .expect("read _sqlx_migrations")
+}
+
+async fn object_keys(settings: &Settings) -> Vec<String> {
+    let response = s3_client(settings)
+        .list_objects_v2()
+        .bucket(&settings.s3_bucket)
+        .send()
+        .await
+        .expect("list the stored objects");
+    let mut keys = response
+        .contents()
+        .iter()
+        .filter_map(|object| object.key())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    keys.sort();
+    keys
+}
+
+async fn image_id(settings: &Settings, source_ref: &str) -> i64 {
+    sqlx::query_scalar("SELECT id FROM image WHERE ref = $1::text::source_ref")
+        .bind(source_ref)
+        .fetch_one(&mut connection(settings).await)
+        .await
+        .unwrap_or_else(|err| panic!("read Image {source_ref}'s id: {err}"))
+}
+
+async fn image_renditions(
+    storage: &Storage,
+    settings: &Settings,
+    source_ref: &str,
+) -> Vec<Rendition> {
+    storage
+        .image_renditions(image_id(settings, source_ref).await)
+        .await
+        .unwrap_or_else(|err| panic!("read Image {source_ref}'s Renditions: {err}"))
+}
+
+fn rendition(renditions: &[Rendition], kind: RenditionKind) -> &Rendition {
+    renditions
+        .iter()
+        .find(|rendition| rendition.kind == kind)
+        .unwrap_or_else(|| panic!("the Image has a {kind:?} Rendition: {renditions:?}"))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[tokio::test]
@@ -810,8 +915,147 @@ async fn a_second_crawl_keeps_the_images_and_queues_no_second_download() {
     assert_eq!(total_images, 5, "the fake's five Images, once each");
     assert_eq!(
         (total_downloads, pending),
-        (5, 5),
-        "each Image has one pending download, never a second"
+        (5, 0),
+        "each Image has one download, and the second crawl queues none"
+    );
+}
+
+#[tokio::test]
+async fn a_crawl_stores_the_full_image_and_our_own_thumbnail() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    crawl_with(&env.settings, &fake).await;
+
+    let storage = Storage::connect(&env.settings)
+        .await
+        .expect("the storage crate connects");
+
+    for source_ref in ["9234467", "9234468", "9234469", "9234582", "9234584"] {
+        let renditions = image_renditions(&storage, &env.settings, source_ref).await;
+        assert_eq!(
+            renditions.len(),
+            2,
+            "Image {source_ref} has exactly its full Rendition and thumbnail"
+        );
+
+        let full = rendition(&renditions, RenditionKind::Full);
+        assert_eq!(
+            (full.width, full.height),
+            (1200, 800),
+            "the full image's decoded dimensions are recorded"
+        );
+        let thumbnail = rendition(&renditions, RenditionKind::Thumbnail);
+        assert_eq!(
+            (thumbnail.width, thumbnail.height),
+            (512, 341),
+            "the thumbnail's longest side is 512 and its aspect is kept"
+        );
+
+        for rendition in renditions {
+            let bytes = storage
+                .rendition_bytes(&rendition.sha256)
+                .await
+                .unwrap_or_else(|err| panic!("read {source_ref}'s {rendition:?}: {err}"));
+            assert_eq!(
+                Sha256::digest(&bytes).to_vec(),
+                rendition.sha256,
+                "the object's bytes hash to its sha256"
+            );
+            assert_eq!(rendition.byte_size, bytes.len() as i64);
+            assert_eq!(rendition.content_type, "image/jpeg");
+            let digest = hex(&rendition.sha256);
+            let object = s3_client(&env.settings)
+                .head_object()
+                .bucket(&env.settings.s3_bucket)
+                .key(format!("objects/{}/{digest}", &digest[..2]))
+                .send()
+                .await
+                .expect("head the stored object");
+            assert_eq!(object.content_type(), Some("image/jpeg"));
+        }
+    }
+
+    assert!(
+        fake.image_requests()
+            .iter()
+            .all(|request| !request.contains("thumb_")),
+        "the Source's thumbnail is never requested: {:?}",
+        fake.image_requests()
+    );
+}
+
+#[tokio::test]
+async fn identical_image_bytes_are_stored_once() {
+    let env = fresh_env().await;
+    crawl(&env.settings).await;
+
+    let storage = Storage::connect(&env.settings)
+        .await
+        .expect("the storage crate connects");
+    let a = image_renditions(&storage, &env.settings, "9234467").await;
+    let b = image_renditions(&storage, &env.settings, "9234582").await;
+
+    for kind in [RenditionKind::Full, RenditionKind::Thumbnail] {
+        assert_eq!(
+            rendition(&a, kind).sha256,
+            rendition(&b, kind).sha256,
+            "two Image Collections' {kind:?} Renditions point at one object"
+        );
+    }
+
+    let objects = object_keys(&env.settings).await;
+    assert_eq!(objects.len(), 8, "four distinct fulls and four thumbnails");
+    let full = rendition(&a, RenditionKind::Full);
+    let digest = hex(&full.sha256);
+    let key = format!("objects/{}/{digest}", &digest[..2]);
+    assert_eq!(
+        objects.iter().filter(|object| **object == key).count(),
+        1,
+        "the shared full image is stored once"
+    );
+
+    let stored = storage.stored_bytes().await.expect("read the bytes stored");
+    let mut expected = 0;
+    for object in &objects {
+        expected += s3_client(&env.settings)
+            .head_object()
+            .bucket(&env.settings.s3_bucket)
+            .key(object)
+            .send()
+            .await
+            .expect("head a stored object")
+            .content_length()
+            .expect("the object has a length");
+    }
+    assert_eq!(stored, expected, "the bytes stored count each object once");
+}
+
+#[tokio::test]
+async fn a_second_crawl_stores_no_new_object_and_asks_for_no_stored_image_again() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    crawl_with(&env.settings, &fake).await;
+
+    let storage = Storage::connect(&env.settings)
+        .await
+        .expect("the storage crate connects");
+    let keys_before = object_keys(&env.settings).await;
+    let bytes_before = storage.stored_bytes().await.expect("read the bytes stored");
+    let requests_before = fake.image_requests();
+    assert_eq!(requests_before.len(), 5, "one full-image request per Image");
+
+    crawl_with(&env.settings, &fake).await;
+
+    assert_eq!(object_keys(&env.settings).await, keys_before);
+    assert_eq!(
+        storage.stored_bytes().await.expect("read the bytes stored"),
+        bytes_before,
+        "the second crawl stores no new object"
+    );
+    assert_eq!(
+        fake.image_requests(),
+        requests_before,
+        "an Image already stored is not requested again"
     );
 }
 

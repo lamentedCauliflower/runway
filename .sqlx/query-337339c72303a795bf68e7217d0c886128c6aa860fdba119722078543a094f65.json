@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO stored_object\n                 (sha256, byte_size, width, height, content_type)\n             VALUES ($1::bytea::sha256_digest, $2::bigint::byte_count,\n                     $3::int::pixel_count, $4::int::pixel_count,\n                     $5::text::image_media_type)\n             ON CONFLICT (sha256) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Int8",
+        "Int4",
+        "Int4",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "337339c72303a795bf68e7217d0c886128c6aa860fdba119722078543a094f65"
+}
