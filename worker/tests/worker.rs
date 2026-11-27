@@ -450,7 +450,18 @@ impl Worker {
         fake: &FakeFirstView,
         lease: Option<&str>,
     ) -> Self {
-        let mut child = worker_command_with_lease(settings, fake, lease)
+        Self::spawn(worker_command_with_lease(settings, fake, lease))
+    }
+
+    /// A Worker capped by a Storage Budget, in bytes.
+    async fn start_with_budget(settings: &Settings, fake: &FakeFirstView, budget: i64) -> Self {
+        let mut command = worker_command_with(settings, fake);
+        command.env("RUNWAY_STORAGE_BUDGET", budget.to_string());
+        Self::spawn(command)
+    }
+
+    fn spawn(mut command: Command) -> Self {
+        let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -738,6 +749,35 @@ async fn a_missing_required_setting_exits_non_zero_and_names_it() {
     assert!(
         text.contains("DATABASE_URL"),
         "the error names DATABASE_URL: {text}"
+    );
+}
+
+#[tokio::test]
+async fn an_invalid_storage_budget_exits_non_zero_and_names_it() {
+    let env = fresh_env().await;
+    let output = worker_command(&env.settings)
+        .env("RUNWAY_STORAGE_BUDGET", "ten")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the Worker binary starts")
+        .wait_with_output()
+        .await
+        .expect("the Worker exits");
+
+    assert!(
+        !output.status.success(),
+        "an invalid RUNWAY_STORAGE_BUDGET exits non-zero, got {}",
+        output.status
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        text.contains("RUNWAY_STORAGE_BUDGET"),
+        "the error names RUNWAY_STORAGE_BUDGET: {text}"
     );
 }
 
@@ -1104,6 +1144,128 @@ async fn a_second_crawl_stores_no_new_object_and_asks_for_no_stored_image_again(
         requests_before,
         "an Image already stored is not requested again"
     );
+}
+
+#[tokio::test]
+async fn a_crawl_stops_at_the_storage_budget_and_a_restart_without_one_completes_it() {
+    // One fake serves both crawls, so their stored Source URLs are the same.
+    let fake = FakeFirstView::start();
+    let reference = fresh_env().await;
+    crawl_with(&reference.settings, &fake).await;
+
+    // About three Images' worth: the first three the crawl would download.
+    let budget = first_downloads_bytes(&reference.settings, 3).await;
+    assert!(budget > 0, "the fake's Images have bytes");
+
+    let capped = fresh_env().await;
+    let mut worker = Worker::start_with_budget(&capped.settings, &fake, budget).await;
+    worker.until_ready().await;
+
+    let storage = connect_storage(&capped.settings).await;
+    let source_id = storage
+        .register_source("firstview")
+        .await
+        .expect("read the firstview Source id");
+    assert_eq!(
+        storage.stored_bytes().await.expect("read the bytes stored"),
+        budget,
+        "the bytes stored stop at the budget"
+    );
+    assert!(
+        storage
+            .pending_image_downloads(source_id)
+            .await
+            .expect("read the pending downloads"),
+        "the downloads stay queued"
+    );
+
+    let (status, logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "the capped crawl exits 0; stderr: {stderr}");
+    assert_every_line_is_json(&logs);
+
+    let warnings = logs
+        .iter()
+        .filter(|line| line.contains("Storage Budget"))
+        .count();
+    assert_eq!(warnings, 1, "the budget is logged once: {logs:?}");
+    let warning = budget_warning(&logs);
+    assert_eq!(
+        warning.pointer("/fields/stored_bytes").and_then(Value::as_i64),
+        Some(budget),
+        "the warning gives the total: {warning}"
+    );
+    assert_eq!(
+        warning.pointer("/fields/budget").and_then(Value::as_i64),
+        Some(budget),
+        "the warning gives the budget: {warning}"
+    );
+    assert_eq!(
+        download_states(&capped.settings).await,
+        (3, 2),
+        "three Images are downloaded and two stay queued"
+    );
+
+    // The same database, started with no budget at all, finishes the crawl.
+    let mut restarted = Worker::start_with(&capped.settings, &fake).await;
+    restarted.until_ready().await;
+    let (status, _logs, stderr) = restarted.sigterm_and_wait().await;
+    assert!(status.success(), "the restart exits 0; stderr: {stderr}");
+
+    assert_eq!(
+        download_states(&capped.settings).await,
+        (5, 0),
+        "every download completes"
+    );
+    assert_eq!(
+        catalogue_snapshot(&storage, &capped.settings).await,
+        catalogue_snapshot(
+            &connect_storage(&reference.settings).await,
+            &reference.settings
+        )
+        .await,
+        "the restart stores the same catalogue, with no duplicate object or Rendition"
+    );
+}
+
+/// The bytes of the first `count` Image downloads' Renditions.
+async fn first_downloads_bytes(settings: &Settings, count: i64) -> i64 {
+    sqlx::query_scalar(
+        "SELECT coalesce(sum(so.byte_size), 0)::bigint AS bytes
+           FROM (SELECT image_ref FROM image_download_work ORDER BY order_key, id LIMIT $1) w
+           JOIN image i ON i.ref = w.image_ref
+           JOIN rendition r ON r.image_id = i.id
+           JOIN stored_object so ON so.sha256 = r.sha256",
+    )
+    .bind(count)
+    .fetch_one(&mut connection(settings).await)
+    .await
+    .expect("read the first downloads' bytes")
+}
+
+/// How many Image downloads are done and how many still wait.
+async fn download_states(settings: &Settings) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE state = 'done') AS done,
+                count(*) FILTER (WHERE state IN ('queued', 'running')) AS pending
+           FROM image_download_work",
+    )
+    .fetch_one(&mut connection(settings).await)
+    .await
+    .expect("read the download work")
+}
+
+/// The warning that the Storage Budget was reached, with its fields.
+fn budget_warning(logs: &[String]) -> Value {
+    logs.iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|value| {
+            value.get("level").and_then(Value::as_str) == Some("WARN")
+                && value
+                    .pointer("/fields/message")
+                    .and_then(Value::as_str)
+                    .is_some_and(|message| message.contains("Storage Budget"))
+        })
+        .unwrap_or_else(|| panic!("the Worker warns that the Storage Budget was reached: {logs:?}"))
 }
 
 #[tokio::test]

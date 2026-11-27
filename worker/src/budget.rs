@@ -1,0 +1,80 @@
+//! The Storage Budget: the most bytes of Renditions the catalogue may hold.
+//!
+//! `RUNWAY_STORAGE_BUDGET` is a whole number of bytes, or a number with a
+//! suffix: `KB`, `MB`, `GB`, `TB` are powers of 1000, and `KiB`, `MiB`, `GiB`,
+//! `TiB` are powers of 1024. Unset means no limit.
+
+use anyhow::{Context, Result};
+
+const UNITS: [(&str, u64); 8] = [
+    ("KiB", 1 << 10),
+    ("MiB", 1 << 20),
+    ("GiB", 1 << 30),
+    ("TiB", 1 << 40),
+    ("KB", 1_000),
+    ("MB", 1_000_000),
+    ("GB", 1_000_000_000),
+    ("TB", 1_000_000_000_000),
+];
+
+/// The budget from `RUNWAY_STORAGE_BUDGET`, in bytes; `None` when unset.
+pub fn from_env() -> Result<Option<i64>> {
+    match std::env::var("RUNWAY_STORAGE_BUDGET") {
+        Ok(value) => parse(&value)
+            .map(Some)
+            .with_context(|| format!("RUNWAY_STORAGE_BUDGET is not a byte size: {value}")),
+        Err(_) => Ok(None),
+    }
+}
+
+/// A whole number, then an optional unit; no unit means bytes.
+fn parse(value: &str) -> Result<i64> {
+    let (digits, unit) = UNITS
+        .iter()
+        .find_map(|(suffix, unit)| Some((value.strip_suffix(suffix)?, *unit)))
+        .unwrap_or((value, 1));
+    let count: u64 = digits
+        .parse()
+        .with_context(|| format!("{value:?} is not a whole number of bytes"))?;
+    let bytes = count
+        .checked_mul(unit)
+        .filter(|bytes| *bytes <= i64::MAX as u64)
+        .with_context(|| format!("{value:?} is too large a Storage Budget"))?;
+    Ok(bytes as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_whole_number_without_a_unit_is_bytes() {
+        assert_eq!(parse("500").expect("500 is a byte size"), 500);
+    }
+
+    #[test]
+    fn the_decimal_units_are_powers_of_1000() {
+        assert_eq!(parse("10GB").expect("10GB is a byte size"), 10_000_000_000);
+        assert_eq!(parse("2KB").expect("2KB is a byte size"), 2_000);
+        assert_eq!(parse("3MB").expect("3MB is a byte size"), 3_000_000);
+        assert_eq!(parse("4TB").expect("4TB is a byte size"), 4_000_000_000_000);
+    }
+
+    #[test]
+    fn the_binary_units_are_powers_of_1024() {
+        assert_eq!(
+            parse("10GiB").expect("10GiB is a byte size"),
+            10 * 1024 * 1024 * 1024
+        );
+        assert_eq!(parse("2KiB").expect("2KiB is a byte size"), 2 * 1024);
+        assert_eq!(parse("3MiB").expect("3MiB is a byte size"), 3 << 20);
+        assert_eq!(parse("4TiB").expect("4TiB is a byte size"), 4 << 40);
+    }
+
+    #[test]
+    fn a_fraction_an_unknown_unit_or_no_number_is_not_a_byte_size() {
+        for value in ["ten", "1.5TB", "10XB", "", "GB", "-5", "10kb"] {
+            assert!(parse(value).is_err(), "{value:?} is not a byte size");
+        }
+    }
+}

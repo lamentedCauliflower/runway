@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use runway_storage::{Settings, Storage};
 use tracing_subscriber::EnvFilter;
 
+mod budget;
 mod discovery;
 mod download;
 mod fetch;
@@ -35,6 +36,7 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<()> {
     let settings = settings()?;
+    let budget = budget::from_env()?;
     let lease = duration("RUNWAY_LEASE_DURATION", "5m")?;
     let mut shutdown = shutdown::install();
 
@@ -87,7 +89,8 @@ async fn run() -> Result<()> {
     }
 
     let downloaded =
-        download::download(&source, &storage, source_id, lease_seconds, &mut shutdown).await?;
+        download::download(&source, &storage, source_id, lease_seconds, &mut shutdown, budget)
+            .await?;
     tracing::info!(
         step = "fetch",
         fetched,
