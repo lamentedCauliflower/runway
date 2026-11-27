@@ -35,5 +35,19 @@
           };
         }
       );
+
+      devShells = forEachSystem (
+        pkgs: _system: {
+          default = pkgs.mkShell {
+            packages = [
+              pkgs.cargo
+              pkgs.clippy
+              pkgs.rustc
+              pkgs.rustfmt
+              pkgs.sqlx-cli
+            ];
+          };
+        }
+      );
     };
 }
