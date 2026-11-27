@@ -323,7 +323,9 @@ fn category_of(type_text: &str, nature: &str) -> Option<Category> {
 
 /// The page's `s_p` options, "Country - City", keyed by the City trimmed and
 /// lowercased. The page carries two identical selects, so a map de-duplicates
-/// them; odd labels such as "Bali - Bali" are taken as given.
+/// them; odd labels such as "Bali - Bali" are taken as given. Keyed by the City
+/// alone, so two labels naming one City in two Countries keep the last; the
+/// ticket gives no rule there and no row needs one.
 fn city_labels(document: &Html) -> HashMap<String, City> {
     let mut labels = HashMap::new();
     for option in document.select(&selector("select[name=s_p] option")) {
