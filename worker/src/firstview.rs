@@ -288,6 +288,7 @@ mod tests {
     const MEN_0: &str = include_str!("../tests/fixtures/firstview/men-0.html");
     const NO_COUNT: &str = include_str!("../tests/fixtures/firstview/no_count.html");
     const EMPTY: &str = include_str!("../tests/fixtures/firstview/empty.html");
+    const BRIDAL: &str = include_str!("../tests/fixtures/firstview/bridal.html");
 
     fn firstview() -> FirstView {
         FirstView::new("https://fake.test")
@@ -433,14 +434,8 @@ mod tests {
 
     #[test]
     fn an_unmapped_row_is_skipped() {
-        let body = r#"<html><body>
-            <div id="cd_results" style="text-align:left;">1 results - 1 page(s)</div>
-            <h3 class="collectTitle"><a href="collection_images.php?id=1"><strong>Reem Acra</strong> - <span class="seasonX"> 2004</span> - <span class="gender">Women</span></a></h3>
-            <p class="collecInfo"><span class="nature"></span>, <span class="type">Bridal Collection</span>, <span class="place">New York</span></p>
-        </body></html>"#;
-
         let page = firstview()
-            .parse_listing(&url("women", 0), body)
+            .parse_listing(&url("women", 0), BRIDAL)
             .expect("the page itself parses");
         assert!(
             page.image_collections.is_empty(),

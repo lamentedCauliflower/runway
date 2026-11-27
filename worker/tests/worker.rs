@@ -727,6 +727,7 @@ async fn a_second_crawl_creates_no_duplicates_and_no_second_pending_fetch() {
     let designers = storage.designers().await.expect("read the Designers");
     assert_eq!(designers.len(), 10);
 
+    let mut collection_count = 0;
     let mut image_collection_count = 0;
     for designer in &designers {
         for collection in storage
@@ -734,6 +735,7 @@ async fn a_second_crawl_creates_no_duplicates_and_no_second_pending_fetch() {
             .await
             .expect("read a Designer's Collections")
         {
+            collection_count += 1;
             image_collection_count += storage
                 .collection_image_collections(collection.id)
                 .await
@@ -741,6 +743,7 @@ async fn a_second_crawl_creates_no_duplicates_and_no_second_pending_fetch() {
                 .len();
         }
     }
+    assert_eq!(collection_count, 11, "the second crawl adds no Collection");
     assert_eq!(image_collection_count, 12);
 
     assert_eq!(
@@ -825,4 +828,94 @@ async fn a_re_crawl_follows_a_merged_designer_to_the_survivor() {
         .await
         .expect("count every Designer");
     assert_eq!(total, 11, "the re-crawl creates no Designer");
+}
+
+#[tokio::test]
+async fn a_re_crawl_keeps_the_survivors_own_collection() {
+    let env = fresh_env().await;
+    crawl(&env.settings).await;
+
+    let storage = Storage::connect(&env.settings)
+        .await
+        .expect("the storage crate connects");
+    let designers = storage.designers().await.expect("read the Designers");
+    let merged = chanel(&designers).id;
+
+    // Both Designers presented the same Season, Category and Gender, so a Merge
+    // leaves the survivor holding a Collection of the identity Discovery is
+    // about to find again.
+    let mut connection = connection(&env.settings).await;
+    let mut tx = sqlx::Connection::begin(&mut connection)
+        .await
+        .expect("start the Merge setup");
+    let survivor: i64 =
+        sqlx::query_scalar("INSERT INTO designer (name) VALUES ('CHANEL Paris') RETURNING id")
+            .fetch_one(&mut *tx)
+            .await
+            .expect("create the survivor");
+    sqlx::query(
+        "INSERT INTO designer_source_link (designer_id, source_id, name)
+         SELECT $1, id, 'CHANEL Paris' FROM source WHERE name = 'firstview'",
+    )
+    .bind(survivor)
+    .execute(&mut *tx)
+    .await
+    .expect("link the survivor");
+    let survivors_collection: i64 = sqlx::query_scalar(
+        "INSERT INTO collection (designer_id, season_year, season_term, category, gender)
+         VALUES ($1, 2027, 'spring_summer', 'ready_to_wear', 'women')
+         RETURNING id",
+    )
+    .bind(survivor)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("give the survivor the same Collection");
+    sqlx::query(
+        "INSERT INTO collection_source_link (collection_id, source_id)
+         SELECT $1, id FROM source WHERE name = 'firstview'",
+    )
+    .bind(survivors_collection)
+    .execute(&mut *tx)
+    .await
+    .expect("link the survivor's Collection");
+    sqlx::query("UPDATE designer SET merged_into_id = $1 WHERE id = $2")
+        .bind(survivor)
+        .bind(merged)
+        .execute(&mut *tx)
+        .await
+        .expect("merge the crawled Designer into the survivor");
+    tx.commit().await.expect("commit the Merge setup");
+
+    crawl(&env.settings).await;
+
+    let collections = storage
+        .designer_collections(survivor)
+        .await
+        .expect("read the survivor's Collections");
+    assert_eq!(
+        collections.len(),
+        1,
+        "the survivor keeps its own Collection"
+    );
+    assert_eq!(
+        collections[0].id, survivors_collection,
+        "the rows go to the survivor's own Collection, not the merged one"
+    );
+
+    let mut refs: Vec<String> = storage
+        .collection_image_collections(survivors_collection)
+        .await
+        .expect("read the survivor's Collection's Image Collections")
+        .into_iter()
+        .map(|image_collection| image_collection.source_ref)
+        .collect();
+    refs.sort();
+    assert_eq!(refs, ["58096", "58097"], "both CHANEL rows land here");
+
+    let failed: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM listing_page_work WHERE state = 'failed'")
+            .fetch_one(&mut connection)
+            .await
+            .expect("count the failed pages");
+    assert_eq!(failed, 0, "no page fails: {failed}");
 }

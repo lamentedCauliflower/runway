@@ -547,7 +547,7 @@ async fn upsert_collection(
                   JOIN designers ON d.merged_into_id = designers.id
             ),
             matches AS (
-                SELECT c.id, c.merged_into_id
+                SELECT c.id, c.designer_id, c.merged_into_id
                   FROM collection c
                  WHERE c.designer_id IN (SELECT id FROM designers)
                    AND c.season_year = $2::smallint
@@ -556,14 +556,17 @@ async fn upsert_collection(
                    AND c.gender = $5::text::gender
             ),
             chain AS (
-                SELECT id, merged_into_id FROM matches
+                SELECT id, designer_id, merged_into_id FROM matches
                 UNION
-                SELECT c.id, c.merged_into_id
+                SELECT c.id, c.designer_id, c.merged_into_id
                   FROM collection c
                   JOIN chain ON c.id = chain.merged_into_id
             )
         SELECT id AS "id!" FROM chain WHERE merged_into_id IS NULL
-        ORDER BY id
+        -- The survivor's own Collection wins, so a Merge that left the same
+        -- identity on the merged Designer's Collection cannot move it onto the
+        -- survivor and violate collection_identity_key.
+        ORDER BY (designer_id = $1) DESC, id
         LIMIT 1
         "#,
         designer_id,
