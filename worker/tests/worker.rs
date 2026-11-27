@@ -54,6 +54,9 @@ struct FakeFirstView {
 struct FakeState {
     listing_pages_answered: AtomicUsize,
     image_collections_before_listings: AtomicUsize,
+    /// How long a `/files/` response waits, so a test can catch the Worker
+    /// in the middle of an Image download.
+    image_delay_ms: AtomicU64,
     requests: Mutex<Vec<String>>,
     images: Mutex<HashMap<String, Vec<u8>>>,
 }
@@ -94,6 +97,12 @@ impl FakeFirstView {
                         let request = String::from_utf8_lossy(&request);
                         let target = request.split_whitespace().nth(1).unwrap_or("/");
                         let (status, reason, content_type, body) = route_firstview(&state, target);
+                        // The request is logged before the wait, so a test sees
+                        // the download that is in flight and can interrupt it.
+                        let delay = state.image_delay_ms.load(Ordering::SeqCst);
+                        if delay > 0 && target.starts_with("/files/") {
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                        }
                         let mut response = format!(
                             "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len()
@@ -134,6 +143,12 @@ impl FakeFirstView {
             .filter(|request| request.starts_with("/collection_images.php"))
             .cloned()
             .collect()
+    }
+
+    fn set_image_delay(&self, delay: Duration) {
+        self.state
+            .image_delay_ms
+            .store(delay.as_millis() as u64, Ordering::SeqCst);
     }
 
     fn image_requests(&self) -> Vec<String> {
@@ -387,6 +402,14 @@ fn worker_command(settings: &Settings) -> Command {
 }
 
 fn worker_command_with(settings: &Settings, fake: &FakeFirstView) -> Command {
+    worker_command_with_lease(settings, fake, None)
+}
+
+fn worker_command_with_lease(
+    settings: &Settings,
+    fake: &FakeFirstView,
+    lease: Option<&str>,
+) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_runway-worker"));
     command
         .env("DATABASE_URL", &settings.database_url)
@@ -398,8 +421,11 @@ fn worker_command_with(settings: &Settings, fake: &FakeFirstView) -> Command {
             "RUNWAY_S3_SECRET_ACCESS_KEY",
             &settings.s3_secret_access_key,
         )
-        .env("RUNWAY_FIRSTVIEW_BASE_URL", fake.base_url())
-        .env("RUST_LOG", "info");
+        .env("RUNWAY_FIRSTVIEW_BASE_URL", fake.base_url());
+    if let Some(lease) = lease {
+        command.env("RUNWAY_LEASE_DURATION", lease);
+    }
+    command.env("RUST_LOG", "info");
     command
 }
 
@@ -416,7 +442,15 @@ impl Worker {
     }
 
     async fn start_with(settings: &Settings, fake: &FakeFirstView) -> Self {
-        let mut child = worker_command_with(settings, fake)
+        Self::start_with_lease(settings, fake, None).await
+    }
+
+    async fn start_with_lease(
+        settings: &Settings,
+        fake: &FakeFirstView,
+        lease: Option<&str>,
+    ) -> Self {
+        let mut child = worker_command_with_lease(settings, fake, lease)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -474,6 +508,19 @@ impl Worker {
             .await
             .expect("send SIGTERM to the Worker");
         self.drain_and_wait().await
+    }
+
+    async fn sigkill_and_wait(mut self) -> ExitStatus {
+        let pid = self.child.id().expect("the Worker has a pid");
+        Command::new("kill")
+            .arg("-KILL")
+            .arg(pid.to_string())
+            .status()
+            .await
+            .expect("send SIGKILL to the Worker");
+        let status = self.child.wait().await.expect("the Worker exits");
+        let _ = self.stderr.await;
+        status
     }
 
     async fn drain_and_wait(mut self) -> (ExitStatus, Vec<String>, String) {
@@ -1625,5 +1672,189 @@ async fn a_second_crawl_creates_no_duplicate_city_and_keeps_the_first() {
     assert!(
         warned(&logs, "Milan"),
         "the later row's City is logged: {logs:?}"
+    );
+}
+
+/// Everything a crawl stores, named in Source terms so two crawls can be
+/// compared without their database ids.
+async fn catalogue_snapshot(storage: &Storage, settings: &Settings) -> Vec<String> {
+    let mut lines = Vec::new();
+    for designer in storage.designers().await.expect("read the Designers") {
+        let name = designer.name.trim().to_string();
+        lines.push(format!("designer {name}"));
+        for collection in storage
+            .designer_collections(designer.id)
+            .await
+            .expect("read a Designer's Collections")
+        {
+            lines.push(format!(
+                "collection {name} {:?} {:?} {:?} {:?}",
+                collection.season, collection.category, collection.gender, collection.city
+            ));
+            for image_collection in storage
+                .collection_image_collections(collection.id)
+                .await
+                .expect("read a Collection's Image Collections")
+            {
+                lines.push(format!(
+                    "image_collection {} {:?} {:?} {}",
+                    image_collection.source_ref,
+                    image_collection.kind,
+                    image_collection.reported_count,
+                    image_collection.source_url
+                ));
+                for image in storage
+                    .image_collection_images(image_collection.id)
+                    .await
+                    .expect("read an Image Collection's Images")
+                {
+                    lines.push(format!(
+                        "image {} {} {} {}",
+                        image.source_ref, image.position, image.listed, image.source_url
+                    ));
+                    for rendition in image_renditions(storage, settings, &image.source_ref).await {
+                        lines.push(format!(
+                            "rendition {} {:?} {}x{} {} {} {}",
+                            image.source_ref,
+                            rendition.kind,
+                            rendition.width,
+                            rendition.height,
+                            rendition.byte_size,
+                            rendition.content_type,
+                            hex(&rendition.sha256)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for key in object_keys(settings).await {
+        lines.push(format!("object {key}"));
+    }
+    lines.sort();
+    lines
+}
+
+/// Wait until the fake has served more Images than `before` already served,
+/// which means the Worker is in the middle of an Image download.
+async fn wait_for_image_requests(fake: &FakeFirstView, before: usize) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while fake.image_requests().len() <= before {
+        assert!(
+            Instant::now() < deadline,
+            "the Worker never requested another Image"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn connect_storage(settings: &Settings) -> Storage {
+    Storage::connect(settings)
+        .await
+        .expect("the storage crate connects")
+}
+
+#[tokio::test]
+async fn sigterm_mid_crawl_releases_work_and_a_restart_completes_the_crawl() {
+    // One fake serves the reference and the interrupted crawl, so their
+    // stored Source URLs are the same.
+    let fake = FakeFirstView::start();
+    let reference = fresh_env().await;
+    crawl_with(&reference.settings, &fake).await;
+
+    fake.set_image_delay(Duration::from_secs(8));
+    let interrupted = fresh_env().await;
+    let images_before = fake.image_requests().len();
+    let mut worker = Worker::start_with(&interrupted.settings, &fake).await;
+    worker.until_step("discovery").await;
+    wait_for_image_requests(&fake, images_before).await;
+
+    let started = Instant::now();
+    let (status, logs, stderr) = worker.sigterm_and_wait().await;
+    let elapsed = started.elapsed();
+    assert!(
+        status.success(),
+        "SIGTERM mid-crawl exits 0, got {status}; stderr: {stderr}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "SIGTERM exits within 10 seconds, took {elapsed:?}"
+    );
+    assert_every_line_is_json(&logs);
+
+    let storage = connect_storage(&interrupted.settings).await;
+    let source_id = storage
+        .register_source("firstview")
+        .await
+        .expect("read the firstview Source id");
+    assert_eq!(
+        storage
+            .running_work(source_id)
+            .await
+            .expect("read the running work"),
+        0,
+        "the Worker leaves no unit running"
+    );
+
+    fake.set_image_delay(Duration::ZERO);
+    let mut restarted = Worker::start_with(&interrupted.settings, &fake).await;
+    restarted.until_ready().await;
+    let (status, _logs, stderr) = restarted.sigterm_and_wait().await;
+    assert!(status.success(), "the restart exits 0; stderr: {stderr}");
+
+    assert_eq!(
+        catalogue_snapshot(&storage, &interrupted.settings).await,
+        catalogue_snapshot(
+            &connect_storage(&reference.settings).await,
+            &reference.settings
+        )
+        .await,
+        "the restart completes the crawl exactly as an uninterrupted crawl"
+    );
+}
+
+#[tokio::test]
+async fn sigkill_mid_crawl_resumes_the_work_after_its_lease_expires() {
+    let fake = FakeFirstView::start();
+    let reference = fresh_env().await;
+    crawl_with(&reference.settings, &fake).await;
+
+    fake.set_image_delay(Duration::from_secs(8));
+    let crashed = fresh_env().await;
+    let images_before = fake.image_requests().len();
+    let mut worker = Worker::start_with_lease(&crashed.settings, &fake, Some("2s")).await;
+    worker.until_step("discovery").await;
+    wait_for_image_requests(&fake, images_before).await;
+    let status = worker.sigkill_and_wait().await;
+    assert!(!status.success(), "SIGKILL does not exit 0");
+
+    let storage = connect_storage(&crashed.settings).await;
+    let source_id = storage
+        .register_source("firstview")
+        .await
+        .expect("read the firstview Source id");
+    assert_eq!(
+        storage
+            .running_work(source_id)
+            .await
+            .expect("read the running work"),
+        1,
+        "the crash leaves the Image download it was running"
+    );
+
+    fake.set_image_delay(Duration::ZERO);
+    let mut restarted = Worker::start_with_lease(&crashed.settings, &fake, Some("2s")).await;
+    restarted.until_ready().await;
+    let (status, _logs, stderr) = restarted.sigterm_and_wait().await;
+    assert!(status.success(), "the restart exits 0; stderr: {stderr}");
+
+    assert_eq!(
+        catalogue_snapshot(&storage, &crashed.settings).await,
+        catalogue_snapshot(
+            &connect_storage(&reference.settings).await,
+            &reference.settings
+        )
+        .await,
+        "the restart completes the crawl after the lease expires, with no duplicate"
     );
 }
