@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT url::text AS \"url!\" FROM image_collection\n              WHERE source_id = $1::smallint AND ref = $2::text::source_ref",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "url!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int2",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e327eea82932d482f164f93057fb69d6214a497c833650b6ed11d4ba321734e2"
+}

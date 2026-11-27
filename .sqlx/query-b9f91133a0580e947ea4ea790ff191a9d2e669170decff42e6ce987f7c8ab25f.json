@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE image_collection_fetch_work\n                SET state = 'done', claimed_at = NULL, lease_expires_at = NULL\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b9f91133a0580e947ea4ea790ff191a9d2e669170decff42e6ce987f7c8ab25f"
+}

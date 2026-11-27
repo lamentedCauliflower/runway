@@ -125,6 +125,13 @@ pub struct ImageCollectionDescriptor {
     pub source_url: String,
 }
 
+/// One Image on an Image Collection page, as a Source reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageDescriptor {
+    pub source_ref: String,
+    pub source_url: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Designer {
     pub id: i64,
@@ -157,9 +164,24 @@ pub struct ImageCollection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Image {
+    pub source_ref: String,
+    pub source_url: String,
+    pub position: i32,
+    pub listed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListingPageWork {
     pub id: i64,
     pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageCollectionFetchWork {
+    pub id: i64,
+    pub source_ref: String,
+    pub source_url: String,
 }
 
 pub struct Storage {
@@ -473,6 +495,245 @@ impl Storage {
         .await
         .with_context(|| format!("recording the completed {listing} walk"))?;
         Ok(())
+    }
+
+    /// Whether every one of the Source's listings has a completed walk.
+    pub async fn has_completed_walks(&self, source_id: i16, listings: &[&str]) -> Result<bool> {
+        if listings.is_empty() {
+            return Ok(false);
+        }
+        let listings = listings
+            .iter()
+            .map(|listing| listing.to_string())
+            .collect::<Vec<_>>();
+        let walked = sqlx::query_scalar!(
+            "SELECT count(*) AS \"walked!\" FROM source_listing_walk
+              WHERE source_id = $1::smallint
+                AND listing::text = ANY($2::text[])",
+            source_id,
+            &listings
+        )
+        .fetch_one(&self.pool)
+        .await
+        .context("reading the completed listing walks")?;
+        Ok(walked as usize == listings.len())
+    }
+
+    /// Claim one pending Fetch under a lease, if there is one.
+    pub async fn claim_image_collection_fetch(
+        &self,
+        source_id: i16,
+        lease_seconds: f64,
+    ) -> Result<Option<ImageCollectionFetchWork>> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("starting a Fetch claim transaction")?;
+        let claimed = sqlx::query!(
+            r#"
+            WITH claimed AS (
+                SELECT id
+                  FROM image_collection_fetch_work
+                 WHERE source_id = $1::smallint
+                   AND state IN ('queued', 'running')
+                   AND ((state = 'queued' AND not_before <= now())
+                     OR (state = 'running' AND lease_expires_at <= now()))
+                 ORDER BY order_key, id
+                 LIMIT 1
+                 FOR UPDATE SKIP LOCKED
+            )
+            UPDATE image_collection_fetch_work w
+               SET state = 'running',
+                   claimed_at = now(),
+                   lease_expires_at = now() + make_interval(secs => $2),
+                   attempts = w.attempts + 1
+              FROM claimed
+             WHERE w.id = claimed.id
+            RETURNING w.id, w.image_collection_ref::text AS "source_ref!"
+            "#,
+            source_id,
+            lease_seconds
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .context("claiming an Image Collection Fetch")?;
+        let Some(claimed) = claimed else {
+            tx.commit().await.context("committing a Fetch claim")?;
+            return Ok(None);
+        };
+        let mut work = ImageCollectionFetchWork {
+            id: claimed.id,
+            source_ref: claimed.source_ref,
+            source_url: String::new(),
+        };
+        work.source_url = sqlx::query_scalar!(
+            "SELECT url::text AS \"url!\" FROM image_collection
+              WHERE source_id = $1::smallint AND ref = $2::text::source_ref",
+            source_id,
+            work.source_ref
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .context("reading the claimed Image Collection's URL")?;
+        tx.commit().await.context("committing a Fetch claim")?;
+        Ok(Some(work))
+    }
+
+    pub async fn complete_image_collection_fetch(&self, id: i64) -> Result<()> {
+        sqlx::query!(
+            "UPDATE image_collection_fetch_work
+                SET state = 'done', claimed_at = NULL, lease_expires_at = NULL
+              WHERE id = $1",
+            id
+        )
+        .execute(&self.pool)
+        .await
+        .with_context(|| format!("completing Image Collection Fetch work {id}"))?;
+        Ok(())
+    }
+
+    pub async fn fail_image_collection_fetch(&self, id: i64, error: &str) -> Result<()> {
+        sqlx::query!(
+            "UPDATE image_collection_fetch_work
+                SET state = 'failed', last_error = $2::text::error_text,
+                    claimed_at = NULL, lease_expires_at = NULL
+              WHERE id = $1",
+            id,
+            error
+        )
+        .execute(&self.pool)
+        .await
+        .with_context(|| format!("failing Image Collection Fetch work {id}"))?;
+        Ok(())
+    }
+
+    /// Apply one page of Images: upsert them in order, keep the ones the
+    /// Source dropped as unlisted, record the check, and queue downloads.
+    pub async fn apply_image_collection_images(
+        &self,
+        source_id: i16,
+        image_collection_ref: &str,
+        reported_count: i32,
+        images: &[ImageDescriptor],
+    ) -> Result<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("starting an Image Collection apply transaction")?;
+        // A reordered show moves positions past each other before it settles.
+        sqlx::query("SET CONSTRAINTS image_listed_position_excl DEFERRED")
+            .execute(&mut *tx)
+            .await
+            .context("deferring the Image position constraint")?;
+
+        sqlx::query!(
+            "INSERT INTO image_collection_check
+                 (image_collection_id, reported_count, checked_at)
+             SELECT id, $2::int::picture_count, now()
+               FROM image_collection
+              WHERE source_id = $1::smallint AND ref = $3::text::source_ref
+             ON CONFLICT (image_collection_id) DO UPDATE
+                SET reported_count = EXCLUDED.reported_count,
+                    checked_at = EXCLUDED.checked_at",
+            source_id,
+            reported_count,
+            image_collection_ref
+        )
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("recording Image Collection {image_collection_ref}'s check"))?;
+
+        for (position, image) in images.iter().enumerate() {
+            sqlx::query!(
+                "INSERT INTO image
+                     (source_id, ref, url, image_collection_ref, position,
+                      listed, last_seen_at)
+                 VALUES ($1::smallint, $2::text::source_ref, $3::text::http_url,
+                         $4::text::source_ref, $5::int::image_position, true, now())
+                 ON CONFLICT (source_id, ref) DO UPDATE
+                    SET url = EXCLUDED.url,
+                        image_collection_ref = EXCLUDED.image_collection_ref,
+                        position = EXCLUDED.position,
+                        listed = true,
+                        last_seen_at = now()",
+                source_id,
+                image.source_ref,
+                image.source_url,
+                image_collection_ref,
+                position as i32
+            )
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("storing Image {}", image.source_ref))?;
+        }
+
+        let seen = images
+            .iter()
+            .map(|image| image.source_ref.clone())
+            .collect::<Vec<_>>();
+        sqlx::query!(
+            "UPDATE image
+                SET listed = false
+              WHERE source_id = $1::smallint
+                AND image_collection_ref = $2::text::source_ref
+                AND listed
+                AND NOT (ref::text = ANY($3::text[]))",
+            source_id,
+            image_collection_ref,
+            &seen
+        )
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("unlisting dropped Images of {image_collection_ref}"))?;
+
+        sqlx::query!(
+            "INSERT INTO image_download_work (source_id, image_ref, order_key)
+             SELECT i.source_id, i.ref, 0
+               FROM image i
+              WHERE i.source_id = $1::smallint
+                AND i.image_collection_ref = $2::text::source_ref
+                AND i.listed
+                AND NOT EXISTS (
+                    SELECT 1 FROM rendition r
+                     WHERE r.image_id = i.id AND r.kind = 'full'::rendition_kind)
+             ON CONFLICT (source_id, image_ref)
+                 WHERE state IN ('queued', 'running')
+             DO NOTHING",
+            source_id,
+            image_collection_ref
+        )
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("enqueuing the downloads of {image_collection_ref}"))?;
+
+        tx.commit()
+            .await
+            .context("committing an Image Collection apply")
+    }
+
+    /// One Image Collection's Images in position order.
+    pub async fn image_collection_images(&self, image_collection_id: i64) -> Result<Vec<Image>> {
+        sqlx::query_as!(
+            Image,
+            r#"
+            SELECT i.ref::text AS "source_ref!",
+                   i.url::text AS "source_url!",
+                   i.position::integer AS "position!",
+                   i.listed
+              FROM image i
+              JOIN image_collection ic
+                ON ic.source_id = i.source_id
+               AND ic.ref = i.image_collection_ref
+             WHERE ic.id = $1
+             ORDER BY i.position, i.id
+            "#,
+            image_collection_id
+        )
+        .fetch_all(&self.pool)
+        .await
+        .with_context(|| format!("reading Image Collection {image_collection_id}'s Images"))
     }
 }
 

@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use runway_storage::{
-    Category, City, Gender, ImageCollectionDescriptor, ImageCollectionKind, Season, SeasonTerm,
+    Category, City, Gender, ImageCollectionDescriptor, ImageCollectionKind, ImageDescriptor,
+    Season, SeasonTerm,
 };
 use scraper::{ElementRef, Html, Selector};
 
-use crate::source::{Listing, ListingPage, Source};
+use crate::source::{ImageCollectionPage, Listing, ListingPage, Source};
 
 pub const NAME: &str = "firstview";
 const LISTINGS: [&str; 2] = ["women", "men"];
@@ -115,6 +116,29 @@ impl FirstView {
             source_url: format!("{}/collection_images.php?id={source_ref}", self.base_url),
         })
     }
+
+    /// `/files/N/thumb_<imageid>-<hash>.jpg` gives the id and, without the
+    /// `thumb_`, the full image's URL.
+    fn image(&self, src: &str) -> Option<ImageDescriptor> {
+        let filename = src.rsplit('/').next()?;
+        let source_ref = filename
+            .strip_prefix("thumb_")?
+            .split('-')
+            .next()?
+            .to_string();
+        let full_path = src.replace("/thumb_", "/");
+        let source_url = if full_path.starts_with("http") {
+            full_path
+        } else if full_path.starts_with('/') {
+            format!("{}{full_path}", self.base_url)
+        } else {
+            format!("{}/{full_path}", self.base_url)
+        };
+        Some(ImageDescriptor {
+            source_ref,
+            source_url,
+        })
+    }
 }
 
 impl Source for FirstView {
@@ -181,6 +205,35 @@ impl Source for FirstView {
         Ok(ListingPage {
             image_collections,
             further_pages,
+        })
+    }
+
+    fn image_collection_page_url(&self, image_collection_url: &str) -> String {
+        format!("{image_collection_url}&list=all")
+    }
+
+    fn parse_image_collection(&self, _url: &str, body: &str) -> Result<ImageCollectionPage> {
+        let document = Html::parse_document(body);
+        let info = document
+            .select(&selector("span.info"))
+            .next()
+            .context("no span.info in the Image Collection page")?;
+        let reported_count = info
+            .text()
+            .collect::<String>()
+            .split_whitespace()
+            .next()
+            .and_then(|count| count.parse::<i32>().ok())
+            .context("no picture count in span.info")?;
+
+        let images = document
+            .select(&selector("img[src*='/thumb_']"))
+            .filter_map(|image| self.image(image.value().attr("src")?))
+            .collect();
+
+        Ok(ImageCollectionPage {
+            reported_count,
+            images,
         })
     }
 
@@ -378,6 +431,10 @@ mod tests {
     const NO_COUNT: &str = include_str!("../tests/fixtures/firstview/no_count.html");
     const EMPTY: &str = include_str!("../tests/fixtures/firstview/empty.html");
     const BRIDAL: &str = include_str!("../tests/fixtures/firstview/bridal.html");
+    const COLLECTION_58096: &str =
+        include_str!("../tests/fixtures/firstview/collection-58096.html");
+    const COLLECTION_58097: &str =
+        include_str!("../tests/fixtures/firstview/collection-58097.html");
 
     fn firstview() -> FirstView {
         FirstView::new("https://fake.test")
@@ -679,5 +736,61 @@ mod tests {
             .expect("a really empty listing parses");
         assert!(page.image_collections.is_empty());
         assert!(page.further_pages.is_empty());
+    }
+
+    #[test]
+    fn parses_an_image_collection_page() {
+        let firstview = firstview();
+        let url =
+            firstview.image_collection_page_url("https://fake.test/collection_images.php?id=58096");
+        let page = firstview
+            .parse_image_collection(&url, COLLECTION_58096)
+            .expect("the Image Collection page parses");
+
+        assert_eq!(page.reported_count, 3, "span.info's picture count");
+        assert_eq!(
+            page.images
+                .iter()
+                .map(|image| image.source_ref.as_str())
+                .collect::<Vec<_>>(),
+            ["9234467", "9234468", "9234469"],
+            "the image ids in page order"
+        );
+        assert_eq!(
+            page.images[0].source_url, "https://fake.test/files/58096/9234467-6ac40651e6d08.jpg",
+            "the full image, without thumb_"
+        );
+        assert_eq!(
+            page.images[2].source_url,
+            "https://fake.test/files/58096/9234469-6ac406568475d.jpg"
+        );
+    }
+
+    #[test]
+    fn parses_a_second_image_collection_page() {
+        let page = firstview()
+            .parse_image_collection(
+                "https://fake.test/collection_images.php?id=58097&list=all",
+                COLLECTION_58097,
+            )
+            .expect("the Image Collection page parses");
+
+        assert_eq!(page.reported_count, 2);
+        assert_eq!(
+            page.images
+                .iter()
+                .map(|image| image.source_ref.as_str())
+                .collect::<Vec<_>>(),
+            ["9234582", "9234584"]
+        );
+    }
+
+    #[test]
+    fn the_image_collection_page_is_asked_for_all_images() {
+        assert_eq!(
+            firstview()
+                .image_collection_page_url("https://fake.test/collection_images.php?id=58096"),
+            "https://fake.test/collection_images.php?id=58096&list=all"
+        );
     }
 }

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE image\n                SET listed = false\n              WHERE source_id = $1::smallint\n                AND image_collection_ref = $2::text::source_ref\n                AND listed\n                AND NOT (ref::text = ANY($3::text[]))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int2",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "08460623842bc964de16da7c8d3d7e551ca29ca980f40fe59be0fc9499f83dec"
+}
