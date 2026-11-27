@@ -1,0 +1,78 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT r.kind AS \"kind!: RenditionKind\",\n                   r.sha256,\n                   so.width::integer AS \"width!\",\n                   so.height::integer AS \"height!\",\n                   so.byte_size::bigint AS \"byte_size!\",\n                   so.content_type::text AS \"content_type!\"\n              FROM rendition r\n              JOIN stored_object so ON so.sha256 = r.sha256\n             WHERE r.image_id = $1\n             ORDER BY r.kind\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind!: RenditionKind",
+        "type_info": {
+          "Custom": {
+            "name": "rendition_kind",
+            "kind": {
+              "Enum": [
+                "full",
+                "thumbnail"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "rendition",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "rendition",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "width!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "height!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "byte_size!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "content_type!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "8d9cf2736d54ee0dc7b968d0e509904ccfb28874d25a95efeb251aa56aa32f65"
+}

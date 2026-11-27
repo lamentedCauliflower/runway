@@ -1,0 +1,150 @@
+//! Download: store each queued Image's full Rendition and the thumbnail we
+//! make from it.
+
+use std::io::Cursor;
+
+use anyhow::{Context, Result};
+use image::{DynamicImage, GenericImageView, ImageFormat, imageops::FilterType};
+use runway_storage::{ImageDownloadWork, RenditionKind, Storage};
+
+use crate::source::Source;
+
+/// Long enough that another task does not take an Image this one is storing.
+/// The setting that makes this configurable comes with the retry ticket.
+const LEASE_SECONDS: f64 = 300.0;
+const THUMBNAIL_LONGEST_SIDE: u32 = 512;
+
+struct DecodedImage {
+    image: DynamicImage,
+    content_type: String,
+}
+
+struct Thumbnail {
+    bytes: Vec<u8>,
+    width: i32,
+    height: i32,
+}
+
+pub async fn download<S: Source>(source: &S, storage: &Storage, source_id: i16) -> Result<usize> {
+    let mut downloaded = 0;
+    loop {
+        let Some(work) = storage
+            .claim_image_download(source_id, LEASE_SECONDS)
+            .await?
+        else {
+            break;
+        };
+
+        match download_one(source, storage, &work).await {
+            Ok(()) => {
+                storage.complete_image_download(work.id).await?;
+                downloaded += 1;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    image = %work.source_ref,
+                    error = format!("{err:#}"),
+                    "Image download failed"
+                );
+                storage
+                    .fail_image_download(work.id, &format!("{err:#}"))
+                    .await?;
+            }
+        }
+    }
+    Ok(downloaded)
+}
+
+async fn download_one<S: Source>(
+    source: &S,
+    storage: &Storage,
+    work: &ImageDownloadWork,
+) -> Result<()> {
+    let bytes = source.fetch_bytes(&work.source_url).await?;
+    let full = decode(&bytes)?;
+    storage
+        .store_rendition(
+            work.image_id,
+            RenditionKind::Full,
+            &bytes,
+            full.image.width() as i32,
+            full.image.height() as i32,
+            &full.content_type,
+        )
+        .await?;
+
+    let thumbnail = thumbnail(&full.image)?;
+    storage
+        .store_rendition(
+            work.image_id,
+            RenditionKind::Thumbnail,
+            &thumbnail.bytes,
+            thumbnail.width,
+            thumbnail.height,
+            "image/jpeg",
+        )
+        .await
+}
+
+fn decode(bytes: &[u8]) -> Result<DecodedImage> {
+    let format = image::guess_format(bytes).context("recognising the image's format")?;
+    let image = image::load_from_memory_with_format(bytes, format)
+        .context("decoding the image's pixels")?;
+    Ok(DecodedImage {
+        image,
+        content_type: format.to_mime_type().to_string(),
+    })
+}
+
+/// A JPEG no larger than 512 px on its longest side, with the aspect kept and
+/// no upscaling.
+fn thumbnail(image: &DynamicImage) -> Result<Thumbnail> {
+    let (width, height) = image.dimensions();
+    let (width, height) = if width.max(height) <= THUMBNAIL_LONGEST_SIDE {
+        (width, height)
+    } else {
+        let scale = f64::from(THUMBNAIL_LONGEST_SIDE) / f64::from(width.max(height));
+        (
+            ((f64::from(width) * scale).round() as u32).max(1),
+            ((f64::from(height) * scale).round() as u32).max(1),
+        )
+    };
+    let thumbnail = image.resize_exact(width, height, FilterType::Lanczos3);
+
+    let mut bytes = Vec::new();
+    thumbnail
+        .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Jpeg)
+        .context("encoding the thumbnail as JPEG")?;
+    Ok(Thumbnail {
+        bytes,
+        width: width as i32,
+        height: height as i32,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn jpeg(width: u32, height: u32) -> DynamicImage {
+        DynamicImage::ImageRgb8(image::RgbImage::new(width, height))
+    }
+
+    #[test]
+    fn a_thumbnail_scales_the_longest_side_to_512() {
+        let thumbnail = thumbnail(&jpeg(1200, 800)).expect("the thumbnail is made");
+        assert_eq!((thumbnail.width, thumbnail.height), (512, 341));
+        assert_eq!(
+            image::load_from_memory(&thumbnail.bytes)
+                .expect("the thumbnail is a decodable JPEG")
+                .dimensions(),
+            (512, 341)
+        );
+    }
+
+    #[test]
+    fn a_thumbnail_is_never_upscaled() {
+        let thumbnail = thumbnail(&jpeg(300, 200)).expect("the thumbnail is made");
+        assert_eq!((thumbnail.width, thumbnail.height), (300, 200));
+    }
+}

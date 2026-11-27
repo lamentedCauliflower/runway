@@ -153,10 +153,7 @@ fn fake_firstview() -> &'static FakeFirstView {
     FAKE_FIRSTVIEW.get_or_init(FakeFirstView::start)
 }
 
-fn route_firstview(
-    state: &FakeState,
-    target: &str,
-) -> (u16, &'static str, &'static str, Vec<u8>) {
+fn route_firstview(state: &FakeState, target: &str) -> (u16, &'static str, &'static str, Vec<u8>) {
     if target.starts_with("/collection_images.php")
         && state.listing_pages_answered.load(Ordering::SeqCst) < LISTING_PAGES
     {
@@ -183,7 +180,14 @@ fn route_firstview(
             .split('&')
             .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
     };
-    let html = |body: &str| (200, "OK", "text/html; charset=UTF-8", body.as_bytes().to_vec());
+    let html = |body: &str| {
+        (
+            200,
+            "OK",
+            "text/html; charset=UTF-8",
+            body.as_bytes().to_vec(),
+        )
+    };
     if target.starts_with("/collection_images.php") {
         if parameter("list") != Some("all") {
             return (404, "Not Found", "text/plain", Vec::new());
@@ -213,7 +217,10 @@ fn fake_image(state: &FakeState, target: &str) -> Option<Vec<u8>> {
     }
     let id = filename.split('-').next()?;
 
-    let mut images = state.images.lock().expect("the fake firstVIEW's image cache");
+    let mut images = state
+        .images
+        .lock()
+        .expect("the fake firstVIEW's image cache");
     if let Some(bytes) = images.get(id) {
         return Some(bytes.clone());
     }
@@ -954,6 +961,15 @@ async fn a_crawl_stores_the_full_image_and_our_own_thumbnail() {
             );
             assert_eq!(rendition.byte_size, bytes.len() as i64);
             assert_eq!(rendition.content_type, "image/jpeg");
+            let digest = hex(&rendition.sha256);
+            let object = s3_client(&env.settings)
+                .head_object()
+                .bucket(&env.settings.s3_bucket)
+                .key(format!("objects/{}/{digest}", &digest[..2]))
+                .send()
+                .await
+                .expect("head the stored object");
+            assert_eq!(object.content_type(), Some("image/jpeg"));
         }
     }
 
@@ -996,10 +1012,7 @@ async fn identical_image_bytes_are_stored_once() {
         "the shared full image is stored once"
     );
 
-    let stored = storage
-        .stored_bytes()
-        .await
-        .expect("read the bytes stored");
+    let stored = storage.stored_bytes().await.expect("read the bytes stored");
     let mut expected = 0;
     for object in &objects {
         expected += s3_client(&env.settings)
@@ -1012,10 +1025,7 @@ async fn identical_image_bytes_are_stored_once() {
             .content_length()
             .expect("the object has a length");
     }
-    assert_eq!(
-        stored, expected,
-        "the bytes stored count each object once"
-    );
+    assert_eq!(stored, expected, "the bytes stored count each object once");
 }
 
 #[tokio::test]
@@ -1028,10 +1038,7 @@ async fn a_second_crawl_stores_no_new_object_and_asks_for_no_stored_image_again(
         .await
         .expect("the storage crate connects");
     let keys_before = object_keys(&env.settings).await;
-    let bytes_before = storage
-        .stored_bytes()
-        .await
-        .expect("read the bytes stored");
+    let bytes_before = storage.stored_bytes().await.expect("read the bytes stored");
     let requests_before = fake.image_requests();
     assert_eq!(requests_before.len(), 5, "one full-image request per Image");
 
@@ -1039,10 +1046,7 @@ async fn a_second_crawl_stores_no_new_object_and_asks_for_no_stored_image_again(
 
     assert_eq!(object_keys(&env.settings).await, keys_before);
     assert_eq!(
-        storage
-            .stored_bytes()
-            .await
-            .expect("read the bytes stored"),
+        storage.stored_bytes().await.expect("read the bytes stored"),
         bytes_before,
         "the second crawl stores no new object"
     );

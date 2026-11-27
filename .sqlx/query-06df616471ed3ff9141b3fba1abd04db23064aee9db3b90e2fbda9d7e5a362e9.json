@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO rendition (image_id, kind, sha256)\n             VALUES ($1, $2::text::rendition_kind, $3::bytea::sha256_digest)\n             ON CONFLICT (image_id, kind) DO UPDATE\n                SET sha256 = EXCLUDED.sha256",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "06df616471ed3ff9141b3fba1abd04db23064aee9db3b90e2fbda9d7e5a362e9"
+}

@@ -4,10 +4,12 @@
 //! Designers, Collections and Image Collections, enqueuing the Fetches they
 //! need, and the catalogue reads the Worker and its tests use.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use aws_sdk_s3::Client as S3;
 use aws_sdk_s3::config::{Credentials, Region};
+use aws_sdk_s3::primitives::ByteStream;
 use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Transaction};
@@ -168,6 +170,41 @@ pub struct Image {
     pub source_url: String,
     pub position: i32,
     pub listed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(type_name = "rendition_kind", rename_all = "snake_case")]
+pub enum RenditionKind {
+    Full,
+    Thumbnail,
+}
+
+impl RenditionKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Thumbnail => "thumbnail",
+        }
+    }
+}
+
+/// One stored size of an Image, with the facts about its stored bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rendition {
+    pub kind: RenditionKind,
+    pub sha256: Vec<u8>,
+    pub width: i32,
+    pub height: i32,
+    pub byte_size: i64,
+    pub content_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageDownloadWork {
+    pub id: i64,
+    pub image_id: i64,
+    pub source_ref: String,
+    pub source_url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -712,6 +749,224 @@ impl Storage {
             .context("committing an Image Collection apply")
     }
 
+    /// Claim one pending Image download under a lease, if there is one.
+    pub async fn claim_image_download(
+        &self,
+        source_id: i16,
+        lease_seconds: f64,
+    ) -> Result<Option<ImageDownloadWork>> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("starting a download claim transaction")?;
+        let claimed = sqlx::query!(
+            r#"
+            WITH claimed AS (
+                SELECT id
+                  FROM image_download_work
+                 WHERE source_id = $1::smallint
+                   AND state IN ('queued', 'running')
+                   AND ((state = 'queued' AND not_before <= now())
+                     OR (state = 'running' AND lease_expires_at <= now()))
+                 ORDER BY order_key, id
+                 LIMIT 1
+                 FOR UPDATE SKIP LOCKED
+            )
+            UPDATE image_download_work w
+               SET state = 'running',
+                   claimed_at = now(),
+                   lease_expires_at = now() + make_interval(secs => $2),
+                   attempts = w.attempts + 1
+              FROM claimed
+             WHERE w.id = claimed.id
+            RETURNING w.id, w.image_ref::text AS "source_ref!"
+            "#,
+            source_id,
+            lease_seconds
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .context("claiming an Image download")?;
+        let Some(claimed) = claimed else {
+            tx.commit().await.context("committing a download claim")?;
+            return Ok(None);
+        };
+        let image = sqlx::query!(
+            "SELECT id, url::text AS \"url!\" FROM image
+              WHERE source_id = $1::smallint AND ref = $2::text::source_ref",
+            source_id,
+            claimed.source_ref
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .context("reading the claimed Image's URL")?;
+        tx.commit().await.context("committing a download claim")?;
+        Ok(Some(ImageDownloadWork {
+            id: claimed.id,
+            image_id: image.id,
+            source_ref: claimed.source_ref,
+            source_url: image.url,
+        }))
+    }
+
+    pub async fn complete_image_download(&self, id: i64) -> Result<()> {
+        sqlx::query!(
+            "UPDATE image_download_work
+                SET state = 'done', claimed_at = NULL, lease_expires_at = NULL
+              WHERE id = $1",
+            id
+        )
+        .execute(&self.pool)
+        .await
+        .with_context(|| format!("completing Image download work {id}"))?;
+        Ok(())
+    }
+
+    pub async fn fail_image_download(&self, id: i64, error: &str) -> Result<()> {
+        sqlx::query!(
+            "UPDATE image_download_work
+                SET state = 'failed', last_error = $2::text::error_text,
+                    claimed_at = NULL, lease_expires_at = NULL
+              WHERE id = $1",
+            id,
+            error
+        )
+        .execute(&self.pool)
+        .await
+        .with_context(|| format!("failing Image download work {id}"))?;
+        Ok(())
+    }
+
+    /// Store a Rendition's bytes once under their sha256, then record the
+    /// stored object and the Rendition in one transaction.
+    pub async fn store_rendition(
+        &self,
+        image_id: i64,
+        kind: RenditionKind,
+        bytes: &[u8],
+        width: i32,
+        height: i32,
+        content_type: &str,
+    ) -> Result<()> {
+        if bytes.is_empty() {
+            bail!("cannot store an empty {kind:?} Rendition");
+        }
+        let sha256 = Sha256::digest(bytes);
+        let key = object_key(&sha256);
+        match self
+            .s3
+            .put_object()
+            .bucket(&self.bucket)
+            .key(&key)
+            .content_type(content_type)
+            .if_none_match("*")
+            .body(ByteStream::from(bytes.to_vec()))
+            .send()
+            .await
+        {
+            Ok(_) => {}
+            // 412 means the object is already stored; the retry adopts it.
+            Err(err)
+                if err
+                    .raw_response()
+                    .is_some_and(|response| response.status().as_u16() == 412) => {}
+            Err(err) => {
+                return Err(anyhow::Error::new(err))
+                    .with_context(|| format!("putting the object {key}"));
+            }
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("starting a Rendition transaction")?;
+        sqlx::query!(
+            "INSERT INTO stored_object
+                 (sha256, byte_size, width, height, content_type)
+             VALUES ($1::bytea::sha256_digest, $2::bigint::byte_count,
+                     $3::int::pixel_count, $4::int::pixel_count,
+                     $5::text::image_media_type)
+             ON CONFLICT (sha256) DO NOTHING",
+            &sha256[..],
+            bytes.len() as i64,
+            width,
+            height,
+            content_type
+        )
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("recording the stored object {key}"))?;
+        sqlx::query!(
+            "INSERT INTO rendition (image_id, kind, sha256)
+             VALUES ($1, $2::text::rendition_kind, $3::bytea::sha256_digest)
+             ON CONFLICT (image_id, kind) DO UPDATE
+                SET sha256 = EXCLUDED.sha256",
+            image_id,
+            kind.as_str(),
+            &sha256[..]
+        )
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("recording Image {image_id}'s {kind:?} Rendition"))?;
+        tx.commit()
+            .await
+            .context("committing a Rendition transaction")
+    }
+
+    /// One Image's Renditions, full before thumbnail.
+    pub async fn image_renditions(&self, image_id: i64) -> Result<Vec<Rendition>> {
+        sqlx::query_as!(
+            Rendition,
+            r#"
+            SELECT r.kind AS "kind!: RenditionKind",
+                   r.sha256,
+                   so.width::integer AS "width!",
+                   so.height::integer AS "height!",
+                   so.byte_size::bigint AS "byte_size!",
+                   so.content_type::text AS "content_type!"
+              FROM rendition r
+              JOIN stored_object so ON so.sha256 = r.sha256
+             WHERE r.image_id = $1
+             ORDER BY r.kind
+            "#,
+            image_id
+        )
+        .fetch_all(&self.pool)
+        .await
+        .with_context(|| format!("reading Image {image_id}'s Renditions"))
+    }
+
+    /// A stored object's bytes, by the sha256 that names it.
+    pub async fn rendition_bytes(&self, sha256: &[u8]) -> Result<Vec<u8>> {
+        let key = object_key(sha256);
+        let response = self
+            .s3
+            .get_object()
+            .bucket(&self.bucket)
+            .key(&key)
+            .send()
+            .await
+            .with_context(|| format!("getting the object {key}"))?;
+        let bytes = response
+            .body
+            .collect()
+            .await
+            .with_context(|| format!("reading the object {key}"))?;
+        Ok(bytes.into_bytes().to_vec())
+    }
+
+    /// The Storage Budget: every stored object's byte size, each once.
+    pub async fn stored_bytes(&self) -> Result<i64> {
+        sqlx::query_scalar!(
+            "SELECT coalesce(sum(byte_size), 0)::bigint AS \"bytes!\" FROM stored_object"
+        )
+        .fetch_one(&self.pool)
+        .await
+        .context("reading the bytes stored")
+    }
+
     /// One Image Collection's Images in position order.
     pub async fn image_collection_images(&self, image_collection_id: i64) -> Result<Vec<Image>> {
         sqlx::query_as!(
@@ -960,4 +1215,15 @@ async fn enqueue_fetch(
     .await
     .with_context(|| format!("enqueuing Image Collection {image_collection_id}'s Fetch"))?;
     Ok(())
+}
+
+/// `objects/<first two hex>/<64 hex of sha256>`.
+fn object_key(sha256: &[u8]) -> String {
+    use std::fmt::Write;
+
+    let mut hex = String::with_capacity(sha256.len() * 2);
+    for byte in sha256 {
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    format!("objects/{}/{hex}", &hex[..2])
 }

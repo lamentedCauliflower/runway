@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE image_download_work\n                SET state = 'done', claimed_at = NULL, lease_expires_at = NULL\n              WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9e64679865e82bfd40a55c4994371b6338970658bf279e2528c73802bedab255"
+}
