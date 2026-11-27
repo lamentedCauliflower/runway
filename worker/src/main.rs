@@ -1,14 +1,15 @@
 use std::process::ExitCode;
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use runway_storage::{Settings, Storage};
-use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
 mod discovery;
 mod download;
 mod fetch;
 mod firstview;
+mod shutdown;
 mod source;
 
 use firstview::FirstView;
@@ -34,6 +35,8 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<()> {
     let settings = settings()?;
+    let lease = duration("RUNWAY_LEASE_DURATION", "5m")?;
+    let mut shutdown = shutdown::install();
 
     tracing::info!(step = "connect", "connecting to Postgres and S3");
     let storage = Storage::connect(&settings).await?;
@@ -66,15 +69,25 @@ async fn run() -> Result<()> {
         "Source registered"
     );
 
-    let discovered = discovery::discover(&source, &storage, source_id).await?;
+    let lease_seconds = lease.as_secs_f64();
+    let discovered =
+        discovery::discover(&source, &storage, source_id, lease_seconds, &mut shutdown).await?;
     tracing::info!(
         step = "discovery",
         discovered,
         "walked the Source's listings"
     );
+    if shutdown.requested() {
+        return Ok(());
+    }
 
-    let fetched = fetch::fetch(&source, &storage, source_id).await?;
-    let downloaded = download::download(&source, &storage, source_id).await?;
+    let fetched = fetch::fetch(&source, &storage, source_id, lease_seconds, &mut shutdown).await?;
+    if shutdown.requested() {
+        return Ok(());
+    }
+
+    let downloaded =
+        download::download(&source, &storage, source_id, lease_seconds, &mut shutdown).await?;
     tracing::info!(
         step = "fetch",
         fetched,
@@ -82,7 +95,8 @@ async fn run() -> Result<()> {
         "fetched the Image Collections and stored their Images' Renditions"
     );
 
-    wait_for_shutdown().await;
+    tracing::info!(step = "ready", "waiting for SIGTERM or SIGINT");
+    shutdown.wait().await;
     Ok(())
 }
 
@@ -105,13 +119,12 @@ fn or_default(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
 }
 
-async fn wait_for_shutdown() {
-    // Install the handlers before saying we are ready, so a SIGTERM that
-    // follows the log line is never lost to the default action.
-    let mut sigterm = signal(SignalKind::terminate()).expect("installing the SIGTERM handler");
-    tracing::info!(step = "ready", "waiting for SIGTERM or SIGINT");
-    tokio::select! {
-        _ = sigterm.recv() => tracing::info!(step = "stop", signal = "SIGTERM", "shutting down"),
-        _ = tokio::signal::ctrl_c() => tracing::info!(step = "stop", signal = "SIGINT", "shutting down"),
+fn duration(name: &str, default: &str) -> Result<Duration> {
+    let value = std::env::var(name).unwrap_or_else(|_| default.to_string());
+    let duration = humantime::parse_duration(&value)
+        .with_context(|| format!("{name} is not a duration: {value}"))?;
+    if duration.is_zero() {
+        bail!("{name} must be longer than zero: {value}");
     }
+    Ok(duration)
 }
