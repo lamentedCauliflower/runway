@@ -36,6 +36,7 @@ async fn main() -> ExitCode {
 async fn run() -> Result<()> {
     let settings = settings()?;
     let lease = duration("RUNWAY_LEASE_DURATION", "5m")?;
+    let recheck_age = duration("RUNWAY_RECHECK_AGE", "7d")?;
     let mut shutdown = shutdown::install();
 
     tracing::info!(step = "connect", "connecting to Postgres and S3");
@@ -81,7 +82,15 @@ async fn run() -> Result<()> {
         return Ok(());
     }
 
-    let fetched = fetch::fetch(&source, &storage, source_id, lease_seconds, &mut shutdown).await?;
+    let fetched = fetch::fetch(
+        &source,
+        &storage,
+        source_id,
+        lease_seconds,
+        recheck_age,
+        &mut shutdown,
+    )
+    .await?;
     if shutdown.requested() {
         return Ok(());
     }
