@@ -45,17 +45,21 @@ async fn run() -> Result<()> {
     let mut shutdown = shutdown::install();
 
     tracing::info!(step = "connect", "connecting to Postgres and S3");
-    let storage = Storage::connect(&settings).await?;
-
-    tracing::info!(step = "migrate", "applying the embedded migrations");
-    storage.migrate().await?;
-
-    tracing::info!(
-        step = "bucket",
-        bucket = settings.s3_bucket,
-        "ensuring the bucket"
-    );
-    storage.ensure_bucket().await?;
+    // Compose starts the Worker alongside Postgres and RustFS, and gating on
+    // their health needs systemd timers this engine has none of, so wait for
+    // them here instead of exiting into a restart loop.
+    let storage = loop {
+        match shutdown.run(open_storage(&settings)).await {
+            Some(Ok(storage)) => break storage,
+            Some(Err(err)) => tracing::warn!(
+                step = "storage",
+                error = format!("{err:#}"),
+                "the storage is not ready yet; waiting"
+            ),
+            None => return Ok(()),
+        }
+        shutdown.pause(shutdown::POLL).await;
+    };
 
     let source = FirstView::new(&or_default(
         "RUNWAY_FIRSTVIEW_BASE_URL",
@@ -76,6 +80,11 @@ async fn run() -> Result<()> {
     );
 
     let lease_seconds = lease.as_secs_f64();
+    tracing::info!(
+        step = "discovery",
+        source = source.name(),
+        "walking the Source's listings"
+    );
     let discovered = discovery::discover(
         &source,
         &storage,
@@ -127,6 +136,24 @@ async fn run() -> Result<()> {
     tracing::info!(step = "ready", "waiting for SIGTERM or SIGINT");
     shutdown.wait().await;
     Ok(())
+}
+
+/// Connect, apply the migrations and ensure the bucket, which all need the
+/// services to answer. Trade-off: retries until it connects, so a wrong setting
+/// waits forever instead of failing; the log says which one.
+async fn open_storage(settings: &Settings) -> Result<Storage> {
+    let storage = Storage::connect(settings).await?;
+
+    tracing::info!(step = "migrate", "applying the embedded migrations");
+    storage.migrate().await?;
+
+    tracing::info!(
+        step = "bucket",
+        bucket = settings.s3_bucket,
+        "ensuring the bucket"
+    );
+    storage.ensure_bucket().await?;
+    Ok(storage)
 }
 
 fn settings() -> Result<Settings> {

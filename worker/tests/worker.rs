@@ -61,6 +61,8 @@ struct FakeState {
     images: Mutex<HashMap<String, Vec<u8>>>,
     /// Image Collection pages a test changed since the first crawl.
     pages: Mutex<HashMap<String, String>>,
+    /// A listing page to serve as raw bytes, when a test gives one.
+    listing: Mutex<Option<Vec<u8>>>,
 }
 
 impl FakeFirstView {
@@ -171,6 +173,16 @@ impl FakeFirstView {
             .cloned()
             .collect()
     }
+
+    /// Serve every listing page as these raw bytes, as firstVIEW really sends
+    /// them: not always valid UTF-8.
+    fn serve_listing(&self, body: Vec<u8>) {
+        *self
+            .state
+            .listing
+            .lock()
+            .expect("the fake firstVIEW's listing page") = Some(body);
+    }
 }
 
 fn fake_firstview() -> &'static FakeFirstView {
@@ -234,6 +246,15 @@ fn route_firstview(state: &FakeState, target: &str) -> (u16, &'static str, &'sta
             _ => include_str!("fixtures/firstview/collection-empty.html"),
         };
         return html(body);
+    }
+
+    if let Some(body) = state
+        .listing
+        .lock()
+        .expect("the fake firstVIEW's listing page")
+        .clone()
+    {
+        return (200, "OK", "text/html; charset=UTF-8", body);
     }
 
     match (parameter("s_g"), parameter("page").unwrap_or("0")) {
@@ -564,6 +585,31 @@ impl Worker {
         }
     }
 
+    /// Wait for the discovery summary, which carries how many Image
+    /// Collections the walk stored.
+    async fn until_discovered(&mut self) -> i64 {
+        loop {
+            let line = self
+                .next_line()
+                .await
+                .expect("the Worker exited before the discovery summary");
+            let value: Value = serde_json::from_str(&line).expect("a log line is JSON");
+            self.logs.push(line);
+            if let Some(discovered) = value.pointer("/fields/discovered").and_then(Value::as_i64) {
+                return discovered;
+            }
+        }
+    }
+
+    /// Whether the Worker is still running, after a moment to let it exit.
+    async fn still_running(&mut self) -> bool {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        self.child
+            .try_wait()
+            .expect("the Worker's status")
+            .is_none()
+    }
+
     async fn sigterm_and_wait(self) -> (ExitStatus, Vec<String>, String) {
         let pid = self.child.id().expect("the Worker has a pid");
         Command::new("kill")
@@ -775,6 +821,66 @@ async fn sigterm_makes_the_idle_worker_exit_zero_within_ten_seconds() {
         elapsed < Duration::from_secs(10),
         "SIGTERM exits within 10 seconds, took {elapsed:?}"
     );
+}
+
+/// Settings whose Postgres is not up: a port nothing listens on.
+fn settings_without_postgres() -> Settings {
+    Settings {
+        database_url: "postgres://runway:runway@127.0.0.1:1/runway".to_string(),
+        s3_endpoint: "http://127.0.0.1:1".to_string(),
+        s3_region: "us-east-1".to_string(),
+        s3_bucket: "runway".to_string(),
+        s3_access_key_id: ACCESS_KEY.to_string(),
+        s3_secret_access_key: SECRET_KEY.to_string(),
+    }
+}
+
+/// Pins the lossy decode by serving a listing page as the raw bytes firstVIEW
+/// really sends, which `String::from_utf8` rejects.
+#[tokio::test]
+async fn a_listing_page_that_is_not_utf8_is_walked_anyway() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    // As firstVIEW really serves it: a broken byte in a promo paragraph.
+    let mut page = include_bytes!("fixtures/firstview/women-0.html").to_vec();
+    page.extend_from_slice(b"<p>save images in your own favorites\xe2\x80? folder</p>");
+    fake.serve_listing(page);
+
+    let mut worker = Worker::start_with(&env.settings, &fake).await;
+    assert_ne!(
+        worker.until_discovered().await,
+        0,
+        "the page's rows are discovered despite its broken byte"
+    );
+
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
+}
+
+/// docker-compose starts the Worker alongside Postgres and RustFS, and its
+/// `service_healthy` gate needs systemd timers this engine has none of, so the
+/// Worker waits for them itself, and a stop during that wait still exits 0.
+#[tokio::test]
+async fn a_worker_started_before_postgres_waits_and_stops_cleanly() {
+    let mut worker = Worker::start(&settings_without_postgres()).await;
+    worker.until_step("connect").await;
+    assert!(
+        worker.still_running().await,
+        "the Worker waits for Postgres instead of exiting"
+    );
+
+    let started = Instant::now();
+    let (status, logs, stderr) = worker.sigterm_and_wait().await;
+    let elapsed = started.elapsed();
+    assert!(
+        status.success(),
+        "SIGTERM while waiting exits 0, got {status}; stderr: {stderr}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "a stop while waiting is as quick as any other, took {elapsed:?}"
+    );
+    assert_every_line_is_json(&logs);
 }
 
 #[tokio::test]
