@@ -65,26 +65,27 @@ impl Politeness {
     pub async fn acquire(&self) -> Permit {
         loop {
             let notified = self.inner.changed.notified();
-            let pause = {
+            tokio::pin!(notified);
+            // Register before the check, so a notification sent between the
+            // check and the wait is not lost.
+            notified.as_mut().enable();
+            let mut pause = None;
+            {
                 let mut state = self.inner.state.lock().expect("the limit");
                 let now = Instant::now();
                 match state.paused_until {
-                    Some(until) if until > now => Some(until - now),
-                    Some(_) => {
-                        state.paused_until = None;
-                        None
-                    }
-                    None => {
-                        if state.in_flight < state.limit {
-                            state.in_flight += 1;
-                            return Permit {
-                                politeness: self.clone(),
-                            };
-                        }
-                        None
-                    }
+                    Some(until) if until > now => pause = Some(until - now),
+                    // The pause has ended: the slot is free to take below.
+                    Some(_) => state.paused_until = None,
+                    None => {}
                 }
-            };
+                if pause.is_none() && state.in_flight < state.limit {
+                    state.in_flight += 1;
+                    return Permit {
+                        politeness: self.clone(),
+                    };
+                }
+            }
             match pause {
                 Some(pause) => tokio::time::sleep(pause).await,
                 None => notified.await,
@@ -234,6 +235,19 @@ mod tests {
         assert_eq!(politeness.limit(), 3);
         politeness.pushed_back(None);
         assert_eq!(politeness.limit(), 1);
+    }
+
+    #[tokio::test]
+    async fn acquire_after_a_pause_ends_does_not_wait_for_another_permit() {
+        let politeness = politeness(1);
+        // No permit held, so nothing will free a slot or notify.
+        politeness.pushed_back(None);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let permit = tokio::time::timeout(Duration::from_millis(500), politeness.acquire())
+            .await
+            .expect("acquiring takes the free slot once the pause has ended");
+        drop(permit);
     }
 
     #[test]

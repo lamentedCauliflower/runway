@@ -1430,6 +1430,40 @@ async fn a_listing_page_with_no_count_is_retried_and_the_walk_reaches_the_last_p
 }
 
 #[tokio::test]
+async fn a_no_count_listing_page_at_one_concurrency_crawls_on_after_the_pause() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    fake.no_count_listing(1);
+    // The pause and the retry's wait are jittered within the same 300ms, so the
+    // retry often meets the pause still running and waits it out -- at
+    // concurrency 1 there is no other request in flight to take the slot.
+    crawl_with_env(
+        &env.settings,
+        &fake,
+        &[
+            ("RUNWAY_CONCURRENCY", "1"),
+            ("RUNWAY_MAX_ATTEMPTS", "3"),
+            ("RUNWAY_BACKOFF_BASE", "300ms"),
+            ("RUNWAY_BACKOFF_CAP", "300ms"),
+        ],
+    )
+    .await;
+
+    assert_eq!(
+        completed_walks(&env.settings).await,
+        ["men", "women"],
+        "the walk is complete past the no-count page"
+    );
+    let storage = connect_storage(&env.settings).await;
+    let designers = storage.designers().await.expect("read the Designers");
+    assert_eq!(
+        image_collection_refs(&storage, &designers).await.len(),
+        23,
+        "the listing's rows are stored once the page answers"
+    );
+}
+
+#[tokio::test]
 async fn an_image_that_fails_once_is_retried_and_gets_its_two_renditions() {
     let env = fresh_env().await;
     let fake = FakeFirstView::start();
