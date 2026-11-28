@@ -80,6 +80,11 @@ async fn run() -> Result<()> {
     );
 
     let lease_seconds = lease.as_secs_f64();
+    tracing::info!(
+        step = "discovery",
+        source = source.name(),
+        "walking the Source's listings"
+    );
     let discovered = discovery::discover(
         &source,
         &storage,
