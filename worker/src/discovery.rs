@@ -1,5 +1,7 @@
 //! Discovery: walk a Source's listings one page at a time and store every row.
 
+use std::time::Duration;
+
 use anyhow::Result;
 use runway_storage::Storage;
 
@@ -8,27 +10,47 @@ use crate::retry::Retry;
 use crate::shutdown::{POLL, Shutdown};
 use crate::source::Source;
 
+// The crawl's settings and the Shutdown handle, one over the lint's limit.
+#[allow(clippy::too_many_arguments)]
 pub async fn discover<S: Source>(
     source: &S,
     storage: &Storage,
     source_id: i16,
     order: CrawlOrder,
     lease_seconds: f64,
+    refresh_interval: Duration,
     retry: &Retry,
     shutdown: &mut Shutdown,
 ) -> Result<usize> {
     if shutdown.requested() {
         return Ok(0);
     }
-    for listing in source.listings() {
-        storage
-            .enqueue_listing_page(source_id, &listing.first_page_url)
-            .await?;
+    let listings = source.listings();
+    let keys = listings
+        .iter()
+        .map(|listing| listing.key)
+        .collect::<Vec<_>>();
+    // A walk already pending is the one to resume, not a new one.
+    let pending = storage.pending_listing_page_urls(source_id).await?;
+    let mut walking = pending
+        .iter()
+        .filter_map(|url| source.listing_of(url))
+        .collect::<Vec<_>>();
+    let stale = storage
+        .stale_listings(source_id, &keys, refresh_interval.as_secs_f64())
+        .await?;
+    for listing in &listings {
+        if stale.iter().any(|key| key == listing.key) && !walking.contains(&listing.key) {
+            storage
+                .enqueue_listing_page(source_id, &listing.first_page_url)
+                .await?;
+            walking.push(listing.key);
+        }
     }
 
     let mut discovered = 0;
     loop {
-        record_completed_walks(source, storage, source_id).await?;
+        record_completed_walks(source, storage, source_id, &walking).await?;
         if shutdown.requested() {
             break;
         }
@@ -76,7 +98,7 @@ pub async fn discover<S: Source>(
         }
     }
 
-    record_completed_walks(source, storage, source_id).await?;
+    record_completed_walks(source, storage, source_id, &walking).await?;
     Ok(discovered)
 }
 
@@ -114,14 +136,18 @@ async fn record_completed_walks<S: Source>(
     source: &S,
     storage: &Storage,
     source_id: i16,
+    walking: &[&str],
 ) -> Result<()> {
+    if walking.is_empty() {
+        return Ok(());
+    }
     let pending = storage.pending_listing_page_urls(source_id).await?;
-    for listing in source.listings() {
+    for listing in walking {
         let waiting = pending
             .iter()
-            .any(|url| source.listing_of(url) == Some(listing.key));
+            .any(|url| source.listing_of(url) == Some(*listing));
         if !waiting {
-            storage.record_listing_walk(source_id, listing.key).await?;
+            storage.record_listing_walk(source_id, listing).await?;
         }
     }
     Ok(())

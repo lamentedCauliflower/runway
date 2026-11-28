@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO image_download_work (source_id, image_ref, order_key)\n            SELECT DISTINCT ON (w.image_ref) w.source_id, w.image_ref, w.order_key\n              FROM image_download_work w\n              JOIN image i ON i.source_id = w.source_id AND i.ref = w.image_ref\n             WHERE w.source_id = $1::smallint\n               AND w.state = 'failed'\n               AND NOT EXISTS (\n                   SELECT 1 FROM rendition r\n                    WHERE r.image_id = i.id AND r.kind = 'full'::rendition_kind)\n             ORDER BY w.image_ref, w.id DESC\n            ON CONFLICT (source_id, image_ref)\n                WHERE state IN ('queued', 'running')\n            DO NOTHING\n            RETURNING id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "image_download_work",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int2"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6e585ac894f2da09516923fa637f36c138fb747f2f88b855144e60d6c0a04850"
+}

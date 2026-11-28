@@ -36,6 +36,13 @@ pub async fn download<S: Source>(
     // The sum over every stored object is too slow to repeat, so it is read
     // once here and each newly stored object is added as it is stored.
     let mut stored = storage.stored_bytes().await?;
+    let retried = storage.retry_failed_image_downloads(source_id).await?;
+    if retried > 0 {
+        tracing::info!(
+            retries = retried,
+            "enqueued the failed Image downloads again"
+        );
+    }
     let mut downloaded = 0;
     loop {
         if shutdown.requested() {
