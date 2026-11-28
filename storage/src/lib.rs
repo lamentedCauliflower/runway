@@ -1169,7 +1169,10 @@ impl Storage {
     }
 
     /// Enqueue a fresh download for every Image whose latest download failed
-    /// and which still has no full Rendition. Returns how many became pending.
+    /// and which still has no thumbnail. A download only ends done after both
+    /// Renditions are stored, so a thumbnail is exactly its finished marker; a
+    /// full Rendition alone can be left behind by a failed unit's second half.
+    /// Returns how many became pending.
     pub async fn retry_failed_image_downloads(&self, source_id: i16) -> Result<usize> {
         let enqueued = sqlx::query_scalar!(
             r#"
@@ -1181,7 +1184,7 @@ impl Storage {
                AND w.state = 'failed'
                AND NOT EXISTS (
                    SELECT 1 FROM rendition r
-                    WHERE r.image_id = i.id AND r.kind = 'full'::rendition_kind)
+                    WHERE r.image_id = i.id AND r.kind = 'thumbnail'::rendition_kind)
              ORDER BY w.image_ref, w.id DESC
             ON CONFLICT (source_id, image_ref)
                 WHERE state IN ('queued', 'running')

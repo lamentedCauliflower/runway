@@ -90,18 +90,19 @@ async fn run() -> Result<()> {
     let lease_seconds = lease.as_secs_f64();
     let mut first = true;
     loop {
-        if !first {
+        if first {
+            tracing::info!(
+                step = "discovery",
+                source = source.name(),
+                "walking the Source's listings"
+            );
+        } else {
             tracing::info!(
                 step = "refresh",
                 source = source.name(),
                 "walking the Source's listings again"
             );
         }
-        tracing::info!(
-            step = "discovery",
-            source = source.name(),
-            "walking the Source's listings"
-        );
         let discovered = discovery::discover(
             &source,
             &storage,

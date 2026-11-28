@@ -216,8 +216,6 @@ impl FakeFirstView {
             .collect()
     }
 
-    /// Serve every listing page as these raw bytes, as firstVIEW really sends
-    /// them: not always valid UTF-8.
     /// Add a row to a listing page, so a later walk finds it.
     fn add_listing_row(&self, listing: &str, page: &str, row: &str) {
         self.state
@@ -227,6 +225,8 @@ impl FakeFirstView {
             .insert(format!("{listing}:{page}"), row.to_string());
     }
 
+    /// Serve every listing page as these raw bytes, as firstVIEW really sends
+    /// them: not always valid UTF-8.
     fn serve_listing(&self, body: Vec<u8>) {
         *self
             .state
@@ -2174,7 +2174,7 @@ async fn a_second_crawl_creates_no_duplicates_and_no_second_pending_fetch() {
 }
 
 #[tokio::test]
-async fn a_refresh_discovers_an_image_collection_added_to_a_middle_listing_page() {
+async fn a_refresh_discovers_an_image_collection_added_to_a_later_listing_page() {
     let env = fresh_env().await;
     let fake = FakeFirstView::start();
     let mut worker =
@@ -2190,8 +2190,9 @@ async fn a_refresh_discovers_an_image_collection_added_to_a_middle_listing_page(
         "the first walk does not know the new row"
     );
 
-    // firstVIEW adds rows to old Seasons, so the new Image Collection lands in
-    // the middle of a listing, not on page 0.
+    // firstVIEW adds rows to old Seasons, so the new Image Collection is
+    // appended to a page the first walk already knew completely, not to page
+    // 0. Here that is the Women listing's second and last page.
     fake.add_listing_row(
         "Women",
         "1",
@@ -2231,6 +2232,7 @@ async fn a_refresh_creates_no_duplicate_designer_collection_or_image_collection(
     let mut worker =
         Worker::start_with_env(&env.settings, &fake, &[("RUNWAY_REFRESH_INTERVAL", "2s")]).await;
     worker.until_step("fetch").await;
+    let listings_before = fake.listing_requests().len();
 
     let storage = connect_storage(&env.settings).await;
     let before = catalogue_snapshot(&storage, &env.settings).await;
@@ -2238,6 +2240,10 @@ async fn a_refresh_creates_no_duplicate_designer_collection_or_image_collection(
     worker.until_step("refresh").await;
     worker.until_step("fetch").await;
 
+    assert!(
+        fake.listing_requests().len() > listings_before,
+        "the Refresh walks the listings again"
+    );
     assert_eq!(
         catalogue_snapshot(&storage, &env.settings).await,
         before,
@@ -2302,6 +2308,39 @@ async fn a_failed_fetch_is_retried_at_the_next_refresh_and_its_images_are_stored
 }
 
 #[tokio::test]
+async fn a_failed_fetch_of_a_checked_image_collection_is_not_retried() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    crawl_with(&env.settings, &fake).await;
+
+    // A failed unit can outlive the check it was waiting for, when a newer
+    // unit fetched the collection first. Leave one behind for a checked
+    // collection: there is nothing left for a retry to fetch.
+    sqlx::query(
+        "INSERT INTO image_collection_fetch_work
+             (source_id, image_collection_ref, order_key, state, attempts, last_error)
+         SELECT ic.source_id, ic.ref, 0, 'failed', 3, 'the fake failed'
+           FROM image_collection ic WHERE ic.ref = '58096'",
+    )
+    .execute(&mut connection(&env.settings).await)
+    .await
+    .expect("record the failed Fetch");
+    let requests_before = collection_page_requests(&fake, "58096").len();
+
+    let mut worker = Worker::start_with_env(&env.settings, &fake, &[]).await;
+    worker.until_step("fetch").await;
+
+    assert_eq!(
+        collection_page_requests(&fake, "58096").len(),
+        requests_before,
+        "an Image Collection with a check is not fetched again from a failed unit"
+    );
+
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
+}
+
+#[tokio::test]
 async fn a_failed_image_download_is_retried_at_the_next_refresh_and_stored() {
     let env = fresh_env().await;
     let fake = FakeFirstView::start();
@@ -2339,6 +2378,50 @@ async fn a_failed_image_download_is_retried_at_the_next_refresh_and_stored() {
             .len(),
         2,
         "the retried download stores both Renditions after the fake recovers"
+    );
+
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
+}
+
+#[tokio::test]
+async fn an_image_whose_download_failed_after_storing_its_full_rendition_is_retried() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    crawl_with(&env.settings, &fake).await;
+
+    // A download stores the full Rendition before the thumbnail, so a unit can
+    // end failed with the full Rendition already stored: a thumbnail error on
+    // the unit's last attempt. Leave the Image in exactly that state.
+    let image_id = image_id(&env.settings, "9234467").await;
+    let mut connection = connection(&env.settings).await;
+    sqlx::query("DELETE FROM rendition WHERE image_id = $1 AND kind = 'thumbnail'")
+        .bind(image_id)
+        .execute(&mut connection)
+        .await
+        .expect("drop the Image's thumbnail");
+    sqlx::query(
+        "INSERT INTO image_download_work
+             (source_id, image_ref, order_key, state, attempts, last_error)
+         SELECT id, '9234467', 0, 'failed', 3, 'the thumbnail failed'
+           FROM source WHERE name = 'firstview'",
+    )
+    .execute(&mut connection)
+    .await
+    .expect("record the failed download");
+
+    // The full Rendition does not mark the Image finished: the retry enqueues a
+    // new unit, which stores the thumbnail the failed one never did.
+    let mut worker = Worker::start_with_env(&env.settings, &fake, &[]).await;
+    worker.until_step("fetch").await;
+
+    let storage = connect_storage(&env.settings).await;
+    assert_eq!(
+        image_renditions(&storage, &env.settings, "9234467")
+            .await
+            .len(),
+        2,
+        "the retried download stores the thumbnail beside the full Rendition"
     );
 
     let (status, _logs, stderr) = worker.sigterm_and_wait().await;
