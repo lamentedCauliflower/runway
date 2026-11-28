@@ -1069,6 +1069,9 @@ impl Storage {
 
     /// Store a Rendition's bytes once under their sha256, then record the
     /// stored object and the Rendition in one transaction.
+    ///
+    /// Returns what this adds to the bytes stored: the object's size when it
+    /// is new, and zero when the object was already there.
     pub async fn store_rendition(
         &self,
         image_id: i64,
@@ -1077,7 +1080,7 @@ impl Storage {
         width: i32,
         height: i32,
         content_type: &str,
-    ) -> Result<()> {
+    ) -> Result<i64> {
         if bytes.is_empty() {
             bail!("cannot store an empty {kind:?} Rendition");
         }
@@ -1111,7 +1114,7 @@ impl Storage {
             .begin()
             .await
             .context("starting a Rendition transaction")?;
-        sqlx::query!(
+        let object = sqlx::query!(
             "INSERT INTO stored_object
                  (sha256, byte_size, width, height, content_type)
              VALUES ($1::bytea::sha256_digest, $2::bigint::byte_count,
@@ -1127,6 +1130,10 @@ impl Storage {
         .execute(&mut *tx)
         .await
         .with_context(|| format!("recording the stored object {key}"))?;
+        let added = match object.rows_affected() {
+            1 => bytes.len() as i64,
+            _ => 0,
+        };
         sqlx::query!(
             "INSERT INTO rendition (image_id, kind, sha256)
              VALUES ($1, $2::text::rendition_kind, $3::bytea::sha256_digest)
@@ -1141,7 +1148,8 @@ impl Storage {
         .with_context(|| format!("recording Image {image_id}'s {kind:?} Rendition"))?;
         tx.commit()
             .await
-            .context("committing a Rendition transaction")
+            .context("committing a Rendition transaction")?;
+        Ok(added)
     }
 
     /// One Image's Renditions, full before thumbnail.
