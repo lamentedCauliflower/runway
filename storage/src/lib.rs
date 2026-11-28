@@ -229,9 +229,7 @@ pub struct ProgressCounts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogueCounts {
     pub images_stored: i64,
-    pub listing_pages_queued: i64,
     pub listing_pages_failed: i64,
-    pub image_collection_fetches_queued: i64,
     pub image_collection_fetches_failed: i64,
     pub image_downloads_queued: i64,
     pub image_downloads_failed: i64,
@@ -1358,14 +1356,8 @@ impl Storage {
                    JOIN rendition r ON r.image_id = i.id AND r.kind = 'full'
                   WHERE i.source_id = $1::smallint) AS "images_stored!",
                 (SELECT count(*) FROM listing_page_work
-                  WHERE source_id = $1::smallint AND state = 'queued')
-                    AS "listing_pages_queued!",
-                (SELECT count(*) FROM listing_page_work
                   WHERE source_id = $1::smallint AND state = 'failed')
                     AS "listing_pages_failed!",
-                (SELECT count(*) FROM image_collection_fetch_work
-                  WHERE source_id = $1::smallint AND state = 'queued')
-                    AS "image_collection_fetches_queued!",
                 (SELECT count(*) FROM image_collection_fetch_work
                   WHERE source_id = $1::smallint AND state = 'failed')
                     AS "image_collection_fetches_failed!",
@@ -1383,9 +1375,7 @@ impl Storage {
         .context("reading the catalogue counts")?;
         Ok(CatalogueCounts {
             images_stored: row.images_stored,
-            listing_pages_queued: row.listing_pages_queued,
             listing_pages_failed: row.listing_pages_failed,
-            image_collection_fetches_queued: row.image_collection_fetches_queued,
             image_collection_fetches_failed: row.image_collection_fetches_failed,
             image_downloads_queued: row.image_downloads_queued,
             image_downloads_failed: row.image_downloads_failed,
