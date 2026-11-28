@@ -2,10 +2,13 @@
 //! make from it.
 
 use std::io::Cursor;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use anyhow::{Context, Result};
 use image::{DynamicImage, GenericImageView, ImageFormat, imageops::FilterType};
 use runway_storage::{ImageDownloadWork, RenditionKind, Storage};
+use tokio::task::JoinSet;
 
 use crate::retry::Retry;
 use crate::shutdown::{POLL, Shutdown};
@@ -24,18 +27,52 @@ struct Thumbnail {
     height: i32,
 }
 
-pub async fn download<S: Source>(
-    source: &S,
-    storage: &Storage,
+#[allow(clippy::too_many_arguments)]
+pub async fn download<S: Source + Clone + Send + Sync + 'static>(
+    source: S,
+    storage: Storage,
     source_id: i16,
     lease_seconds: f64,
-    retry: &Retry,
-    shutdown: &mut Shutdown,
+    retry: Retry,
+    shutdown: Shutdown,
     budget: Option<i64>,
+    concurrency: u32,
 ) -> Result<usize> {
     // The sum over every stored object is too slow to repeat, so it is read
     // once here and each newly stored object is added as it is stored.
-    let mut stored = storage.stored_bytes().await?;
+    let stored = Arc::new(AtomicI64::new(storage.stored_bytes().await?));
+
+    let mut tasks = JoinSet::new();
+    for _ in 0..concurrency {
+        tasks.spawn(download_images(
+            source.clone(),
+            storage.clone(),
+            source_id,
+            lease_seconds,
+            retry.clone(),
+            shutdown.clone(),
+            budget,
+            Arc::clone(&stored),
+        ));
+    }
+    let mut downloaded = 0;
+    while let Some(task) = tasks.join_next().await {
+        downloaded += task.context("a Download task")??;
+    }
+    Ok(downloaded)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_images<S: Source>(
+    source: S,
+    storage: Storage,
+    source_id: i16,
+    lease_seconds: f64,
+    retry: Retry,
+    mut shutdown: Shutdown,
+    budget: Option<i64>,
+    stored: Arc<AtomicI64>,
+) -> Result<usize> {
     let mut downloaded = 0;
     loop {
         if shutdown.requested() {
@@ -43,10 +80,10 @@ pub async fn download<S: Source>(
         }
         // Checked before every claim, so no download starts past the budget.
         if let Some(budget) = budget
-            && stored >= budget
+            && stored.load(Ordering::SeqCst) >= budget
         {
             tracing::warn!(
-                stored_bytes = stored,
+                stored_bytes = stored.load(Ordering::SeqCst),
                 budget,
                 "Storage Budget reached; downloads stay queued"
             );
@@ -64,14 +101,14 @@ pub async fn download<S: Source>(
             continue;
         };
 
-        match shutdown.run(download_one(source, storage, &work)).await {
+        match shutdown.run(download_one(&source, &storage, &work)).await {
             None => {
                 storage.release_image_download(work.id).await?;
                 break;
             }
             Some(Ok(added)) => {
                 storage.complete_image_download(work.id).await?;
-                stored += added;
+                stored.fetch_add(added, Ordering::SeqCst);
                 downloaded += 1;
             }
             Some(Err(err)) => {

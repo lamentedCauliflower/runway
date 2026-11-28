@@ -1,21 +1,26 @@
-//! Discovery: walk a Source's listings one page at a time and store every row.
+//! Discovery: walk a Source's listings page by page and store every row.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use runway_storage::Storage;
+use tokio::task::JoinSet;
 
 use crate::order::CrawlOrder;
 use crate::retry::Retry;
 use crate::shutdown::{POLL, Shutdown};
 use crate::source::Source;
 
-pub async fn discover<S: Source>(
-    source: &S,
-    storage: &Storage,
+/// Walk the Source's listings with `concurrency` pages in flight at once; the
+/// Source's own Politeness decides how many of them may reach it.
+#[allow(clippy::too_many_arguments)] // the crawl's settings, as the other pools take them
+pub async fn discover<S: Source + Clone + Send + Sync + 'static>(
+    source: S,
+    storage: Storage,
     source_id: i16,
     order: CrawlOrder,
     lease_seconds: f64,
-    retry: &Retry,
-    shutdown: &mut Shutdown,
+    retry: Retry,
+    shutdown: Shutdown,
+    concurrency: u32,
 ) -> Result<usize> {
     if shutdown.requested() {
         return Ok(0);
@@ -26,9 +31,38 @@ pub async fn discover<S: Source>(
             .await?;
     }
 
+    let mut tasks = JoinSet::new();
+    for _ in 0..concurrency {
+        tasks.spawn(discover_pages(
+            source.clone(),
+            storage.clone(),
+            source_id,
+            order,
+            lease_seconds,
+            retry.clone(),
+            shutdown.clone(),
+        ));
+    }
+    let mut discovered = 0;
+    while let Some(task) = tasks.join_next().await {
+        discovered += task.context("a Discovery task")??;
+    }
+
+    record_completed_walks(&source, &storage, source_id).await?;
+    Ok(discovered)
+}
+
+async fn discover_pages<S: Source>(
+    source: S,
+    storage: Storage,
+    source_id: i16,
+    order: CrawlOrder,
+    lease_seconds: f64,
+    retry: Retry,
+    mut shutdown: Shutdown,
+) -> Result<usize> {
     let mut discovered = 0;
     loop {
-        record_completed_walks(source, storage, source_id).await?;
         if shutdown.requested() {
             break;
         }
@@ -44,8 +78,8 @@ pub async fn discover<S: Source>(
 
         match shutdown
             .run(walk_page(
-                source,
-                storage,
+                &source,
+                &storage,
                 source_id,
                 order,
                 &page.url,
@@ -75,8 +109,6 @@ pub async fn discover<S: Source>(
             }
         }
     }
-
-    record_completed_walks(source, storage, source_id).await?;
     Ok(discovered)
 }
 

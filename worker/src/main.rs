@@ -11,12 +11,14 @@ mod download;
 mod fetch;
 mod firstview;
 mod order;
+mod politeness;
 mod retry;
 mod shutdown;
 mod source;
 
 use firstview::FirstView;
 use order::CrawlOrder;
+use politeness::Politeness;
 use retry::Retry;
 use source::Source;
 
@@ -47,6 +49,16 @@ async fn run() -> Result<()> {
         base: duration("RUNWAY_BACKOFF_BASE", "1s")?,
         cap: duration("RUNWAY_BACKOFF_CAP", "5m")?,
     };
+    let concurrency = count("RUNWAY_CONCURRENCY", 8)?;
+    let user_agent = or_default("RUNWAY_USER_AGENT", firstview::USER_AGENT);
+    let request_timeout = duration("RUNWAY_REQUEST_TIMEOUT", "30s")?;
+    tracing::info!(
+        step = "politeness",
+        concurrency,
+        request_timeout_seconds = request_timeout.as_secs_f64(),
+        user_agent = %user_agent,
+        "the Source's concurrency limit, timeout and User-Agent"
+    );
     let order = crawl_order()?;
     let recheck_age = duration("RUNWAY_RECHECK_AGE", "7d")?;
     let mut shutdown = shutdown::install();
@@ -68,10 +80,12 @@ async fn run() -> Result<()> {
         shutdown.pause(shutdown::POLL).await;
     };
 
-    let source = FirstView::new(&or_default(
-        "RUNWAY_FIRSTVIEW_BASE_URL",
-        "https://www.firstview.com",
-    ));
+    let source = FirstView::new(
+        &or_default("RUNWAY_FIRSTVIEW_BASE_URL", "https://www.firstview.com"),
+        &user_agent,
+        request_timeout,
+        Politeness::new(concurrency, retry.clone()),
+    );
 
     tracing::info!(
         step = "source",
@@ -93,13 +107,14 @@ async fn run() -> Result<()> {
         "walking the Source's listings"
     );
     let discovered = discovery::discover(
-        &source,
-        &storage,
+        source.clone(),
+        storage.clone(),
         source_id,
         order,
         lease_seconds,
-        &retry,
-        &mut shutdown,
+        retry.clone(),
+        shutdown.clone(),
+        concurrency,
     )
     .await?;
     tracing::info!(
@@ -112,14 +127,15 @@ async fn run() -> Result<()> {
     }
 
     let fetched = fetch::fetch(
-        &source,
-        &storage,
+        source.clone(),
+        storage.clone(),
         source_id,
         order,
         lease_seconds,
-        &retry,
+        retry.clone(),
         recheck_age,
-        &mut shutdown,
+        shutdown.clone(),
+        concurrency,
     )
     .await?;
     if shutdown.requested() {
@@ -127,13 +143,14 @@ async fn run() -> Result<()> {
     }
 
     let downloaded = download::download(
-        &source,
-        &storage,
+        source.clone(),
+        storage.clone(),
         source_id,
         lease_seconds,
-        &retry,
-        &mut shutdown,
+        retry.clone(),
+        shutdown.clone(),
         budget,
+        concurrency,
     )
     .await?;
     tracing::info!(
@@ -217,4 +234,16 @@ fn duration(name: &str, default: &str) -> Result<Duration> {
         bail!("{name} must be longer than zero: {value}");
     }
     Ok(duration)
+}
+
+/// A whole number of at least one, such as `RUNWAY_CONCURRENCY`.
+fn count(name: &str, default: u32) -> Result<u32> {
+    let value = std::env::var(name).unwrap_or_else(|_| default.to_string());
+    let count = value
+        .parse::<u32>()
+        .with_context(|| format!("{name} is not a whole number: {value}"))?;
+    if count < 1 {
+        bail!("{name} must be at least 1: {value}");
+    }
+    Ok(count)
 }
