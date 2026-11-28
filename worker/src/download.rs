@@ -31,10 +31,25 @@ pub async fn download<S: Source>(
     lease_seconds: f64,
     retry: &Retry,
     shutdown: &mut Shutdown,
+    budget: Option<i64>,
 ) -> Result<usize> {
+    // The sum over every stored object is too slow to repeat, so it is read
+    // once here and each newly stored object is added as it is stored.
+    let mut stored = storage.stored_bytes().await?;
     let mut downloaded = 0;
     loop {
         if shutdown.requested() {
+            break;
+        }
+        // Checked before every claim, so no download starts past the budget.
+        if let Some(budget) = budget
+            && stored >= budget
+        {
+            tracing::warn!(
+                stored_bytes = stored,
+                budget,
+                "Storage Budget reached; downloads stay queued"
+            );
             break;
         }
         let Some(work) = storage
@@ -54,8 +69,9 @@ pub async fn download<S: Source>(
                 storage.release_image_download(work.id).await?;
                 break;
             }
-            Some(Ok(())) => {
+            Some(Ok(added)) => {
                 storage.complete_image_download(work.id).await?;
+                stored += added;
                 downloaded += 1;
             }
             Some(Err(err)) => {
@@ -78,14 +94,15 @@ pub async fn download<S: Source>(
     Ok(downloaded)
 }
 
+/// Returns the bytes the download added to those stored.
 async fn download_one<S: Source>(
     source: &S,
     storage: &Storage,
     work: &ImageDownloadWork,
-) -> Result<()> {
+) -> Result<i64> {
     let bytes = source.fetch_bytes(&work.source_url).await?;
     let full = decode(&bytes)?;
-    storage
+    let mut added = storage
         .store_rendition(
             work.image_id,
             RenditionKind::Full,
@@ -97,7 +114,7 @@ async fn download_one<S: Source>(
         .await?;
 
     let thumbnail = thumbnail(&full.image)?;
-    storage
+    added += storage
         .store_rendition(
             work.image_id,
             RenditionKind::Thumbnail,
@@ -106,7 +123,8 @@ async fn download_one<S: Source>(
             thumbnail.height,
             "image/jpeg",
         )
-        .await
+        .await?;
+    Ok(added)
 }
 
 fn decode(bytes: &[u8]) -> Result<DecodedImage> {

@@ -5,15 +5,18 @@ use anyhow::{Context, Result, bail};
 use runway_storage::{Settings, Storage};
 use tracing_subscriber::EnvFilter;
 
+mod budget;
 mod discovery;
 mod download;
 mod fetch;
 mod firstview;
+mod order;
 mod retry;
 mod shutdown;
 mod source;
 
 use firstview::FirstView;
+use order::CrawlOrder;
 use retry::Retry;
 use source::Source;
 
@@ -37,26 +40,33 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<()> {
     let settings = settings()?;
+    let budget = budget::from_env()?;
     let lease = duration("RUNWAY_LEASE_DURATION", "5m")?;
     let retry = Retry {
         max_attempts: attempts("RUNWAY_MAX_ATTEMPTS", 5)?,
         base: duration("RUNWAY_BACKOFF_BASE", "1s")?,
         cap: duration("RUNWAY_BACKOFF_CAP", "5m")?,
     };
+    let order = crawl_order()?;
+    let recheck_age = duration("RUNWAY_RECHECK_AGE", "7d")?;
     let mut shutdown = shutdown::install();
 
     tracing::info!(step = "connect", "connecting to Postgres and S3");
-    let storage = Storage::connect(&settings).await?;
-
-    tracing::info!(step = "migrate", "applying the embedded migrations");
-    storage.migrate().await?;
-
-    tracing::info!(
-        step = "bucket",
-        bucket = settings.s3_bucket,
-        "ensuring the bucket"
-    );
-    storage.ensure_bucket().await?;
+    // Compose starts the Worker alongside Postgres and RustFS, and gating on
+    // their health needs systemd timers this engine has none of, so wait for
+    // them here instead of exiting into a restart loop.
+    let storage = loop {
+        match shutdown.run(open_storage(&settings)).await {
+            Some(Ok(storage)) => break storage,
+            Some(Err(err)) => tracing::warn!(
+                step = "storage",
+                error = format!("{err:#}"),
+                "the storage is not ready yet; waiting"
+            ),
+            None => return Ok(()),
+        }
+        shutdown.pause(shutdown::POLL).await;
+    };
 
     let source = FirstView::new(&or_default(
         "RUNWAY_FIRSTVIEW_BASE_URL",
@@ -77,10 +87,16 @@ async fn run() -> Result<()> {
     );
 
     let lease_seconds = lease.as_secs_f64();
+    tracing::info!(
+        step = "discovery",
+        source = source.name(),
+        "walking the Source's listings"
+    );
     let discovered = discovery::discover(
         &source,
         &storage,
         source_id,
+        order,
         lease_seconds,
         &retry,
         &mut shutdown,
@@ -99,8 +115,10 @@ async fn run() -> Result<()> {
         &source,
         &storage,
         source_id,
+        order,
         lease_seconds,
         &retry,
+        recheck_age,
         &mut shutdown,
     )
     .await?;
@@ -115,6 +133,7 @@ async fn run() -> Result<()> {
         lease_seconds,
         &retry,
         &mut shutdown,
+        budget,
     )
     .await?;
     tracing::info!(
@@ -127,6 +146,24 @@ async fn run() -> Result<()> {
     tracing::info!(step = "ready", "waiting for SIGTERM or SIGINT");
     shutdown.wait().await;
     Ok(())
+}
+
+/// Connect, apply the migrations and ensure the bucket, which all need the
+/// services to answer. Trade-off: retries until it connects, so a wrong setting
+/// waits forever instead of failing; the log says which one.
+async fn open_storage(settings: &Settings) -> Result<Storage> {
+    let storage = Storage::connect(settings).await?;
+
+    tracing::info!(step = "migrate", "applying the embedded migrations");
+    storage.migrate().await?;
+
+    tracing::info!(
+        step = "bucket",
+        bucket = settings.s3_bucket,
+        "ensuring the bucket"
+    );
+    storage.ensure_bucket().await?;
+    Ok(storage)
 }
 
 fn settings() -> Result<Settings> {
@@ -157,6 +194,19 @@ fn attempts(name: &str, default: i32) -> Result<i32> {
         bail!("{name} must be at least 1: {value}");
     }
     Ok(attempts)
+}
+
+/// `RUNWAY_CRAWL_ORDER` and `RUNWAY_CRAWL_SEED`, which order the work the
+/// Worker enqueues from now on.
+fn crawl_order() -> Result<CrawlOrder> {
+    let seed = or_default("RUNWAY_CRAWL_SEED", "0");
+    let seed = seed
+        .parse::<u64>()
+        .with_context(|| format!("RUNWAY_CRAWL_SEED is not a u64: {seed}"))?;
+    let value = or_default("RUNWAY_CRAWL_ORDER", "oldest");
+    let order = CrawlOrder::parse(&value, seed)?;
+    tracing::info!(step = "order", order = value, seed, "the Crawl Order");
+    Ok(order)
 }
 
 fn duration(name: &str, default: &str) -> Result<Duration> {

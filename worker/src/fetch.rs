@@ -1,18 +1,25 @@
 //! Fetch: read each discovered Image Collection's page and store its Images.
 
+use std::time::Duration;
+
 use anyhow::Result;
 use runway_storage::Storage;
 
+use crate::order::CrawlOrder;
 use crate::retry::Retry;
 use crate::shutdown::{POLL, Shutdown};
 use crate::source::Source;
 
+// The crawl's settings and the Shutdown handle, one over the lint's limit.
+#[allow(clippy::too_many_arguments)]
 pub async fn fetch<S: Source>(
     source: &S,
     storage: &Storage,
     source_id: i16,
+    order: CrawlOrder,
     lease_seconds: f64,
     retry: &Retry,
+    recheck_age: Duration,
     shutdown: &mut Shutdown,
 ) -> Result<usize> {
     if shutdown.requested() {
@@ -26,6 +33,23 @@ pub async fn fetch<S: Source>(
     if !storage.has_completed_walks(source_id, &listings).await? {
         tracing::info!("not fetching: Discovery has not walked every listing yet");
         return Ok(0);
+    }
+
+    let due = storage
+        .due_image_collection_rechecks(source_id, recheck_age.as_secs_f64())
+        .await?;
+    let mut rechecks = 0;
+    for recheck in due {
+        let order_key = order.key(source.name(), &recheck.source_ref, recheck.season);
+        if storage
+            .enqueue_image_collection_recheck(source_id, &recheck.source_ref, order_key)
+            .await?
+        {
+            rechecks += 1;
+        }
+    }
+    if rechecks > 0 {
+        tracing::info!(rechecks, "enqueued the stale Image Collection rechecks");
     }
 
     let mut fetched = 0;
@@ -52,6 +76,7 @@ pub async fn fetch<S: Source>(
                 source_id,
                 &work.source_url,
                 &work.source_ref,
+                work.order_key,
             ))
             .await
         {
@@ -89,6 +114,7 @@ async fn fetch_one<S: Source>(
     source_id: i16,
     image_collection_url: &str,
     image_collection_ref: &str,
+    order_key: i64,
 ) -> Result<()> {
     let url = source.image_collection_page_url(image_collection_url);
     let body = source.fetch(&url).await?;
@@ -98,6 +124,7 @@ async fn fetch_one<S: Source>(
             source_id,
             image_collection_ref,
             page.reported_count,
+            order_key,
             &page.images,
         )
         .await

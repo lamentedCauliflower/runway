@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO image_collection_fetch_work\n                 (source_id, image_collection_ref, order_key)\n             VALUES ($1::smallint, $2::text::source_ref, $3)\n             ON CONFLICT (source_id, image_collection_ref)\n                 WHERE state IN ('queued', 'running')\n             DO NOTHING\n             RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "image_collection_fetch_work",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int2",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ffbd8cf9998984790987b3b2361ad832b5a7bb458b3c802ddfa717cf16c80535"
+}

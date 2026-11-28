@@ -225,6 +225,16 @@ pub struct ImageCollectionFetchWork {
     pub source_url: String,
     /// Tries so far, this one included.
     pub attempts: i32,
+    /// The Crawl Order key it was enqueued under; its Images inherit it.
+    pub order_key: i64,
+}
+
+/// One Image Collection whose last check is old enough for a Recheck, with
+/// what its Crawl Order key needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DueRecheck {
+    pub source_ref: String,
+    pub season: Season,
 }
 
 pub struct Storage {
@@ -304,11 +314,13 @@ impl Storage {
     }
 
     /// Store one listing row's Image Collection, with its Designer and
-    /// Collection, and enqueue the Fetch it needs, in one transaction.
+    /// Collection, and enqueue the Fetch it needs under its Crawl Order key, in
+    /// one transaction.
     pub async fn discover_image_collection(
         &self,
         source_id: i16,
         descriptor: &ImageCollectionDescriptor,
+        order_key: i64,
     ) -> Result<()> {
         let mut tx = self
             .pool
@@ -324,6 +336,7 @@ impl Storage {
             source_id,
             image_collection_id,
             &descriptor.source_ref,
+            order_key,
         )
         .await?;
         tx.commit()
@@ -421,6 +434,69 @@ impl Storage {
                 checked_at: row.checked_at,
             })
             .collect())
+    }
+
+    /// Every Image Collection whose last check is older than `age_seconds`,
+    /// with the Season its Crawl Order key needs.
+    pub async fn due_image_collection_rechecks(
+        &self,
+        source_id: i16,
+        age_seconds: f64,
+    ) -> Result<Vec<DueRecheck>> {
+        let rows = sqlx::query!(
+            r#"
+            SELECT ic.ref::text AS "source_ref!",
+                   c.season_year::smallint AS "season_year!",
+                   c.season_term AS "season_term!: SeasonTerm"
+              FROM image_collection ic
+              JOIN collection c ON c.id = ic.collection_id
+              JOIN image_collection_check k ON k.image_collection_id = ic.id
+             WHERE ic.source_id = $1::smallint
+               AND k.checked_at < now() - make_interval(secs => $2)
+             ORDER BY ic.ref
+            "#,
+            source_id,
+            age_seconds
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("reading the due Image Collection rechecks")?;
+        Ok(rows
+            .into_iter()
+            .map(|row| DueRecheck {
+                source_ref: row.source_ref,
+                season: Season {
+                    year: row.season_year,
+                    term: row.season_term,
+                },
+            })
+            .collect())
+    }
+
+    /// Enqueue one Image Collection's recheck Fetch under its Crawl Order key;
+    /// one already pending is left alone. Returns whether a unit became due.
+    pub async fn enqueue_image_collection_recheck(
+        &self,
+        source_id: i16,
+        source_ref: &str,
+        order_key: i64,
+    ) -> Result<bool> {
+        let enqueued = sqlx::query_scalar!(
+            "INSERT INTO image_collection_fetch_work
+                 (source_id, image_collection_ref, order_key)
+             VALUES ($1::smallint, $2::text::source_ref, $3)
+             ON CONFLICT (source_id, image_collection_ref)
+                 WHERE state IN ('queued', 'running')
+             DO NOTHING
+             RETURNING id",
+            source_id,
+            source_ref,
+            order_key
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .with_context(|| format!("enqueuing Image Collection {source_ref}'s recheck"))?;
+        Ok(enqueued.is_some())
     }
 
     /// Enqueue one listing page; a page already pending is a no-op.
@@ -636,7 +712,7 @@ impl Storage {
                    attempts = w.attempts + 1
               FROM claimed
              WHERE w.id = claimed.id
-            RETURNING w.id, w.image_collection_ref::text AS "source_ref!",
+            RETURNING w.id, w.image_collection_ref::text AS "source_ref!", w.order_key,
                       w.attempts::integer AS "attempts!"
             "#,
             source_id,
@@ -654,6 +730,7 @@ impl Storage {
             source_ref: claimed.source_ref,
             source_url: String::new(),
             attempts: claimed.attempts,
+            order_key: claimed.order_key,
         };
         work.source_url = sqlx::query_scalar!(
             "SELECT url::text AS \"url!\" FROM image_collection
@@ -740,12 +817,14 @@ impl Storage {
     }
 
     /// Apply one page of Images: upsert them in order, keep the ones the
-    /// Source dropped as unlisted, record the check, and queue downloads.
+    /// Source dropped as unlisted, record the check, and queue downloads under
+    /// their Image Collection's Crawl Order key.
     pub async fn apply_image_collection_images(
         &self,
         source_id: i16,
         image_collection_ref: &str,
         reported_count: i32,
+        order_key: i64,
         images: &[ImageDescriptor],
     ) -> Result<()> {
         let mut tx = self
@@ -753,6 +832,45 @@ impl Storage {
             .begin()
             .await
             .context("starting an Image Collection apply transaction")?;
+        let previous = sqlx::query_scalar!(
+            r#"
+            SELECT c.reported_count::integer AS "reported_count!"
+              FROM image_collection_check c
+              JOIN image_collection ic ON ic.id = c.image_collection_id
+             WHERE ic.source_id = $1::smallint AND ic.ref = $2::text::source_ref
+             FOR UPDATE OF c
+            "#,
+            source_id,
+            image_collection_ref
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .with_context(|| format!("reading Image Collection {image_collection_ref}'s last count"))?;
+
+        // An unchanged count means nothing on the page moved, so leave the
+        // Images alone and record only that the page was read again.
+        if previous == Some(reported_count) {
+            sqlx::query!(
+                "UPDATE image_collection_check c
+                    SET checked_at = now()
+                   FROM image_collection ic
+                  WHERE ic.id = c.image_collection_id
+                    AND ic.source_id = $1::smallint
+                    AND ic.ref = $2::text::source_ref",
+                source_id,
+                image_collection_ref
+            )
+            .execute(&mut *tx)
+            .await
+            .with_context(|| {
+                format!("recording Image Collection {image_collection_ref}'s check")
+            })?;
+            tx.commit()
+                .await
+                .context("committing an unchanged Image Collection check")?;
+            return Ok(());
+        }
+
         // A reordered show moves positions past each other before it settles.
         sqlx::query("SET CONSTRAINTS image_listed_position_excl DEFERRED")
             .execute(&mut *tx)
@@ -821,7 +939,7 @@ impl Storage {
 
         sqlx::query!(
             "INSERT INTO image_download_work (source_id, image_ref, order_key)
-             SELECT i.source_id, i.ref, 0
+             SELECT i.source_id, i.ref, $3
                FROM image i
               WHERE i.source_id = $1::smallint
                 AND i.image_collection_ref = $2::text::source_ref
@@ -833,7 +951,8 @@ impl Storage {
                  WHERE state IN ('queued', 'running')
              DO NOTHING",
             source_id,
-            image_collection_ref
+            image_collection_ref,
+            order_key
         )
         .execute(&mut *tx)
         .await
@@ -858,15 +977,19 @@ impl Storage {
         let claimed = sqlx::query!(
             r#"
             WITH claimed AS (
-                SELECT id
-                  FROM image_download_work
-                 WHERE source_id = $1::smallint
-                   AND state IN ('queued', 'running')
-                   AND ((state = 'queued' AND not_before <= now())
-                     OR (state = 'running' AND lease_expires_at <= now()))
-                 ORDER BY order_key, id
+                SELECT w.id
+                  FROM image_download_work w
+                  JOIN image i
+                    ON i.source_id = w.source_id AND i.ref = w.image_ref
+                 WHERE w.source_id = $1::smallint
+                   AND w.state IN ('queued', 'running')
+                   AND ((w.state = 'queued' AND w.not_before <= now())
+                     OR (w.state = 'running' AND w.lease_expires_at <= now()))
+                 -- An Image download inherits its Image Collection's key; its
+                 -- position breaks the tie, so a show downloads as it walked.
+                 ORDER BY w.order_key, i.position, w.id
                  LIMIT 1
-                 FOR UPDATE SKIP LOCKED
+                 FOR UPDATE OF w SKIP LOCKED
             )
             UPDATE image_download_work w
                SET state = 'running',
@@ -998,6 +1121,9 @@ impl Storage {
 
     /// Store a Rendition's bytes once under their sha256, then record the
     /// stored object and the Rendition in one transaction.
+    ///
+    /// Returns what this adds to the bytes stored: the object's size when it
+    /// is new, and zero when the object was already there.
     pub async fn store_rendition(
         &self,
         image_id: i64,
@@ -1006,7 +1132,7 @@ impl Storage {
         width: i32,
         height: i32,
         content_type: &str,
-    ) -> Result<()> {
+    ) -> Result<i64> {
         if bytes.is_empty() {
             bail!("cannot store an empty {kind:?} Rendition");
         }
@@ -1040,7 +1166,7 @@ impl Storage {
             .begin()
             .await
             .context("starting a Rendition transaction")?;
-        sqlx::query!(
+        let object = sqlx::query!(
             "INSERT INTO stored_object
                  (sha256, byte_size, width, height, content_type)
              VALUES ($1::bytea::sha256_digest, $2::bigint::byte_count,
@@ -1056,6 +1182,10 @@ impl Storage {
         .execute(&mut *tx)
         .await
         .with_context(|| format!("recording the stored object {key}"))?;
+        let added = match object.rows_affected() {
+            1 => bytes.len() as i64,
+            _ => 0,
+        };
         sqlx::query!(
             "INSERT INTO rendition (image_id, kind, sha256)
              VALUES ($1, $2::text::rendition_kind, $3::bytea::sha256_digest)
@@ -1070,7 +1200,8 @@ impl Storage {
         .with_context(|| format!("recording Image {image_id}'s {kind:?} Rendition"))?;
         tx.commit()
             .await
-            .context("committing a Rendition transaction")
+            .context("committing a Rendition transaction")?;
+        Ok(added)
     }
 
     /// One Image's Renditions, full before thumbnail.
@@ -1405,6 +1536,7 @@ async fn enqueue_fetch(
     source_id: i16,
     image_collection_id: i64,
     source_ref: &str,
+    order_key: i64,
 ) -> Result<()> {
     let checked = sqlx::query_scalar!(
         "SELECT EXISTS (SELECT 1 FROM image_collection_check
@@ -1421,12 +1553,13 @@ async fn enqueue_fetch(
     sqlx::query!(
         "INSERT INTO image_collection_fetch_work
              (source_id, image_collection_ref, order_key)
-         VALUES ($1::smallint, $2::text::source_ref, 0)
+         VALUES ($1::smallint, $2::text::source_ref, $3)
          ON CONFLICT (source_id, image_collection_ref)
              WHERE state IN ('queued', 'running')
          DO NOTHING",
         source_id,
-        source_ref
+        source_ref,
+        order_key
     )
     .execute(&mut **conn)
     .await

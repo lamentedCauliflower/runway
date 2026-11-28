@@ -65,6 +65,10 @@ struct FakeState {
     listing_no_count: AtomicUsize,
     requests: Mutex<Vec<String>>,
     images: Mutex<HashMap<String, Vec<u8>>>,
+    /// Image Collection pages a test changed since the first crawl.
+    pages: Mutex<HashMap<String, String>>,
+    /// A listing page to serve as raw bytes, when a test gives one.
+    listing: Mutex<Option<Vec<u8>>>,
 }
 
 impl FakeFirstView {
@@ -191,6 +195,14 @@ impl FakeFirstView {
             .collect()
     }
 
+    fn set_image_collection_page(&self, reference: &str, body: &str) {
+        self.state
+            .pages
+            .lock()
+            .expect("the fake firstVIEW's page overrides")
+            .insert(reference.to_string(), body.to_string());
+    }
+
     fn image_requests(&self) -> Vec<String> {
         self.state
             .requests
@@ -200,6 +212,16 @@ impl FakeFirstView {
             .filter(|request| request.starts_with("/files/"))
             .cloned()
             .collect()
+    }
+
+    /// Serve every listing page as these raw bytes, as firstVIEW really sends
+    /// them: not always valid UTF-8.
+    fn serve_listing(&self, body: Vec<u8>) {
+        *self
+            .state
+            .listing
+            .lock()
+            .expect("the fake firstVIEW's listing page") = Some(body);
     }
 }
 
@@ -259,12 +281,31 @@ fn route_firstview(state: &FakeState, target: &str) -> (u16, &'static str, &'sta
         if take_failure(&state.collection_failures, id) {
             return (500, "Internal Server Error", "text/plain", Vec::new());
         }
-        let body = match parameter("id") {
-            Some("58096") => include_str!("fixtures/firstview/collection-58096.html"),
-            Some("58097") => include_str!("fixtures/firstview/collection-58097.html"),
+        if let Some(body) = state
+            .pages
+            .lock()
+            .expect("the fake firstVIEW's page overrides")
+            .get(id)
+        {
+            let body = body.clone();
+            return html(&body);
+        }
+        let body = match id {
+            "58096" => include_str!("fixtures/firstview/collection-58096.html"),
+            "58097" => include_str!("fixtures/firstview/collection-58097.html"),
+            "1001" => include_str!("fixtures/firstview/collection-1001.html"),
             _ => include_str!("fixtures/firstview/collection-empty.html"),
         };
         return html(body);
+    }
+
+    if let Some(body) = state
+        .listing
+        .lock()
+        .expect("the fake firstVIEW's listing page")
+        .clone()
+    {
+        return (200, "OK", "text/html; charset=UTF-8", body);
     }
 
     match (parameter("s_g"), parameter("page").unwrap_or("0")) {
@@ -480,17 +521,23 @@ async fn admin_connection(pg_port: u16) -> sqlx::PgConnection {
 }
 
 fn worker_command(settings: &Settings) -> Command {
-    worker_command_with(settings, fake_firstview())
+    worker_command_with(settings, fake_firstview(), &[])
 }
 
-fn worker_command_with(settings: &Settings, fake: &FakeFirstView) -> Command {
-    worker_command_with_lease(settings, fake, None)
-}
-
-fn worker_command_with_lease(
+fn worker_command_with(
     settings: &Settings,
     fake: &FakeFirstView,
-    lease: Option<&str>,
+    envs: &[(&str, &str)],
+) -> Command {
+    worker_command_with_options(settings, fake, envs, None, None)
+}
+
+fn worker_command_with_options(
+    settings: &Settings,
+    fake: &FakeFirstView,
+    envs: &[(&str, &str)],
+    recheck_age: Option<&str>,
+    budget: Option<i64>,
 ) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_runway-worker"));
     command
@@ -504,8 +551,14 @@ fn worker_command_with_lease(
             &settings.s3_secret_access_key,
         )
         .env("RUNWAY_FIRSTVIEW_BASE_URL", fake.base_url());
-    if let Some(lease) = lease {
-        command.env("RUNWAY_LEASE_DURATION", lease);
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    if let Some(recheck_age) = recheck_age {
+        command.env("RUNWAY_RECHECK_AGE", recheck_age);
+    }
+    if let Some(budget) = budget {
+        command.env("RUNWAY_STORAGE_BUDGET", budget.to_string());
     }
     command.env("RUST_LOG", "info");
     command
@@ -518,18 +571,6 @@ const FAST_RETRIES: &[(&str, &str)] = &[
     ("RUNWAY_BACKOFF_BASE", "10ms"),
     ("RUNWAY_BACKOFF_CAP", "20ms"),
 ];
-
-fn worker_command_with_retry(
-    settings: &Settings,
-    fake: &FakeFirstView,
-    retry: &[(&str, &str)],
-) -> Command {
-    let mut command = worker_command_with(settings, fake);
-    for (name, value) in retry {
-        command.env(name, value);
-    }
-    command
-}
 
 struct Worker {
     child: Child,
@@ -544,7 +585,7 @@ impl Worker {
     }
 
     async fn start_with(settings: &Settings, fake: &FakeFirstView) -> Self {
-        Self::start_with_lease(settings, fake, None).await
+        Self::start_with_env(settings, fake, &[]).await
     }
 
     async fn start_with_lease(
@@ -552,19 +593,39 @@ impl Worker {
         fake: &FakeFirstView,
         lease: Option<&str>,
     ) -> Self {
-        Self::spawn(worker_command_with_lease(settings, fake, lease)).await
+        let envs = lease.map(|lease| ("RUNWAY_LEASE_DURATION", lease));
+        Self::start_with_env(settings, fake, &envs.into_iter().collect::<Vec<_>>()).await
     }
 
-    async fn start_with_retry(
+    async fn start_with_recheck(
         settings: &Settings,
         fake: &FakeFirstView,
-        retry: &[(&str, &str)],
+        recheck_age: &str,
     ) -> Self {
-        Self::spawn(worker_command_with_retry(settings, fake, retry)).await
+        Self::start_with_options(settings, fake, &[], Some(recheck_age), None).await
     }
 
-    async fn spawn(mut command: Command) -> Self {
-        let mut child = command
+    /// A Worker capped by a Storage Budget, in bytes.
+    async fn start_with_budget(settings: &Settings, fake: &FakeFirstView, budget: i64) -> Self {
+        Self::start_with_options(settings, fake, &[], None, Some(budget)).await
+    }
+
+    async fn start_with_env(
+        settings: &Settings,
+        fake: &FakeFirstView,
+        envs: &[(&str, &str)],
+    ) -> Self {
+        Self::start_with_options(settings, fake, envs, None, None).await
+    }
+
+    async fn start_with_options(
+        settings: &Settings,
+        fake: &FakeFirstView,
+        envs: &[(&str, &str)],
+        recheck_age: Option<&str>,
+        budget: Option<i64>,
+    ) -> Self {
+        let mut child = worker_command_with_options(settings, fake, envs, recheck_age, budget)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -611,6 +672,31 @@ impl Worker {
                 None => panic!("the Worker exited before the {wanted} step"),
             }
         }
+    }
+
+    /// Wait for the discovery summary, which carries how many Image
+    /// Collections the walk stored.
+    async fn until_discovered(&mut self) -> i64 {
+        loop {
+            let line = self
+                .next_line()
+                .await
+                .expect("the Worker exited before the discovery summary");
+            let value: Value = serde_json::from_str(&line).expect("a log line is JSON");
+            self.logs.push(line);
+            if let Some(discovered) = value.pointer("/fields/discovered").and_then(Value::as_i64) {
+                return discovered;
+            }
+        }
+    }
+
+    /// Whether the Worker is still running, after a moment to let it exit.
+    async fn still_running(&mut self) -> bool {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        self.child
+            .try_wait()
+            .expect("the Worker's status")
+            .is_none()
     }
 
     async fn sigterm_and_wait(self) -> (ExitStatus, Vec<String>, String) {
@@ -826,6 +912,66 @@ async fn sigterm_makes_the_idle_worker_exit_zero_within_ten_seconds() {
     );
 }
 
+/// Settings whose Postgres is not up: a port nothing listens on.
+fn settings_without_postgres() -> Settings {
+    Settings {
+        database_url: "postgres://runway:runway@127.0.0.1:1/runway".to_string(),
+        s3_endpoint: "http://127.0.0.1:1".to_string(),
+        s3_region: "us-east-1".to_string(),
+        s3_bucket: "runway".to_string(),
+        s3_access_key_id: ACCESS_KEY.to_string(),
+        s3_secret_access_key: SECRET_KEY.to_string(),
+    }
+}
+
+/// Pins the lossy decode by serving a listing page as the raw bytes firstVIEW
+/// really sends, which `String::from_utf8` rejects.
+#[tokio::test]
+async fn a_listing_page_that_is_not_utf8_is_walked_anyway() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    // As firstVIEW really serves it: a broken byte in a promo paragraph.
+    let mut page = include_bytes!("fixtures/firstview/women-0.html").to_vec();
+    page.extend_from_slice(b"<p>save images in your own favorites\xe2\x80? folder</p>");
+    fake.serve_listing(page);
+
+    let mut worker = Worker::start_with(&env.settings, &fake).await;
+    assert_ne!(
+        worker.until_discovered().await,
+        0,
+        "the page's rows are discovered despite its broken byte"
+    );
+
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
+}
+
+/// docker-compose starts the Worker alongside Postgres and RustFS, and its
+/// `service_healthy` gate needs systemd timers this engine has none of, so the
+/// Worker waits for them itself, and a stop during that wait still exits 0.
+#[tokio::test]
+async fn a_worker_started_before_postgres_waits_and_stops_cleanly() {
+    let mut worker = Worker::start(&settings_without_postgres()).await;
+    worker.until_step("connect").await;
+    assert!(
+        worker.still_running().await,
+        "the Worker waits for Postgres instead of exiting"
+    );
+
+    let started = Instant::now();
+    let (status, logs, stderr) = worker.sigterm_and_wait().await;
+    let elapsed = started.elapsed();
+    assert!(
+        status.success(),
+        "SIGTERM while waiting exits 0, got {status}; stderr: {stderr}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "a stop while waiting is as quick as any other, took {elapsed:?}"
+    );
+    assert_every_line_is_json(&logs);
+}
+
 #[tokio::test]
 async fn a_missing_required_setting_exits_non_zero_and_names_it() {
     let env = fresh_env().await;
@@ -856,6 +1002,35 @@ async fn a_missing_required_setting_exits_non_zero_and_names_it() {
 }
 
 #[tokio::test]
+async fn an_invalid_storage_budget_exits_non_zero_and_names_it() {
+    let env = fresh_env().await;
+    let output = worker_command(&env.settings)
+        .env("RUNWAY_STORAGE_BUDGET", "ten")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the Worker binary starts")
+        .wait_with_output()
+        .await
+        .expect("the Worker exits");
+
+    assert!(
+        !output.status.success(),
+        "an invalid RUNWAY_STORAGE_BUDGET exits non-zero, got {}",
+        output.status
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        text.contains("RUNWAY_STORAGE_BUDGET"),
+        "the error names RUNWAY_STORAGE_BUDGET: {text}"
+    );
+}
+
+#[tokio::test]
 async fn every_log_line_is_json_and_names_the_steps() {
     let env = fresh_env().await;
     let mut worker = Worker::start(&env.settings).await;
@@ -881,7 +1056,15 @@ async fn crawl(settings: &Settings) -> Vec<String> {
 }
 
 async fn crawl_with(settings: &Settings, fake: &FakeFirstView) -> Vec<String> {
-    let mut worker = Worker::start_with(settings, fake).await;
+    crawl_with_env(settings, fake, &[]).await
+}
+
+async fn crawl_with_env(
+    settings: &Settings,
+    fake: &FakeFirstView,
+    envs: &[(&str, &str)],
+) -> Vec<String> {
+    let mut worker = Worker::start_with_env(settings, fake, envs).await;
     worker.until_step("fetch").await;
     let (status, logs, stderr) = worker.sigterm_and_wait().await;
     assert!(status.success(), "the crawl exits 0; stderr: {stderr}");
@@ -893,11 +1076,51 @@ async fn crawl_with_retry(
     fake: &FakeFirstView,
     retry: &[(&str, &str)],
 ) -> Vec<String> {
-    let mut worker = Worker::start_with_retry(settings, fake, retry).await;
+    crawl_with_env(settings, fake, retry).await
+}
+
+async fn crawl_with_recheck(
+    settings: &Settings,
+    fake: &FakeFirstView,
+    recheck_age: &str,
+) -> Vec<String> {
+    let mut worker = Worker::start_with_recheck(settings, fake, recheck_age).await;
     worker.until_step("fetch").await;
     let (status, logs, stderr) = worker.sigterm_and_wait().await;
     assert!(status.success(), "the crawl exits 0; stderr: {stderr}");
     logs
+}
+
+/// Make one Image Collection's check `age` old, so the Recheck finds it.
+async fn age_check(settings: &Settings, reference: &str, age: &str) {
+    sqlx::query(
+        "UPDATE image_collection_check c
+            SET checked_at = now() - $2::text::interval
+           FROM image_collection ic
+          WHERE ic.id = c.image_collection_id
+            AND ic.ref = $1::text::source_ref",
+    )
+    .bind(reference)
+    .bind(age)
+    .execute(&mut connection(settings).await)
+    .await
+    .unwrap_or_else(|err| panic!("age Image Collection {reference}'s check: {err}"));
+}
+
+fn collection_page_requests(fake: &FakeFirstView, reference: &str) -> Vec<String> {
+    let id = format!("id={reference}");
+    fake.image_collection_requests()
+        .into_iter()
+        .filter(|request| request.contains(&id))
+        .collect()
+}
+
+fn image_file_requests(fake: &FakeFirstView, reference: &str) -> Vec<String> {
+    let collection = format!("/files/{reference}/");
+    fake.image_requests()
+        .into_iter()
+        .filter(|request| request.starts_with(&collection))
+        .collect()
 }
 
 async fn connection(settings: &Settings) -> sqlx::PgConnection {
@@ -1026,7 +1249,7 @@ async fn a_crawl_fetches_every_image_collection_in_page_order() {
                 .count();
         }
     }
-    assert_eq!(checked, 20, "every Image Collection has a check");
+    assert_eq!(checked, 23, "every Image Collection has a check");
 }
 
 #[tokio::test]
@@ -1057,12 +1280,12 @@ async fn a_collection_that_always_fails_is_failed_after_the_attempt_limit_and_th
     let designers = storage.designers().await.expect("read the Designers");
     assert_eq!(
         image_collection_refs(&storage, &designers).await.len(),
-        20,
+        23,
         "the failed Image Collection was still discovered"
     );
     assert_eq!(
         checked_image_collections(&storage).await,
-        19,
+        22,
         "every other Image Collection was fetched, the empty ones included"
     );
     assert_eq!(
@@ -1085,7 +1308,7 @@ async fn a_listing_page_with_no_count_is_retried_and_the_walk_reaches_the_last_p
     let designers = storage.designers().await.expect("read the Designers");
     assert_eq!(
         image_collection_refs(&storage, &designers).await.len(),
-        20,
+        23,
         "the listing's rows are stored once the page answers"
     );
     assert_eq!(
@@ -1150,7 +1373,7 @@ async fn fetch_waits_for_every_listing_page() {
     let requests = fake.image_collection_requests();
     assert_eq!(
         requests.len(),
-        20,
+        23,
         "one page per discovered Image Collection"
     );
     for request in requests {
@@ -1159,6 +1382,114 @@ async fn fetch_waits_for_every_listing_page() {
             "the Fake asked for all Images: {request}"
         );
     }
+}
+
+/// The Image Collection ids the fake was asked to fetch, in request order.
+fn fetched(fake: &FakeFirstView) -> Vec<String> {
+    fake.image_collection_requests()
+        .iter()
+        .map(|request| {
+            request
+                .trim_start_matches("/collection_images.php?id=")
+                .split('&')
+                .next()
+                .expect("the request names an id")
+                .to_string()
+        })
+        .collect()
+}
+
+async fn random_crawl(seed: &str) -> Vec<String> {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    crawl_with_env(
+        &env.settings,
+        &fake,
+        &[
+            ("RUNWAY_CRAWL_ORDER", "random"),
+            ("RUNWAY_CRAWL_SEED", seed),
+        ],
+    )
+    .await;
+    fetched(&fake)
+}
+
+#[tokio::test]
+async fn the_random_order_is_the_same_for_one_seed_and_different_for_another() {
+    let one = random_crawl("7").await;
+    let same = random_crawl("7").await;
+    let other = random_crawl("8").await;
+
+    assert_eq!(one, same, "the same seed fetches the same order");
+    assert_ne!(one, other, "another seed fetches another order");
+
+    let sorted = |mut order: Vec<String>| {
+        order.sort();
+        order
+    };
+    assert_eq!(
+        sorted(one),
+        sorted(other),
+        "both seeds fetch every Image Collection"
+    );
+}
+
+#[tokio::test]
+async fn the_oldest_season_is_fetched_and_its_images_downloaded_first() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    crawl_with(&env.settings, &fake).await;
+
+    assert_eq!(
+        fetched(&fake).first().map(String::as_str),
+        Some("1001"),
+        "Fall / Winter 1989 first, though the listings show 2027 first"
+    );
+
+    let downloads = fake.image_requests();
+    assert!(
+        downloads[..2]
+            .iter()
+            .all(|request| request.starts_with("/files/1001/")),
+        "the 1989 Image Collection's Images download first: {downloads:?}"
+    );
+}
+
+#[tokio::test]
+async fn within_one_year_the_year_alone_comes_before_cruise_and_spring_summer() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    crawl_with(&env.settings, &fake).await;
+
+    let one_year = fetched(&fake)
+        .into_iter()
+        .filter(|id| ["1002", "3421", "1003", "3001"].contains(&id.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        one_year,
+        ["1002", "3421", "1003", "3001"],
+        "2026: the year alone, Cruise, Spring / Summer, Fall / Winter"
+    );
+}
+
+#[tokio::test]
+async fn a_recheck_enqueued_fetch_follows_the_crawl_order() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    crawl_with(&env.settings, &fake).await;
+    let before = fetched(&fake).len();
+
+    // Only these two checks are due: the 2027 one ages first, so insertion
+    // order would fetch it first, and the Season's key puts 1989 first.
+    age_check(&env.settings, "58096", "2 hours").await;
+    age_check(&env.settings, "1001", "3 hours").await;
+    crawl_with_recheck(&env.settings, &fake, "5400s").await;
+
+    assert_eq!(
+        fetched(&fake)[before..],
+        ["1001", "58096"],
+        "a Recheck enqueues its Fetch under the Season's Crawl Order key"
+    );
 }
 
 #[tokio::test]
@@ -1192,11 +1523,142 @@ async fn a_second_crawl_keeps_the_images_and_queues_no_second_download() {
     .fetch_one(&mut connection(&env.settings).await)
     .await
     .expect("count the Images and their downloads");
-    assert_eq!(total_images, 5, "the fake's five Images, once each");
+    assert_eq!(total_images, 7, "the fake's seven Images, once each");
     assert_eq!(
         (total_downloads, pending),
-        (5, 0),
+        (7, 0),
         "each Image has one download, and the second crawl queues none"
+    );
+}
+
+#[tokio::test]
+async fn a_recheck_of_an_unchanged_image_collection_updates_only_its_check_time() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    crawl_with(&env.settings, &fake).await;
+
+    let storage = Storage::connect(&env.settings)
+        .await
+        .expect("the storage crate connects");
+    let before = image_collection(&storage, "58096").await;
+    let images_before = storage
+        .image_collection_images(before.id)
+        .await
+        .expect("read the Images before the Recheck");
+    let pages_before = collection_page_requests(&fake, "58096").len();
+    let files_before = image_file_requests(&fake, "58096").len();
+
+    age_check(&env.settings, "58096", "1 hour").await;
+    crawl_with_recheck(&env.settings, &fake, "2s").await;
+
+    let after = image_collection(&storage, "58096").await;
+    assert_eq!(after.reported_count, before.reported_count);
+    assert!(
+        after.checked_at > before.checked_at,
+        "the Recheck records the new check time: {:?} then {:?}",
+        before.checked_at,
+        after.checked_at
+    );
+    assert_eq!(
+        storage
+            .image_collection_images(after.id)
+            .await
+            .expect("read the Images after the Recheck"),
+        images_before,
+        "an unchanged count leaves the Images untouched"
+    );
+    assert_eq!(
+        collection_page_requests(&fake, "58096").len(),
+        pages_before + 1,
+        "the stale Image Collection page is read once more"
+    );
+    assert_eq!(
+        image_file_requests(&fake, "58096").len(),
+        files_before,
+        "an unchanged count requests no Image"
+    );
+}
+
+#[tokio::test]
+async fn a_recheck_of_a_grown_image_collection_adds_its_new_images_and_renditions() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    crawl_with(&env.settings, &fake).await;
+
+    fake.set_image_collection_page(
+        "58096",
+        include_str!("fixtures/firstview/collection-58096-grown.html"),
+    );
+    age_check(&env.settings, "58096", "1 hour").await;
+    crawl_with_recheck(&env.settings, &fake, "2s").await;
+
+    let storage = Storage::connect(&env.settings)
+        .await
+        .expect("the storage crate connects");
+    let image_collection = image_collection(&storage, "58096").await;
+    assert_eq!(image_collection.reported_count, Some(4));
+    assert_eq!(
+        storage
+            .image_collection_images(image_collection.id)
+            .await
+            .expect("read the grown Image Collection's Images")
+            .iter()
+            .map(|image| (image.source_ref.as_str(), image.position, image.listed))
+            .collect::<Vec<_>>(),
+        [
+            ("9234467", 0, true),
+            ("9234468", 1, true),
+            ("9234469", 2, true),
+            ("9234470", 3, true),
+        ],
+        "the new Image is added at its position"
+    );
+
+    let renditions = image_renditions(&storage, &env.settings, "9234470").await;
+    assert_eq!(renditions.len(), 2, "the new Image gets both Renditions");
+    assert_eq!(rendition(&renditions, RenditionKind::Full).width, 1200);
+    assert_eq!(rendition(&renditions, RenditionKind::Thumbnail).width, 512);
+}
+
+#[tokio::test]
+async fn a_recheck_of_a_shrunk_image_collection_keeps_the_vanished_image() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    crawl_with(&env.settings, &fake).await;
+
+    fake.set_image_collection_page(
+        "58096",
+        include_str!("fixtures/firstview/collection-58096-shrunk.html"),
+    );
+    age_check(&env.settings, "58096", "1 hour").await;
+    crawl_with_recheck(&env.settings, &fake, "2s").await;
+
+    let storage = Storage::connect(&env.settings)
+        .await
+        .expect("the storage crate connects");
+    let image_collection = image_collection(&storage, "58096").await;
+    assert_eq!(image_collection.reported_count, Some(2));
+    assert_eq!(
+        storage
+            .image_collection_images(image_collection.id)
+            .await
+            .expect("read the shrunk Image Collection's Images")
+            .iter()
+            .map(|image| (image.source_ref.as_str(), image.position, image.listed))
+            .collect::<Vec<_>>(),
+        [
+            ("9234467", 0, true),
+            ("9234468", 1, false),
+            ("9234469", 1, true),
+        ],
+        "the remaining Images move and the vanished one keeps its last position"
+    );
+
+    let vanished = image_renditions(&storage, &env.settings, "9234468").await;
+    assert_eq!(
+        vanished.len(),
+        2,
+        "the vanished Image keeps its full Rendition and thumbnail"
     );
 }
 
@@ -1284,7 +1746,7 @@ async fn identical_image_bytes_are_stored_once() {
     }
 
     let objects = object_keys(&env.settings).await;
-    assert_eq!(objects.len(), 8, "four distinct fulls and four thumbnails");
+    assert_eq!(objects.len(), 12, "six distinct fulls and six thumbnails");
     let full = rendition(&a, RenditionKind::Full);
     let digest = hex(&full.sha256);
     let key = format!("objects/{}/{digest}", &digest[..2]);
@@ -1322,7 +1784,7 @@ async fn a_second_crawl_stores_no_new_object_and_asks_for_no_stored_image_again(
     let keys_before = object_keys(&env.settings).await;
     let bytes_before = storage.stored_bytes().await.expect("read the bytes stored");
     let requests_before = fake.image_requests();
-    assert_eq!(requests_before.len(), 5, "one full-image request per Image");
+    assert_eq!(requests_before.len(), 7, "one full-image request per Image");
 
     crawl_with(&env.settings, &fake).await;
 
@@ -1337,6 +1799,133 @@ async fn a_second_crawl_stores_no_new_object_and_asks_for_no_stored_image_again(
         requests_before,
         "an Image already stored is not requested again"
     );
+}
+
+#[tokio::test]
+async fn a_crawl_stops_at_the_storage_budget_and_a_restart_without_one_completes_it() {
+    // One fake serves both crawls, so their stored Source URLs are the same.
+    let fake = FakeFirstView::start();
+    let reference = fresh_env().await;
+    crawl_with(&reference.settings, &fake).await;
+
+    // About three Images' worth: the first three the crawl would download.
+    let budget = first_downloads_bytes(&reference.settings, 3).await;
+    assert!(budget > 0, "the fake's Images have bytes");
+
+    let capped = fresh_env().await;
+    let mut worker = Worker::start_with_budget(&capped.settings, &fake, budget).await;
+    worker.until_ready().await;
+
+    let storage = connect_storage(&capped.settings).await;
+    let source_id = storage
+        .register_source("firstview")
+        .await
+        .expect("read the firstview Source id");
+    assert_eq!(
+        storage.stored_bytes().await.expect("read the bytes stored"),
+        budget,
+        "the bytes stored stop at the budget"
+    );
+    assert!(
+        storage
+            .pending_image_downloads(source_id)
+            .await
+            .expect("read the pending downloads"),
+        "the downloads stay queued"
+    );
+
+    let (status, logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(
+        status.success(),
+        "the capped crawl exits 0; stderr: {stderr}"
+    );
+    assert_every_line_is_json(&logs);
+
+    let warnings = logs
+        .iter()
+        .filter(|line| line.contains("Storage Budget"))
+        .count();
+    assert_eq!(warnings, 1, "the budget is logged once: {logs:?}");
+    let warning = budget_warning(&logs);
+    assert_eq!(
+        warning
+            .pointer("/fields/stored_bytes")
+            .and_then(Value::as_i64),
+        Some(budget),
+        "the warning gives the total: {warning}"
+    );
+    assert_eq!(
+        warning.pointer("/fields/budget").and_then(Value::as_i64),
+        Some(budget),
+        "the warning gives the budget: {warning}"
+    );
+    assert_eq!(
+        download_states(&capped.settings).await,
+        (3, 4),
+        "three Images are downloaded and four stay queued"
+    );
+
+    // The same database, started with no budget at all, finishes the crawl.
+    let mut restarted = Worker::start_with(&capped.settings, &fake).await;
+    restarted.until_ready().await;
+    let (status, _logs, stderr) = restarted.sigterm_and_wait().await;
+    assert!(status.success(), "the restart exits 0; stderr: {stderr}");
+
+    assert_eq!(
+        download_states(&capped.settings).await,
+        (7, 0),
+        "every download completes"
+    );
+    assert_eq!(
+        catalogue_snapshot(&storage, &capped.settings).await,
+        catalogue_snapshot(
+            &connect_storage(&reference.settings).await,
+            &reference.settings
+        )
+        .await,
+        "the restart stores the same catalogue, with no duplicate object or Rendition"
+    );
+}
+
+/// The bytes of the first `count` Image downloads' Renditions.
+async fn first_downloads_bytes(settings: &Settings, count: i64) -> i64 {
+    sqlx::query_scalar(
+        "SELECT coalesce(sum(so.byte_size), 0)::bigint AS bytes
+           FROM (SELECT image_ref FROM image_download_work ORDER BY order_key, id LIMIT $1) w
+           JOIN image i ON i.ref = w.image_ref
+           JOIN rendition r ON r.image_id = i.id
+           JOIN stored_object so ON so.sha256 = r.sha256",
+    )
+    .bind(count)
+    .fetch_one(&mut connection(settings).await)
+    .await
+    .expect("read the first downloads' bytes")
+}
+
+/// How many Image downloads are done and how many still wait.
+async fn download_states(settings: &Settings) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE state = 'done') AS done,
+                count(*) FILTER (WHERE state IN ('queued', 'running')) AS pending
+           FROM image_download_work",
+    )
+    .fetch_one(&mut connection(settings).await)
+    .await
+    .expect("read the download work")
+}
+
+/// The warning that the Storage Budget was reached, with its fields.
+fn budget_warning(logs: &[String]) -> Value {
+    logs.iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|value| {
+            value.get("level").and_then(Value::as_str) == Some("WARN")
+                && value
+                    .pointer("/fields/message")
+                    .and_then(Value::as_str)
+                    .is_some_and(|message| message.contains("Storage Budget"))
+        })
+        .unwrap_or_else(|| panic!("the Worker warns that the Storage Budget was reached: {logs:?}"))
 }
 
 #[tokio::test]
@@ -1457,13 +2046,13 @@ async fn a_crawl_stores_designers_collections_and_image_collections() {
     assert_eq!(
         all_refs,
         [
-            "2046", "2063", "3001", "3421", "4102", "54773", "57818", "57819", "57861", "57865",
-            "57879", "57934", "58096", "58097", "58101", "58102", "58103", "58104", "58105",
-            "58106",
+            "1001", "1002", "1003", "2046", "2063", "3001", "3421", "4102", "54773", "57818",
+            "57819", "57861", "57865", "57879", "57934", "58096", "58097", "58101", "58102",
+            "58103", "58104", "58105", "58106",
         ],
         "every listing row but the Street Style one, both pages of Women and the Men page"
     );
-    assert_eq!(collection_count, 18);
+    assert_eq!(collection_count, 21);
     assert_eq!(kinds.len(), 5, "rows cover every kind: {kinds:?}");
     men_refs.sort();
     assert_eq!(men_refs, ["57861", "57865", "57879"], "the Men's rows");
@@ -1529,12 +2118,12 @@ async fn a_second_crawl_creates_no_duplicates_and_no_second_pending_fetch() {
                 .len();
         }
     }
-    assert_eq!(collection_count, 18, "the second crawl adds no Collection");
-    assert_eq!(image_collection_count, 20);
+    assert_eq!(collection_count, 21, "the second crawl adds no Collection");
+    assert_eq!(image_collection_count, 23);
 
     assert_eq!(
         fetch_work(&env.settings).await,
-        (20, 0),
+        (23, 0),
         "the first crawl fetched every Image Collection, so no Fetch is pending"
     );
 }

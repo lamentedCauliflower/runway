@@ -238,8 +238,9 @@ impl Source for FirstView {
     }
 
     async fn fetch(&self, url: &str) -> Result<String> {
-        String::from_utf8(self.fetch_bytes(url).await?)
-            .with_context(|| format!("reading {url} as text"))
+        // firstVIEW serves a page with the odd byte that is not UTF-8, its
+        // charset=UTF-8 header notwithstanding, and the rows parse regardless.
+        Ok(String::from_utf8_lossy(&self.fetch_bytes(url).await?).into_owned())
     }
 
     async fn fetch_bytes(&self, url: &str) -> Result<Vec<u8>> {
@@ -602,7 +603,7 @@ mod tests {
             refs(&page),
             [
                 "58097", "3001", "54773", "57934", "57819", "57818", "2046", "58101", "58102",
-                "58103", "58105"
+                "58103", "58105", "1001", "1002", "1003"
             ],
             "every row but the Street Style one"
         );
