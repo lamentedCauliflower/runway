@@ -37,6 +37,14 @@ pub async fn download<S: Source + Clone + Send + Sync + 'static>(
     progress: Progress,
     concurrency: u32,
 ) -> Result<usize> {
+    let retried = storage.retry_failed_image_downloads(source_id).await?;
+    if retried > 0 {
+        tracing::info!(
+            retries = retried,
+            "enqueued the failed Image downloads again"
+        );
+        progress.downloads_enqueued(retried);
+    }
     let mut tasks = JoinSet::new();
     for _ in 0..concurrency {
         tasks.spawn(download_images(

@@ -1,5 +1,7 @@
 //! Discovery: walk a Source's listings page by page and store every row.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use runway_storage::Storage;
 use tokio::task::JoinSet;
@@ -19,6 +21,7 @@ pub async fn discover<S: Source + Clone + Send + Sync + 'static>(
     source_id: i16,
     order: CrawlOrder,
     lease_seconds: f64,
+    refresh_interval: Duration,
     retry: Retry,
     shutdown: Shutdown,
     concurrency: u32,
@@ -27,10 +30,27 @@ pub async fn discover<S: Source + Clone + Send + Sync + 'static>(
     if shutdown.requested() {
         return Ok(0);
     }
-    for listing in source.listings() {
-        storage
-            .enqueue_listing_page(source_id, &listing.first_page_url)
-            .await?;
+    let listings = source.listings();
+    let keys = listings
+        .iter()
+        .map(|listing| listing.key)
+        .collect::<Vec<_>>();
+    // A walk already pending is the one to resume, not a new one.
+    let pending = storage.pending_listing_page_urls(source_id).await?;
+    let mut walking = pending
+        .iter()
+        .filter_map(|url| source.listing_of(url))
+        .collect::<Vec<_>>();
+    let stale = storage
+        .stale_listings(source_id, &keys, refresh_interval.as_secs_f64())
+        .await?;
+    for listing in &listings {
+        if stale.iter().any(|key| key == listing.key) && !walking.contains(&listing.key) {
+            storage
+                .enqueue_listing_page(source_id, &listing.first_page_url)
+                .await?;
+            walking.push(listing.key);
+        }
     }
 
     let mut tasks = JoinSet::new();
@@ -51,7 +71,7 @@ pub async fn discover<S: Source + Clone + Send + Sync + 'static>(
         discovered += task.context("a Discovery task")??;
     }
 
-    record_completed_walks(&source, &storage, source_id).await?;
+    record_completed_walks(&source, &storage, source_id, &walking).await?;
     Ok(discovered)
 }
 
@@ -152,17 +172,21 @@ async fn record_completed_walks<S: Source>(
     source: &S,
     storage: &Storage,
     source_id: i16,
+    walking: &[&str],
 ) -> Result<()> {
+    if walking.is_empty() {
+        return Ok(());
+    }
     let pending = storage.pending_listing_page_urls(source_id).await?;
-    for listing in source.listings() {
+    for listing in walking {
         let waiting = pending
             .iter()
-            .any(|url| source.listing_of(url) == Some(listing.key));
+            .any(|url| source.listing_of(url) == Some(*listing));
         if !waiting {
-            storage.record_listing_walk(source_id, listing.key).await?;
+            storage.record_listing_walk(source_id, listing).await?;
             tracing::info!(
                 step = "discovery",
-                listing = listing.key,
+                listing = *listing,
                 "listing walk completed"
             );
         }

@@ -79,6 +79,8 @@ struct FakeState {
     pages: Mutex<HashMap<String, String>>,
     /// A listing page to serve as raw bytes, when a test gives one.
     listing: Mutex<Option<Vec<u8>>>,
+    /// Rows a test adds to a listing page after a walk, keyed "Women:1".
+    listing_rows: Mutex<HashMap<String, String>>,
 }
 
 /// One request as the fake saw it: when it arrived, when the response was
@@ -297,6 +299,15 @@ impl FakeFirstView {
             .collect()
     }
 
+    /// Add a row to a listing page, so a later walk finds it.
+    fn add_listing_row(&self, listing: &str, page: &str, row: &str) {
+        self.state
+            .listing_rows
+            .lock()
+            .expect("the fake firstVIEW's added rows")
+            .insert(format!("{listing}:{page}"), row.to_string());
+    }
+
     /// Serve every listing page as these raw bytes, as firstVIEW really sends
     /// them: not always valid UTF-8.
     fn serve_listing(&self, body: Vec<u8>) {
@@ -394,10 +405,32 @@ fn route_firstview(state: &FakeState, target: &str) -> (u16, &'static str, &'sta
                 html(include_str!("fixtures/firstview/women-0.html"))
             }
         }
-        (Some("Women"), "1") => html(include_str!("fixtures/firstview/women-1.html")),
-        (Some("Men"), "0") => html(include_str!("fixtures/firstview/men-0.html")),
+        (Some("Women"), "1") => html(&listing_page(
+            state,
+            "Women:1",
+            include_str!("fixtures/firstview/women-1.html"),
+        )),
+        (Some("Men"), "0") => html(&listing_page(
+            state,
+            "Men:0",
+            include_str!("fixtures/firstview/men-0.html"),
+        )),
         _ => (404, "Not Found", "text/plain", Vec::new()),
     }
+}
+
+/// A saved listing page with the rows a test added after the first walk.
+fn listing_page(state: &FakeState, key: &str, fixture: &'static str) -> String {
+    let mut body = fixture.to_string();
+    if let Some(row) = state
+        .listing_rows
+        .lock()
+        .expect("the fake firstVIEW's added rows")
+        .get(key)
+    {
+        body.push_str(row);
+    }
+    body
 }
 
 /// Take one injected failure for `key`, if any is left.
@@ -1202,6 +1235,16 @@ async fn age_check(settings: &Settings, reference: &str, age: &str) {
     .unwrap_or_else(|err| panic!("age Image Collection {reference}'s check: {err}"));
 }
 
+/// Make the completed walks older than the Refresh interval, so the next
+/// crawl walks the listings again.
+async fn age_walks(settings: &Settings, age: &str) {
+    sqlx::query("UPDATE source_listing_walk SET completed_at = now() - $1::text::interval")
+        .bind(age)
+        .execute(&mut connection(settings).await)
+        .await
+        .expect("age the completed walks");
+}
+
 fn collection_page_requests(fake: &FakeFirstView, reference: &str) -> Vec<String> {
     let id = format!("id={reference}");
     fake.image_collection_requests()
@@ -1625,6 +1668,7 @@ async fn a_recheck_enqueued_fetch_follows_the_crawl_order() {
 async fn a_second_crawl_keeps_the_images_and_queues_no_second_download() {
     let env = fresh_env().await;
     crawl(&env.settings).await;
+    age_walks(&env.settings, "7 hours").await;
     crawl(&env.settings).await;
 
     let storage = Storage::connect(&env.settings)
@@ -2515,6 +2559,7 @@ async fn designs_with(
 async fn a_second_crawl_creates_no_duplicates_and_no_second_pending_fetch() {
     let env = fresh_env().await;
     crawl(&env.settings).await;
+    age_walks(&env.settings, "7 hours").await;
     crawl(&env.settings).await;
 
     let storage = Storage::connect(&env.settings)
@@ -2547,6 +2592,297 @@ async fn a_second_crawl_creates_no_duplicates_and_no_second_pending_fetch() {
         (23, 0),
         "the first crawl fetched every Image Collection, so no Fetch is pending"
     );
+}
+
+#[tokio::test]
+async fn a_refresh_discovers_an_image_collection_added_to_a_later_listing_page() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    let mut worker =
+        Worker::start_with_env(&env.settings, &fake, &[("RUNWAY_REFRESH_INTERVAL", "2s")]).await;
+    worker.until_step("fetch").await;
+
+    let storage = connect_storage(&env.settings).await;
+    let designers = storage.designers().await.expect("read the Designers");
+    assert!(
+        !image_collection_refs(&storage, &designers)
+            .await
+            .contains(&"9001".to_string()),
+        "the first walk does not know the new row"
+    );
+
+    // firstVIEW adds rows to old Seasons, so the new Image Collection is
+    // appended to a page the first walk already knew completely, not to page
+    // 0. Here that is the Women listing's second and last page.
+    fake.add_listing_row(
+        "Women",
+        "1",
+        r#"<div class="col-sm-6"><div class="fresult"><div class="ruler"></div><div class="collecListInfo">
+<h3 class="collectTitle"><a href="collection_images.php?id=9001" title="9001"><strong>Chanel</strong> - <span class="seasonX">Fall / Winter 2026</span> - <span class="gender">Women</span></a></h3>
+<p class="collecInfo"><span class="nature">Ready-to-Wear</span>, <span class="type">Runway Collection</span>, <span class="place">Paris</span></p>
+</div></div></div>"#,
+    );
+
+    worker.until_step("refresh").await;
+    worker.until_step("fetch").await;
+
+    let designers = storage.designers().await.expect("read the Designers");
+    assert!(
+        image_collection_refs(&storage, &designers)
+            .await
+            .contains(&"9001".to_string()),
+        "the Refresh discovers the row added since the first walk"
+    );
+    assert_eq!(
+        fake.image_collection_requests()
+            .iter()
+            .filter(|request| request.contains("id=9001"))
+            .count(),
+        1,
+        "the new Image Collection's page is fetched once"
+    );
+
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
+}
+
+#[tokio::test]
+async fn a_refresh_creates_no_duplicate_designer_collection_or_image_collection() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    let mut worker =
+        Worker::start_with_env(&env.settings, &fake, &[("RUNWAY_REFRESH_INTERVAL", "2s")]).await;
+    worker.until_step("fetch").await;
+    let listings_before = fake.listing_requests().len();
+
+    let storage = connect_storage(&env.settings).await;
+    let before = catalogue_snapshot(&storage, &env.settings).await;
+
+    worker.until_step("refresh").await;
+    worker.until_step("fetch").await;
+
+    assert!(
+        fake.listing_requests().len() > listings_before,
+        "the Refresh walks the listings again"
+    );
+    assert_eq!(
+        catalogue_snapshot(&storage, &env.settings).await,
+        before,
+        "a Refresh of unchanged listings adds no Designer, Collection or Image Collection"
+    );
+
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
+}
+
+#[tokio::test]
+async fn a_failed_fetch_is_retried_at_the_next_refresh_and_its_images_are_stored() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    // The fake answers 500 for every try of the first Fetch, so it ends failed.
+    fake.fail_collection("58097", 3);
+    let mut worker = Worker::start_with_env(
+        &env.settings,
+        &fake,
+        &[
+            ("RUNWAY_REFRESH_INTERVAL", "2s"),
+            ("RUNWAY_MAX_ATTEMPTS", "3"),
+            ("RUNWAY_BACKOFF_BASE", "10ms"),
+            ("RUNWAY_BACKOFF_CAP", "20ms"),
+        ],
+    )
+    .await;
+    worker.until_step("fetch").await;
+
+    let (state, attempts): (String, i32) = sqlx::query_as(
+        "SELECT state::text, attempts FROM image_collection_fetch_work
+          WHERE image_collection_ref = '58097'
+          ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&mut connection(&env.settings).await)
+    .await
+    .expect("read the failed Fetch");
+    assert_eq!((state.as_str(), attempts), ("failed", 3));
+
+    // The fake has recovered by now, so the Refresh's new unit succeeds.
+    worker.until_step("refresh").await;
+    worker.until_step("fetch").await;
+
+    let storage = connect_storage(&env.settings).await;
+    assert!(
+        image_collection(&storage, "58097")
+            .await
+            .checked_at
+            .is_some(),
+        "the retried Fetch stores the Image Collection's check"
+    );
+    assert_eq!(
+        image_renditions(&storage, &env.settings, "9234582")
+            .await
+            .len(),
+        2,
+        "the retried Fetch's Images are stored after the fake recovers"
+    );
+
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
+}
+
+#[tokio::test]
+async fn a_failed_fetch_of_a_checked_image_collection_is_not_retried() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    crawl_with(&env.settings, &fake).await;
+
+    // A failed unit can outlive the check it was waiting for, when a newer
+    // unit fetched the collection first. Leave one behind for a checked
+    // collection: there is nothing left for a retry to fetch.
+    sqlx::query(
+        "INSERT INTO image_collection_fetch_work
+             (source_id, image_collection_ref, order_key, state, attempts, last_error)
+         SELECT ic.source_id, ic.ref, 0, 'failed', 3, 'the fake failed'
+           FROM image_collection ic WHERE ic.ref = '58096'",
+    )
+    .execute(&mut connection(&env.settings).await)
+    .await
+    .expect("record the failed Fetch");
+    let requests_before = collection_page_requests(&fake, "58096").len();
+
+    let mut worker = Worker::start_with_env(&env.settings, &fake, &[]).await;
+    worker.until_step("fetch").await;
+
+    assert_eq!(
+        collection_page_requests(&fake, "58096").len(),
+        requests_before,
+        "an Image Collection with a check is not fetched again from a failed unit"
+    );
+
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
+}
+
+#[tokio::test]
+async fn a_failed_image_download_is_retried_at_the_next_refresh_and_stored() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    // The fake answers 500 for every try of the first download, so it fails.
+    fake.fail_image("9234467", 3);
+    let mut worker = Worker::start_with_env(
+        &env.settings,
+        &fake,
+        &[
+            ("RUNWAY_REFRESH_INTERVAL", "2s"),
+            ("RUNWAY_MAX_ATTEMPTS", "3"),
+            ("RUNWAY_BACKOFF_BASE", "10ms"),
+            ("RUNWAY_BACKOFF_CAP", "20ms"),
+        ],
+    )
+    .await;
+    worker.until_step("fetch").await;
+
+    let storage = connect_storage(&env.settings).await;
+    assert_eq!(
+        image_renditions(&storage, &env.settings, "9234467")
+            .await
+            .len(),
+        0,
+        "the first crawl's download ended failed"
+    );
+
+    // The fake has recovered by now, so the Refresh's new unit succeeds.
+    worker.until_step("refresh").await;
+    worker.until_step("fetch").await;
+
+    assert_eq!(
+        image_renditions(&storage, &env.settings, "9234467")
+            .await
+            .len(),
+        2,
+        "the retried download stores both Renditions after the fake recovers"
+    );
+
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
+}
+
+#[tokio::test]
+async fn an_image_whose_download_failed_after_storing_its_full_rendition_is_retried() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    crawl_with(&env.settings, &fake).await;
+
+    // A download stores the full Rendition before the thumbnail, so a unit can
+    // end failed with the full Rendition already stored: a thumbnail error on
+    // the unit's last attempt. Leave the Image in exactly that state.
+    let image_id = image_id(&env.settings, "9234467").await;
+    let mut connection = connection(&env.settings).await;
+    sqlx::query("DELETE FROM rendition WHERE image_id = $1 AND kind = 'thumbnail'")
+        .bind(image_id)
+        .execute(&mut connection)
+        .await
+        .expect("drop the Image's thumbnail");
+    sqlx::query(
+        "INSERT INTO image_download_work
+             (source_id, image_ref, order_key, state, attempts, last_error)
+         SELECT id, '9234467', 0, 'failed', 3, 'the thumbnail failed'
+           FROM source WHERE name = 'firstview'",
+    )
+    .execute(&mut connection)
+    .await
+    .expect("record the failed download");
+
+    // The full Rendition does not mark the Image finished: the retry enqueues a
+    // new unit, which stores the thumbnail the failed one never did.
+    let mut worker = Worker::start_with_env(&env.settings, &fake, &[]).await;
+    worker.until_step("fetch").await;
+
+    let storage = connect_storage(&env.settings).await;
+    assert_eq!(
+        image_renditions(&storage, &env.settings, "9234467")
+            .await
+            .len(),
+        2,
+        "the retried download stores the thumbnail beside the full Rendition"
+    );
+
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
+}
+
+#[tokio::test]
+async fn a_restart_before_the_interval_starts_no_walk_and_walks_once_it_passes() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    crawl_with(&env.settings, &fake).await;
+
+    // The walk is fresh, so a restart has nothing to walk yet.
+    age_walks(&env.settings, "0 seconds").await;
+    let listings_before = fake.listing_requests().len();
+    let mut worker =
+        Worker::start_with_env(&env.settings, &fake, &[("RUNWAY_REFRESH_INTERVAL", "2s")]).await;
+    worker.until_ready().await;
+
+    assert_eq!(
+        fake.listing_requests().len(),
+        listings_before,
+        "a restart before the interval has passed starts no walk"
+    );
+    assert_eq!(
+        completed_walks(&env.settings).await,
+        ["men", "women"],
+        "the completed walks stay where they were"
+    );
+
+    worker.until_step("refresh").await;
+    worker.until_step("fetch").await;
+
+    assert!(
+        fake.listing_requests().len() > listings_before,
+        "once the interval has passed, the listings are walked again"
+    );
+
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
 }
 
 #[tokio::test]
@@ -2588,6 +2924,7 @@ async fn a_re_crawl_follows_a_merged_designer_to_the_survivor() {
         .expect("merge the crawled Designer into the survivor");
     tx.commit().await.expect("commit the Merge setup");
 
+    age_walks(&env.settings, "7 hours").await;
     crawl(&env.settings).await;
 
     let designers = storage.designers().await.expect("read the Designers");
@@ -2682,6 +3019,7 @@ async fn a_re_crawl_keeps_the_survivors_own_collection() {
         .expect("merge the crawled Designer into the survivor");
     tx.commit().await.expect("commit the Merge setup");
 
+    age_walks(&env.settings, "7 hours").await;
     crawl(&env.settings).await;
 
     let collections = storage
@@ -2903,6 +3241,7 @@ async fn a_street_style_row_stores_nothing() {
 async fn a_second_crawl_creates_no_duplicate_city_and_keeps_the_first() {
     let env = fresh_env().await;
     crawl(&env.settings).await;
+    age_walks(&env.settings, "7 hours").await;
     let logs = crawl(&env.settings).await;
 
     let storage = Storage::connect(&env.settings)

@@ -533,6 +533,39 @@ impl Storage {
         Ok(enqueued.is_some())
     }
 
+    /// Enqueue a fresh Fetch for every Image Collection whose latest Fetch
+    /// failed, so it gets a new round of attempts. Returns how many became
+    /// pending.
+    pub async fn retry_failed_image_collection_fetches(&self, source_id: i16) -> Result<usize> {
+        let enqueued = sqlx::query_scalar!(
+            r#"
+            INSERT INTO image_collection_fetch_work
+                (source_id, image_collection_ref, order_key)
+            SELECT DISTINCT ON (w.image_collection_ref)
+                   w.source_id, w.image_collection_ref, w.order_key
+              FROM image_collection_fetch_work w
+             WHERE w.source_id = $1::smallint
+               AND w.state = 'failed'
+               AND NOT EXISTS (
+                   SELECT 1
+                     FROM image_collection ic
+                     JOIN image_collection_check k ON k.image_collection_id = ic.id
+                    WHERE ic.source_id = w.source_id
+                      AND ic.ref = w.image_collection_ref)
+             ORDER BY w.image_collection_ref, w.id DESC
+            ON CONFLICT (source_id, image_collection_ref)
+                WHERE state IN ('queued', 'running')
+            DO NOTHING
+            RETURNING id
+            "#,
+            source_id
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("enqueuing the failed Fetches again")?;
+        Ok(enqueued.len())
+    }
+
     /// Enqueue one listing page; a page already pending is a no-op.
     pub async fn enqueue_listing_page(&self, source_id: i16, url: &str) -> Result<()> {
         sqlx::query!(
@@ -717,6 +750,40 @@ impl Storage {
         .await
         .context("reading the completed listing walks")?;
         Ok(walked as usize == listings.len())
+    }
+
+    /// The Source's listings whose latest completed walk is missing or older
+    /// than `age_seconds`; a Refresh walks those again.
+    pub async fn stale_listings(
+        &self,
+        source_id: i16,
+        listings: &[&str],
+        age_seconds: f64,
+    ) -> Result<Vec<String>> {
+        if listings.is_empty() {
+            return Ok(Vec::new());
+        }
+        let listings = listings
+            .iter()
+            .map(|listing| listing.to_string())
+            .collect::<Vec<_>>();
+        sqlx::query_scalar!(
+            r#"
+            SELECT l.listing AS "listing!"
+              FROM unnest($2::text[]) AS l(listing)
+              LEFT JOIN source_listing_walk w
+                ON w.source_id = $1::smallint AND w.listing::text = l.listing
+             WHERE w.completed_at IS NULL
+                OR w.completed_at < now() - make_interval(secs => $3)
+             ORDER BY l.listing
+            "#,
+            source_id,
+            &listings,
+            age_seconds
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("reading the stale listings")
     }
 
     /// Claim one pending Fetch under a lease, if there is one.
@@ -1148,6 +1215,37 @@ impl Storage {
         .await
         .context("counting the pending Image downloads")?;
         Ok(pending > 0)
+    }
+
+    /// Enqueue a fresh download for every Image whose latest download failed
+    /// and which still has no thumbnail. A download only ends done after both
+    /// Renditions are stored, so a thumbnail is exactly its finished marker; a
+    /// full Rendition alone can be left behind by a failed unit's second half.
+    /// Returns how many became pending.
+    pub async fn retry_failed_image_downloads(&self, source_id: i16) -> Result<usize> {
+        let enqueued = sqlx::query_scalar!(
+            r#"
+            INSERT INTO image_download_work (source_id, image_ref, order_key)
+            SELECT DISTINCT ON (w.image_ref) w.source_id, w.image_ref, w.order_key
+              FROM image_download_work w
+              JOIN image i ON i.source_id = w.source_id AND i.ref = w.image_ref
+             WHERE w.source_id = $1::smallint
+               AND w.state = 'failed'
+               AND NOT EXISTS (
+                   SELECT 1 FROM rendition r
+                    WHERE r.image_id = i.id AND r.kind = 'thumbnail'::rendition_kind)
+             ORDER BY w.image_ref, w.id DESC
+            ON CONFLICT (source_id, image_ref)
+                WHERE state IN ('queued', 'running')
+            DO NOTHING
+            RETURNING id
+            "#,
+            source_id
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("enqueuing the failed Image downloads again")?;
+        Ok(enqueued.len())
     }
 
     /// How many of the Source's units are running, over every queue.
