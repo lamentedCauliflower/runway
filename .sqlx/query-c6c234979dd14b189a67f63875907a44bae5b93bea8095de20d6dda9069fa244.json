@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT l.listing AS \"listing!\"\n              FROM unnest($2::text[]) AS l(listing)\n              LEFT JOIN source_listing_walk w\n                ON w.source_id = $1::smallint AND w.listing::text = l.listing\n             WHERE w.completed_at IS NULL\n                OR w.completed_at < now() - make_interval(secs => $3)\n             ORDER BY l.listing\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "listing!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int2",
+        "TextArray",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c6c234979dd14b189a67f63875907a44bae5b93bea8095de20d6dda9069fa244"
+}

@@ -60,6 +60,7 @@ async fn run() -> Result<()> {
         "the Source's concurrency limit, timeout and User-Agent"
     );
     let order = crawl_order()?;
+    let refresh_interval = duration("RUNWAY_REFRESH_INTERVAL", "6h")?;
     let recheck_age = duration("RUNWAY_RECHECK_AGE", "7d")?;
     let mut shutdown = shutdown::install();
 
@@ -101,68 +102,85 @@ async fn run() -> Result<()> {
     );
 
     let lease_seconds = lease.as_secs_f64();
-    tracing::info!(
-        step = "discovery",
-        source = source.name(),
-        "walking the Source's listings"
-    );
-    let discovered = discovery::discover(
-        source.clone(),
-        storage.clone(),
-        source_id,
-        order,
-        lease_seconds,
-        retry.clone(),
-        shutdown.clone(),
-        concurrency,
-    )
-    .await?;
-    tracing::info!(
-        step = "discovery",
-        discovered,
-        "walked the Source's listings"
-    );
-    if shutdown.requested() {
-        return Ok(());
+    let mut first = true;
+    loop {
+        if first {
+            tracing::info!(
+                step = "discovery",
+                source = source.name(),
+                "walking the Source's listings"
+            );
+        } else {
+            tracing::info!(
+                step = "refresh",
+                source = source.name(),
+                "walking the Source's listings again"
+            );
+        }
+        let discovered = discovery::discover(
+            source.clone(),
+            storage.clone(),
+            source_id,
+            order,
+            lease_seconds,
+            refresh_interval,
+            retry.clone(),
+            shutdown.clone(),
+            concurrency,
+        )
+        .await?;
+        tracing::info!(
+            step = "discovery",
+            discovered,
+            "walked the Source's listings"
+        );
+        if shutdown.requested() {
+            return Ok(());
+        }
+
+        let fetched = fetch::fetch(
+            source.clone(),
+            storage.clone(),
+            source_id,
+            order,
+            lease_seconds,
+            retry.clone(),
+            recheck_age,
+            shutdown.clone(),
+            concurrency,
+        )
+        .await?;
+        if shutdown.requested() {
+            return Ok(());
+        }
+
+        let downloaded = download::download(
+            source.clone(),
+            storage.clone(),
+            source_id,
+            lease_seconds,
+            retry.clone(),
+            shutdown.clone(),
+            budget,
+            concurrency,
+        )
+        .await?;
+        tracing::info!(
+            step = "fetch",
+            fetched,
+            downloaded,
+            "fetched the Image Collections and stored their Images' Renditions"
+        );
+
+        if first {
+            tracing::info!(step = "ready", "waiting for the next Refresh or a stop");
+            first = false;
+        }
+        shutdown.pause(refresh_interval).await;
+        if shutdown.requested() {
+            return Ok(());
+        }
     }
-
-    let fetched = fetch::fetch(
-        source.clone(),
-        storage.clone(),
-        source_id,
-        order,
-        lease_seconds,
-        retry.clone(),
-        recheck_age,
-        shutdown.clone(),
-        concurrency,
-    )
-    .await?;
-    if shutdown.requested() {
-        return Ok(());
-    }
-
-    let downloaded = download::download(
-        source.clone(),
-        storage.clone(),
-        source_id,
-        lease_seconds,
-        retry.clone(),
-        shutdown.clone(),
-        budget,
-        concurrency,
-    )
-    .await?;
-    tracing::info!(
-        step = "fetch",
-        fetched,
-        downloaded,
-        "fetched the Image Collections and stored their Images' Renditions"
-    );
-
-    tracing::info!(step = "ready", "waiting for SIGTERM or SIGINT");
-    shutdown.wait().await;
-    Ok(())
 }
 
 /// Connect, apply the migrations and ensure the bucket, which all need the

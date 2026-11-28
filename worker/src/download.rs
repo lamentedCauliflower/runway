@@ -41,6 +41,13 @@ pub async fn download<S: Source + Clone + Send + Sync + 'static>(
     // The sum over every stored object is too slow to repeat, so it is read
     // once here and each newly stored object is added as it is stored.
     let stored = Arc::new(AtomicI64::new(storage.stored_bytes().await?));
+    let retried = storage.retry_failed_image_downloads(source_id).await?;
+    if retried > 0 {
+        tracing::info!(
+            retries = retried,
+            "enqueued the failed Image downloads again"
+        );
+    }
 
     let mut tasks = JoinSet::new();
     for _ in 0..concurrency {

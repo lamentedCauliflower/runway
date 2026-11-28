@@ -37,6 +37,13 @@ pub async fn fetch<S: Source + Clone + Send + Sync + 'static>(
         return Ok(0);
     }
 
+    let retried = storage
+        .retry_failed_image_collection_fetches(source_id)
+        .await?;
+    if retried > 0 {
+        tracing::info!(retries = retried, "enqueued the failed Fetches again");
+    }
+
     let due = storage
         .due_image_collection_rechecks(source_id, recheck_age.as_secs_f64())
         .await?;
