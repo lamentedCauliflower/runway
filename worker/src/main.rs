@@ -11,11 +11,13 @@ mod download;
 mod fetch;
 mod firstview;
 mod order;
+mod retry;
 mod shutdown;
 mod source;
 
 use firstview::FirstView;
 use order::CrawlOrder;
+use retry::Retry;
 use source::Source;
 
 #[tokio::main]
@@ -40,6 +42,11 @@ async fn run() -> Result<()> {
     let settings = settings()?;
     let budget = budget::from_env()?;
     let lease = duration("RUNWAY_LEASE_DURATION", "5m")?;
+    let retry = Retry {
+        max_attempts: attempts("RUNWAY_MAX_ATTEMPTS", 5)?,
+        base: duration("RUNWAY_BACKOFF_BASE", "1s")?,
+        cap: duration("RUNWAY_BACKOFF_CAP", "5m")?,
+    };
     let order = crawl_order()?;
     let recheck_age = duration("RUNWAY_RECHECK_AGE", "7d")?;
     let mut shutdown = shutdown::install();
@@ -91,6 +98,7 @@ async fn run() -> Result<()> {
         source_id,
         order,
         lease_seconds,
+        &retry,
         &mut shutdown,
     )
     .await?;
@@ -109,6 +117,7 @@ async fn run() -> Result<()> {
         source_id,
         order,
         lease_seconds,
+        &retry,
         recheck_age,
         &mut shutdown,
     )
@@ -122,6 +131,7 @@ async fn run() -> Result<()> {
         &storage,
         source_id,
         lease_seconds,
+        &retry,
         &mut shutdown,
         budget,
     )
@@ -173,6 +183,17 @@ fn required(name: &str) -> Result<String> {
 
 fn or_default(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
+}
+
+fn attempts(name: &str, default: i32) -> Result<i32> {
+    let value = std::env::var(name).unwrap_or_else(|_| default.to_string());
+    let attempts = value
+        .parse::<i32>()
+        .with_context(|| format!("{name} is not a whole number: {value}"))?;
+    if attempts < 1 {
+        bail!("{name} must be at least 1: {value}");
+    }
+    Ok(attempts)
 }
 
 /// `RUNWAY_CRAWL_ORDER` and `RUNWAY_CRAWL_SEED`, which order the work the

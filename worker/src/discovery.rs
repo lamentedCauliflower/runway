@@ -4,6 +4,7 @@ use anyhow::Result;
 use runway_storage::Storage;
 
 use crate::order::CrawlOrder;
+use crate::retry::Retry;
 use crate::shutdown::{POLL, Shutdown};
 use crate::source::Source;
 
@@ -13,6 +14,7 @@ pub async fn discover<S: Source>(
     source_id: i16,
     order: CrawlOrder,
     lease_seconds: f64,
+    retry: &Retry,
     shutdown: &mut Shutdown,
 ) -> Result<usize> {
     if shutdown.requested() {
@@ -63,7 +65,12 @@ pub async fn discover<S: Source>(
                     "listing page failed"
                 );
                 storage
-                    .fail_listing_page(page.id, &format!("{err:#}"))
+                    .fail_listing_page(
+                        page.id,
+                        &format!("{err:#}"),
+                        retry.max_attempts,
+                        retry.delay(page.attempts).as_secs_f64(),
+                    )
                     .await?;
             }
         }

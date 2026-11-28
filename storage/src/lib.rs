@@ -206,12 +206,16 @@ pub struct ImageDownloadWork {
     pub image_id: i64,
     pub source_ref: String,
     pub source_url: String,
+    /// Tries so far, this one included.
+    pub attempts: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListingPageWork {
     pub id: i64,
     pub url: String,
+    /// Tries so far, this one included.
+    pub attempts: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,6 +223,8 @@ pub struct ImageCollectionFetchWork {
     pub id: i64,
     pub source_ref: String,
     pub source_url: String,
+    /// Tries so far, this one included.
+    pub attempts: i32,
     /// The Crawl Order key it was enqueued under; its Images inherit it.
     pub order_key: i64,
 }
@@ -541,7 +547,7 @@ impl Storage {
                    attempts = w.attempts + 1
               FROM claimed
              WHERE w.id = claimed.id
-            RETURNING w.id, w.url::text AS "url!"
+            RETURNING w.id, w.url::text AS "url!", w.attempts::integer AS "attempts!"
             "#,
             source_id,
             lease_seconds
@@ -566,14 +572,28 @@ impl Storage {
         Ok(())
     }
 
-    pub async fn fail_listing_page(&self, id: i64, error: &str) -> Result<()> {
+    /// Record a failed try: queue the unit again after `backoff_seconds`, or
+    /// mark it failed once it has had `max_attempts` tries.
+    pub async fn fail_listing_page(
+        &self,
+        id: i64,
+        error: &str,
+        max_attempts: i32,
+        backoff_seconds: f64,
+    ) -> Result<()> {
         sqlx::query!(
             "UPDATE listing_page_work
-                SET state = 'failed', last_error = $2::text::error_text,
+                SET state = CASE WHEN attempts >= $3 THEN 'failed'::work_state
+                                 ELSE 'queued'::work_state END,
+                    last_error = $2::text::error_text,
+                    not_before = CASE WHEN attempts >= $3 THEN not_before
+                                      ELSE now() + make_interval(secs => $4) END,
                     claimed_at = NULL, lease_expires_at = NULL
               WHERE id = $1",
             id,
-            error
+            error,
+            max_attempts,
+            backoff_seconds
         )
         .execute(&self.pool)
         .await
@@ -692,7 +712,8 @@ impl Storage {
                    attempts = w.attempts + 1
               FROM claimed
              WHERE w.id = claimed.id
-            RETURNING w.id, w.image_collection_ref::text AS "source_ref!", w.order_key
+            RETURNING w.id, w.image_collection_ref::text AS "source_ref!", w.order_key,
+                      w.attempts::integer AS "attempts!"
             "#,
             source_id,
             lease_seconds
@@ -708,6 +729,7 @@ impl Storage {
             id: claimed.id,
             source_ref: claimed.source_ref,
             source_url: String::new(),
+            attempts: claimed.attempts,
             order_key: claimed.order_key,
         };
         work.source_url = sqlx::query_scalar!(
@@ -736,14 +758,28 @@ impl Storage {
         Ok(())
     }
 
-    pub async fn fail_image_collection_fetch(&self, id: i64, error: &str) -> Result<()> {
+    /// Record a failed try: queue the unit again after `backoff_seconds`, or
+    /// mark it failed once it has had `max_attempts` tries.
+    pub async fn fail_image_collection_fetch(
+        &self,
+        id: i64,
+        error: &str,
+        max_attempts: i32,
+        backoff_seconds: f64,
+    ) -> Result<()> {
         sqlx::query!(
             "UPDATE image_collection_fetch_work
-                SET state = 'failed', last_error = $2::text::error_text,
+                SET state = CASE WHEN attempts >= $3 THEN 'failed'::work_state
+                                 ELSE 'queued'::work_state END,
+                    last_error = $2::text::error_text,
+                    not_before = CASE WHEN attempts >= $3 THEN not_before
+                                      ELSE now() + make_interval(secs => $4) END,
                     claimed_at = NULL, lease_expires_at = NULL
               WHERE id = $1",
             id,
-            error
+            error,
+            max_attempts,
+            backoff_seconds
         )
         .execute(&self.pool)
         .await
@@ -962,7 +998,8 @@ impl Storage {
                    attempts = w.attempts + 1
               FROM claimed
              WHERE w.id = claimed.id
-            RETURNING w.id, w.image_ref::text AS "source_ref!"
+            RETURNING w.id, w.image_ref::text AS "source_ref!",
+                      w.attempts::integer AS "attempts!"
             "#,
             source_id,
             lease_seconds
@@ -989,6 +1026,7 @@ impl Storage {
             image_id: image.id,
             source_ref: claimed.source_ref,
             source_url: image.url,
+            attempts: claimed.attempts,
         }))
     }
 
@@ -1005,14 +1043,28 @@ impl Storage {
         Ok(())
     }
 
-    pub async fn fail_image_download(&self, id: i64, error: &str) -> Result<()> {
+    /// Record a failed try: queue the unit again after `backoff_seconds`, or
+    /// mark it failed once it has had `max_attempts` tries.
+    pub async fn fail_image_download(
+        &self,
+        id: i64,
+        error: &str,
+        max_attempts: i32,
+        backoff_seconds: f64,
+    ) -> Result<()> {
         sqlx::query!(
             "UPDATE image_download_work
-                SET state = 'failed', last_error = $2::text::error_text,
+                SET state = CASE WHEN attempts >= $3 THEN 'failed'::work_state
+                                 ELSE 'queued'::work_state END,
+                    last_error = $2::text::error_text,
+                    not_before = CASE WHEN attempts >= $3 THEN not_before
+                                      ELSE now() + make_interval(secs => $4) END,
                     claimed_at = NULL, lease_expires_at = NULL
               WHERE id = $1",
             id,
-            error
+            error,
+            max_attempts,
+            backoff_seconds
         )
         .execute(&self.pool)
         .await

@@ -57,6 +57,12 @@ struct FakeState {
     /// How long a `/files/` response waits, so a test can catch the Worker
     /// in the middle of an Image download.
     image_delay_ms: AtomicU64,
+    /// How many more requests for a Source ref answer 500; `usize::MAX` is
+    /// forever.
+    collection_failures: Mutex<HashMap<String, usize>>,
+    image_failures: Mutex<HashMap<String, usize>>,
+    /// How many of the Women listing's first requests answer with no count.
+    listing_no_count: AtomicUsize,
     requests: Mutex<Vec<String>>,
     images: Mutex<HashMap<String, Vec<u8>>>,
     /// Image Collection pages a test changed since the first crawl.
@@ -155,6 +161,40 @@ impl FakeFirstView {
             .store(delay.as_millis() as u64, Ordering::SeqCst);
     }
 
+    /// Make the next `times` requests for a collection page answer 500.
+    fn fail_collection(&self, reference: &str, times: usize) {
+        self.state
+            .collection_failures
+            .lock()
+            .expect("the fake firstVIEW's failures")
+            .insert(reference.to_string(), times);
+    }
+
+    /// Make the next `times` requests for an Image answer 500.
+    fn fail_image(&self, source_ref: &str, times: usize) {
+        self.state
+            .image_failures
+            .lock()
+            .expect("the fake firstVIEW's failures")
+            .insert(source_ref.to_string(), times);
+    }
+
+    /// Make the Women listing's next `times` first pages answer with no count.
+    fn no_count_listing(&self, times: usize) {
+        self.state.listing_no_count.store(times, Ordering::SeqCst);
+    }
+
+    fn listing_requests(&self) -> Vec<String> {
+        self.state
+            .requests
+            .lock()
+            .expect("the fake firstVIEW's request log")
+            .iter()
+            .filter(|request| request.starts_with("/collection_results.php"))
+            .cloned()
+            .collect()
+    }
+
     fn set_image_collection_page(&self, reference: &str, body: &str) {
         self.state
             .pages
@@ -205,6 +245,14 @@ fn route_firstview(state: &FakeState, target: &str) -> (u16, &'static str, &'sta
         .push(target.to_string());
 
     if target.starts_with("/files/") {
+        let reference = target
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.split('-').next())
+            .unwrap_or("");
+        if take_failure(&state.image_failures, reference) {
+            return (500, "Internal Server Error", "text/plain", Vec::new());
+        }
         return match fake_image(state, target) {
             Some(body) => (200, "OK", "image/jpeg", body),
             None => (404, "Not Found", "text/plain", Vec::new()),
@@ -230,6 +278,9 @@ fn route_firstview(state: &FakeState, target: &str) -> (u16, &'static str, &'sta
             return (404, "Not Found", "text/plain", Vec::new());
         }
         let id = parameter("id").unwrap_or("");
+        if take_failure(&state.collection_failures, id) {
+            return (500, "Internal Server Error", "text/plain", Vec::new());
+        }
         if let Some(body) = state
             .pages
             .lock()
@@ -258,11 +309,41 @@ fn route_firstview(state: &FakeState, target: &str) -> (u16, &'static str, &'sta
     }
 
     match (parameter("s_g"), parameter("page").unwrap_or("0")) {
-        (Some("Women"), "0") => html(include_str!("fixtures/firstview/women-0.html")),
+        (Some("Women"), "0") => {
+            if take_one(&state.listing_no_count) {
+                html(include_str!("fixtures/firstview/no_count.html"))
+            } else {
+                html(include_str!("fixtures/firstview/women-0.html"))
+            }
+        }
         (Some("Women"), "1") => html(include_str!("fixtures/firstview/women-1.html")),
         (Some("Men"), "0") => html(include_str!("fixtures/firstview/men-0.html")),
         _ => (404, "Not Found", "text/plain", Vec::new()),
     }
+}
+
+/// Take one injected failure for `key`, if any is left.
+fn take_failure(failures: &Mutex<HashMap<String, usize>>, key: &str) -> bool {
+    let mut failures = failures.lock().expect("the fake firstVIEW's failures");
+    let Some(remaining) = failures.get_mut(key) else {
+        return false;
+    };
+    if *remaining == 0 {
+        return false;
+    }
+    if *remaining != usize::MAX {
+        *remaining -= 1;
+    }
+    true
+}
+
+/// Take one from a countdown; false once it reaches zero.
+fn take_one(counter: &AtomicUsize) -> bool {
+    counter
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            left.checked_sub(1)
+        })
+        .is_ok()
 }
 
 /// A full image generated at test time. The two Image Collections' first
@@ -482,6 +563,14 @@ fn worker_command_with_options(
     command.env("RUST_LOG", "info");
     command
 }
+
+/// The Worker's retry settings made short, so a test does not wait for the
+/// production backoff.
+const FAST_RETRIES: &[(&str, &str)] = &[
+    ("RUNWAY_MAX_ATTEMPTS", "3"),
+    ("RUNWAY_BACKOFF_BASE", "10ms"),
+    ("RUNWAY_BACKOFF_CAP", "20ms"),
+];
 
 struct Worker {
     child: Child,
@@ -982,6 +1071,14 @@ async fn crawl_with_env(
     logs
 }
 
+async fn crawl_with_retry(
+    settings: &Settings,
+    fake: &FakeFirstView,
+    retry: &[(&str, &str)],
+) -> Vec<String> {
+    crawl_with_env(settings, fake, retry).await
+}
+
 async fn crawl_with_recheck(
     settings: &Settings,
     fake: &FakeFirstView,
@@ -1153,6 +1250,113 @@ async fn a_crawl_fetches_every_image_collection_in_page_order() {
         }
     }
     assert_eq!(checked, 23, "every Image Collection has a check");
+}
+
+#[tokio::test]
+async fn a_collection_that_always_fails_is_failed_after_the_attempt_limit_and_the_rest_are_stored()
+{
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    fake.fail_collection("58097", 3);
+    crawl_with_retry(&env.settings, &fake, FAST_RETRIES).await;
+
+    let (state, attempts, last_error): (String, i32, Option<String>) = sqlx::query_as(
+        "SELECT state::text, attempts, last_error::text
+           FROM image_collection_fetch_work
+          WHERE image_collection_ref = '58097'",
+    )
+    .fetch_one(&mut connection(&env.settings).await)
+    .await
+    .expect("read the failed Fetch");
+    assert_eq!(state, "failed");
+    assert_eq!(attempts, 3, "it used every allowed attempt");
+    let last_error = last_error.expect("a failed unit says why");
+    assert!(
+        last_error.contains("500"),
+        "the last error is recorded: {last_error}"
+    );
+
+    let storage = connect_storage(&env.settings).await;
+    let designers = storage.designers().await.expect("read the Designers");
+    assert_eq!(
+        image_collection_refs(&storage, &designers).await.len(),
+        23,
+        "the failed Image Collection was still discovered"
+    );
+    assert_eq!(
+        checked_image_collections(&storage).await,
+        22,
+        "every other Image Collection was fetched, the empty ones included"
+    );
+    assert_eq!(
+        image_renditions(&storage, &env.settings, "9234467")
+            .await
+            .len(),
+        2,
+        "the crawl stored the other Image Collections' Images"
+    );
+}
+
+#[tokio::test]
+async fn a_listing_page_with_no_count_is_retried_and_the_walk_reaches_the_last_page() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    fake.no_count_listing(2);
+    let logs = crawl_with_retry(&env.settings, &fake, FAST_RETRIES).await;
+
+    let storage = connect_storage(&env.settings).await;
+    let designers = storage.designers().await.expect("read the Designers");
+    assert_eq!(
+        image_collection_refs(&storage, &designers).await.len(),
+        23,
+        "the listing's rows are stored once the page answers"
+    );
+    assert_eq!(
+        completed_walks(&env.settings).await,
+        ["men", "women"],
+        "the walk is complete past the soft failures"
+    );
+    let women = fake
+        .listing_requests()
+        .iter()
+        .filter(|request| request.contains("s_g=Women") && request.contains("page=0"))
+        .count();
+    assert_eq!(women, 3, "two no-count pages, then the rows");
+    assert!(
+        fake.listing_requests()
+            .iter()
+            .any(|request| request.contains("s_g=Women") && request.contains("page=1")),
+        "the last page of the listing is reached"
+    );
+    assert!(
+        warned(&logs, "no result count"),
+        "the Worker names the soft failure: {logs:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_image_that_fails_once_is_retried_and_gets_its_two_renditions() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    fake.fail_image("9234467", 1);
+    crawl_with_retry(&env.settings, &fake, FAST_RETRIES).await;
+
+    let storage = connect_storage(&env.settings).await;
+    assert_eq!(
+        image_renditions(&storage, &env.settings, "9234467")
+            .await
+            .len(),
+        2,
+        "the retried Image has its full Rendition and thumbnail"
+    );
+    assert_eq!(
+        fake.image_requests()
+            .iter()
+            .filter(|request| request.contains("/9234467-"))
+            .count(),
+        2,
+        "the Image was tried twice"
+    );
 }
 
 #[tokio::test]
@@ -2128,6 +2332,26 @@ async fn image_collection_refs(
     }
     refs.sort();
     refs
+}
+
+async fn checked_image_collections(storage: &Storage) -> usize {
+    let mut checked = 0;
+    for designer in storage.designers().await.expect("read the Designers") {
+        for collection in storage
+            .designer_collections(designer.id)
+            .await
+            .expect("read a Designer's Collections")
+        {
+            checked += storage
+                .collection_image_collections(collection.id)
+                .await
+                .expect("read a Collection's Image Collections")
+                .into_iter()
+                .filter(|image_collection| image_collection.checked_at.is_some())
+                .count();
+        }
+    }
+    checked
 }
 
 #[tokio::test]

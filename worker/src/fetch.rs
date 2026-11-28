@@ -6,15 +6,19 @@ use anyhow::Result;
 use runway_storage::Storage;
 
 use crate::order::CrawlOrder;
+use crate::retry::Retry;
 use crate::shutdown::{POLL, Shutdown};
 use crate::source::Source;
 
+// The crawl's settings and the Shutdown handle, one over the lint's limit.
+#[allow(clippy::too_many_arguments)]
 pub async fn fetch<S: Source>(
     source: &S,
     storage: &Storage,
     source_id: i16,
     order: CrawlOrder,
     lease_seconds: f64,
+    retry: &Retry,
     recheck_age: Duration,
     shutdown: &mut Shutdown,
 ) -> Result<usize> {
@@ -91,7 +95,12 @@ pub async fn fetch<S: Source>(
                     "Image Collection Fetch failed"
                 );
                 storage
-                    .fail_image_collection_fetch(work.id, &format!("{err:#}"))
+                    .fail_image_collection_fetch(
+                        work.id,
+                        &format!("{err:#}"),
+                        retry.max_attempts,
+                        retry.delay(work.attempts).as_secs_f64(),
+                    )
                     .await?;
             }
         }
