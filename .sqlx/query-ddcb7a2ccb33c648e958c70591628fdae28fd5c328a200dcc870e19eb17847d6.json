@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO image_download_work (source_id, image_ref, order_key)\n             SELECT i.source_id, i.ref, $3\n               FROM image i\n              WHERE i.source_id = $1::smallint\n                AND i.image_collection_ref = $2::text::source_ref\n                AND i.listed\n                AND NOT EXISTS (\n                    SELECT 1 FROM rendition r\n                     WHERE r.image_id = i.id AND r.kind = 'full'::rendition_kind)\n             ON CONFLICT (source_id, image_ref)\n                 WHERE state IN ('queued', 'running')\n             DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int2",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ddcb7a2ccb33c648e958c70591628fdae28fd5c328a200dcc870e19eb17847d6"
+}

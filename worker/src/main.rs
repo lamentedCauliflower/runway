@@ -10,10 +10,12 @@ mod discovery;
 mod download;
 mod fetch;
 mod firstview;
+mod order;
 mod shutdown;
 mod source;
 
 use firstview::FirstView;
+use order::CrawlOrder;
 use source::Source;
 
 #[tokio::main]
@@ -38,6 +40,7 @@ async fn run() -> Result<()> {
     let settings = settings()?;
     let budget = budget::from_env()?;
     let lease = duration("RUNWAY_LEASE_DURATION", "5m")?;
+    let order = crawl_order()?;
     let recheck_age = duration("RUNWAY_RECHECK_AGE", "7d")?;
     let mut shutdown = shutdown::install();
 
@@ -73,8 +76,15 @@ async fn run() -> Result<()> {
     );
 
     let lease_seconds = lease.as_secs_f64();
-    let discovered =
-        discovery::discover(&source, &storage, source_id, lease_seconds, &mut shutdown).await?;
+    let discovered = discovery::discover(
+        &source,
+        &storage,
+        source_id,
+        order,
+        lease_seconds,
+        &mut shutdown,
+    )
+    .await?;
     tracing::info!(
         step = "discovery",
         discovered,
@@ -88,6 +98,7 @@ async fn run() -> Result<()> {
         &source,
         &storage,
         source_id,
+        order,
         lease_seconds,
         recheck_age,
         &mut shutdown,
@@ -135,6 +146,19 @@ fn required(name: &str) -> Result<String> {
 
 fn or_default(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
+}
+
+/// `RUNWAY_CRAWL_ORDER` and `RUNWAY_CRAWL_SEED`, which order the work the
+/// Worker enqueues from now on.
+fn crawl_order() -> Result<CrawlOrder> {
+    let seed = or_default("RUNWAY_CRAWL_SEED", "0");
+    let seed = seed
+        .parse::<u64>()
+        .with_context(|| format!("RUNWAY_CRAWL_SEED is not a u64: {seed}"))?;
+    let value = or_default("RUNWAY_CRAWL_ORDER", "oldest");
+    let order = CrawlOrder::parse(&value, seed)?;
+    tracing::info!(step = "order", order = value, seed, "the Crawl Order");
+    Ok(order)
 }
 
 fn duration(name: &str, default: &str) -> Result<Duration> {

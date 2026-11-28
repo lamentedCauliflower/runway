@@ -1,0 +1,56 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT ic.ref::text AS \"source_ref!\",\n                   c.season_year::smallint AS \"season_year!\",\n                   c.season_term AS \"season_term!: SeasonTerm\"\n              FROM image_collection ic\n              JOIN collection c ON c.id = ic.collection_id\n              JOIN image_collection_check k ON k.image_collection_id = ic.id\n             WHERE ic.source_id = $1::smallint\n               AND k.checked_at < now() - make_interval(secs => $2)\n             ORDER BY ic.ref\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "source_ref!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "season_year!",
+        "type_info": "Int2",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "season_term!: SeasonTerm",
+        "type_info": {
+          "Custom": {
+            "name": "season_term",
+            "kind": {
+              "Enum": [
+                "year_only",
+                "cruise",
+                "spring_summer",
+                "prefall",
+                "fall_winter"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "collection",
+            "name": "season_term"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int2",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      false
+    ]
+  },
+  "hash": "d52e957549c3b1666cb9c9cd3da5516518616b5cca19894c3af02e239bae25a1"
+}
