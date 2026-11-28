@@ -1,0 +1,65 @@
+# The test stack: Postgres 18, RustFS and the Worker, with test defaults.
+# Every credential and the Worker's crawl settings come from the environment,
+# with development defaults; see the README for the production settings.
+name: runway
+
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-runway}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-runway}
+      POSTGRES_DB: ${POSTGRES_DB:-runway}
+    volumes:
+      # Postgres 18 puts PGDATA under /var/lib/postgresql/18/docker, and its
+      # VOLUME is /var/lib/postgresql; .../data would leave the data anonymous.
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      # Over TCP, not the socket: the image's first start is a socket-only
+      # temporary server, which is not ready for the Worker.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "${POSTGRES_USER:-runway}", "-d", "${POSTGRES_DB:-runway}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  rustfs:
+    image: rustfs/rustfs:1.0.7
+    environment:
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-runway}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-runway-secret}
+    volumes:
+      # It runs as UID 10001, so its data needs a named volume.
+      - rustfs-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  worker:
+    build: .
+    image: runway-worker
+    restart: unless-stopped
+    depends_on:
+      # `condition: service_healthy` would be the exact gate, but health
+      # checks here are scheduled by systemd timers, and this engine has no
+      # systemd, so they never run and the stack would wait forever. The
+      # Worker waits for both services itself instead.
+      postgres:
+        condition: service_started
+      rustfs:
+        condition: service_started
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-runway}:${POSTGRES_PASSWORD:-runway}@postgres:5432/${POSTGRES_DB:-runway}
+      RUNWAY_S3_ENDPOINT: http://rustfs:9000
+      RUNWAY_S3_ACCESS_KEY_ID: ${RUSTFS_ACCESS_KEY:-runway}
+      RUNWAY_S3_SECRET_ACCESS_KEY: ${RUSTFS_SECRET_KEY:-runway-secret}
+      # Test defaults: a 10 GB budget, and a random Crawl Order from a fixed
+      # seed. Production leaves the budget unset and the order `oldest`.
+      RUNWAY_STORAGE_BUDGET: ${RUNWAY_STORAGE_BUDGET:-10GB}
+      RUNWAY_CRAWL_ORDER: ${RUNWAY_CRAWL_ORDER:-random}
+      RUNWAY_CRAWL_SEED: ${RUNWAY_CRAWL_SEED:-2026}
+
+volumes:
+  postgres-data:
+  rustfs-data:
