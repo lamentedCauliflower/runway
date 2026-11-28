@@ -1,6 +1,6 @@
 # The test stack: Postgres 18, RustFS and the Worker, with test defaults.
 # Every credential and the Worker's crawl settings come from the environment,
-# with development defaults; see the README for the production settings.
+# with development defaults.
 name: runway
 
 services:

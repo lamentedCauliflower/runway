@@ -139,8 +139,8 @@ async fn run() -> Result<()> {
 }
 
 /// Connect, apply the migrations and ensure the bucket, which all need the
-/// services to answer. Shortcut: retries until it connects, so a wrong
-/// setting waits forever instead of failing; the log says which one.
+/// services to answer. Trade-off: retries until it connects, so a wrong setting
+/// waits forever instead of failing; the log says which one.
 async fn open_storage(settings: &Settings) -> Result<Storage> {
     let storage = Storage::connect(settings).await?;
 
