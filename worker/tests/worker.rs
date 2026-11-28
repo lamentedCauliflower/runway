@@ -2364,6 +2364,53 @@ async fn progress_lines_carry_the_failed_units_of_each_queue() {
 }
 
 #[tokio::test]
+async fn a_retried_failed_download_is_counted_in_the_progress_queue() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    fake.fail_image("9234467", usize::MAX);
+    let mut envs = FAST_RETRIES.to_vec();
+    envs.push(("RUNWAY_PROGRESS_INTERVAL", "1s"));
+
+    // The first run marks the Image download failed.
+    let mut worker = Worker::start_with_env(&env.settings, &fake, &envs).await;
+    worker.until_ready().await;
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "the first run exits 0; stderr: {stderr}");
+
+    // The second run enqueues that failed unit again, and the queue figures
+    // must follow the new row from queued through failed.
+    let mut worker = Worker::start_with_env(&env.settings, &fake, &envs).await;
+    worker.until_ready().await;
+    let (status, logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "the retry run exits 0; stderr: {stderr}");
+    let progress = last_progress(&logs);
+
+    let storage = connect_storage(&env.settings).await;
+    let source_id = storage
+        .register_source("firstview")
+        .await
+        .expect("read the firstview Source id");
+    let catalogue = storage
+        .catalogue_counts(source_id)
+        .await
+        .expect("read the catalogue counts");
+    assert!(
+        catalogue.image_downloads_failed > 1,
+        "the retried unit failed again"
+    );
+    assert_eq!(
+        progress_field(&progress, "image_downloads_queued"),
+        catalogue.image_downloads_queued,
+        "the progress line's queued downloads follow the retried unit"
+    );
+    assert_eq!(
+        progress_field(&progress, "image_downloads_failed"),
+        catalogue.image_downloads_failed,
+        "the progress line's failed downloads include the retried unit"
+    );
+}
+
+#[tokio::test]
 async fn progress_lines_carry_the_concurrency_and_it_drops_after_a_push_back() {
     let env = fresh_env().await;
     let fake = FakeFirstView::start();
