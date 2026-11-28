@@ -2057,6 +2057,298 @@ fn budget_warning(logs: &[String]) -> Value {
         .unwrap_or_else(|| panic!("the Worker warns that the Storage Budget was reached: {logs:?}"))
 }
 
+/// Every progress line the Worker logged, in order.
+fn progress_lines(logs: &[String]) -> Vec<Value> {
+    logs.iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|value| value.pointer("/fields/step").and_then(Value::as_str) == Some("progress"))
+        .collect()
+}
+
+/// The last progress line, which the Worker logs when the crawl ends.
+fn last_progress(logs: &[String]) -> Value {
+    progress_lines(logs)
+        .pop()
+        .unwrap_or_else(|| panic!("the Worker logs progress: {logs:?}"))
+}
+
+fn progress_field(progress: &Value, name: &str) -> i64 {
+    progress
+        .pointer(&format!("/fields/{name}"))
+        .and_then(Value::as_i64)
+        .unwrap_or_else(|| panic!("the progress line carries {name}: {progress}"))
+}
+
+#[tokio::test]
+async fn progress_fields_end_equal_to_what_the_storage_crate_reads() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    let mut worker =
+        Worker::start_with_env(&env.settings, &fake, &[("RUNWAY_PROGRESS_INTERVAL", "1s")]).await;
+    worker.until_ready().await;
+    let (status, logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "the crawl exits 0; stderr: {stderr}");
+    assert_every_line_is_json(&logs);
+
+    let progress = last_progress(&logs);
+    let storage = connect_storage(&env.settings).await;
+    let source_id = storage
+        .register_source("firstview")
+        .await
+        .expect("read the firstview Source id");
+    let counts = storage
+        .progress_counts(source_id)
+        .await
+        .expect("read the progress counts");
+    let catalogue = storage
+        .catalogue_counts(source_id)
+        .await
+        .expect("read the catalogue counts");
+
+    assert_eq!(
+        progress_field(&progress, "image_collections_discovered"),
+        counts.image_collections_discovered,
+        "the progress line's discovered Image Collections end at the stored count"
+    );
+    assert_eq!(
+        progress_field(&progress, "image_collections_fetched"),
+        counts.image_collections_fetched,
+        "the progress line's fetched Image Collections end at the checked count"
+    );
+    assert_eq!(
+        progress_field(&progress, "images_stored"),
+        catalogue.images_stored,
+        "the progress line's stored Images end at the count with a full Rendition"
+    );
+    assert_eq!(
+        progress_field(&progress, "stored_bytes"),
+        storage.stored_bytes().await.expect("read the bytes stored"),
+        "the progress line's bytes end at the running total of stored objects"
+    );
+
+    let walks = logs
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|value| {
+            value.pointer("/fields/message").and_then(Value::as_str)
+                == Some("listing walk completed")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(walks.len(), 2, "one line per listing walk: {walks:?}");
+    for listing in ["men", "women"] {
+        assert!(
+            walks.iter().any(|walk| {
+                walk.pointer("/fields/listing").and_then(Value::as_str) == Some(listing)
+            }),
+            "the {listing} walk completion is logged: {walks:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_progress_line_carries_the_budget_only_when_one_is_set() {
+    let capped = fresh_env().await;
+    let fake = FakeFirstView::start();
+    let budget = 10_000_000_000;
+    let mut worker = Worker::start_with_options(
+        &capped.settings,
+        &fake,
+        &[("RUNWAY_PROGRESS_INTERVAL", "1s")],
+        None,
+        Some(budget),
+    )
+    .await;
+    worker.until_ready().await;
+    let (status, logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "the crawl exits 0; stderr: {stderr}");
+    let progress = last_progress(&logs);
+    assert_eq!(
+        progress_field(&progress, "budget"),
+        budget,
+        "a budgeted crawl's progress line carries the budget"
+    );
+
+    let free = fresh_env().await;
+    let fake = FakeFirstView::start();
+    let mut worker =
+        Worker::start_with_env(&free.settings, &fake, &[("RUNWAY_PROGRESS_INTERVAL", "1s")]).await;
+    worker.until_ready().await;
+    let (status, logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "the crawl exits 0; stderr: {stderr}");
+    let progress = last_progress(&logs);
+    assert!(
+        progress.pointer("/fields/budget").is_none(),
+        "with no budget the progress line has no budget field: {progress}"
+    );
+}
+
+#[tokio::test]
+async fn progress_lines_carry_the_queue_counts_and_a_raised_budget_is_logged() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    // One byte is already reached by the first download, so the rest stay
+    // queued and the progress line's queue counts are not all zero.
+    let mut worker = Worker::start_with_options(
+        &env.settings,
+        &fake,
+        &[("RUNWAY_PROGRESS_INTERVAL", "1s")],
+        None,
+        Some(1),
+    )
+    .await;
+    worker.until_ready().await;
+    let (status, logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(
+        status.success(),
+        "the capped crawl exits 0; stderr: {stderr}"
+    );
+    let progress = last_progress(&logs);
+
+    let storage = connect_storage(&env.settings).await;
+    let source_id = storage
+        .register_source("firstview")
+        .await
+        .expect("read the firstview Source id");
+    let counts = storage
+        .progress_counts(source_id)
+        .await
+        .expect("read the progress counts");
+    let catalogue = storage
+        .catalogue_counts(source_id)
+        .await
+        .expect("read the catalogue counts");
+    assert!(
+        catalogue.image_downloads_queued > 0,
+        "the budget leaves downloads queued"
+    );
+    for (name, expected) in [
+        ("listing_pages_queued", counts.listing_pages_queued),
+        ("listing_pages_failed", catalogue.listing_pages_failed),
+        (
+            "image_collection_fetches_queued",
+            counts.image_collection_fetches_queued,
+        ),
+        (
+            "image_collection_fetches_failed",
+            catalogue.image_collection_fetches_failed,
+        ),
+        ("image_downloads_queued", catalogue.image_downloads_queued),
+        ("image_downloads_failed", catalogue.image_downloads_failed),
+    ] {
+        assert_eq!(
+            progress_field(&progress, name),
+            expected,
+            "the progress line's {name} ends at what the storage crate reads"
+        );
+    }
+
+    // Raising the budget lets the next Worker finish, and it says so.
+    let mut restarted = Worker::start_with_options(
+        &env.settings,
+        &fake,
+        &[("RUNWAY_PROGRESS_INTERVAL", "1s")],
+        None,
+        Some(10_000_000_000),
+    )
+    .await;
+    restarted.until_ready().await;
+    let (status, logs, stderr) = restarted.sigterm_and_wait().await;
+    assert!(status.success(), "the restart exits 0; stderr: {stderr}");
+    let lifted = logs
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|value| {
+            value
+                .pointer("/fields/message")
+                .and_then(Value::as_str)
+                .is_some_and(|message| message.contains("budget is lifted"))
+        })
+        .unwrap_or_else(|| panic!("a raised budget is logged as lifted: {logs:?}"));
+    assert_eq!(
+        lifted.pointer("/fields/budget").and_then(Value::as_i64),
+        Some(10_000_000_000),
+        "the lifted line carries the new budget: {lifted}"
+    );
+}
+
+#[tokio::test]
+async fn progress_lines_carry_the_failed_units_of_each_queue() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    fake.fail_collection("58097", usize::MAX);
+    fake.fail_image("9234467", usize::MAX);
+    let mut envs = FAST_RETRIES.to_vec();
+    envs.push(("RUNWAY_PROGRESS_INTERVAL", "1s"));
+    let mut worker = Worker::start_with_env(&env.settings, &fake, &envs).await;
+    worker.until_ready().await;
+    let (status, logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "the crawl exits 0; stderr: {stderr}");
+    let progress = last_progress(&logs);
+
+    let storage = connect_storage(&env.settings).await;
+    let source_id = storage
+        .register_source("firstview")
+        .await
+        .expect("read the firstview Source id");
+    let catalogue = storage
+        .catalogue_counts(source_id)
+        .await
+        .expect("read the catalogue counts");
+    assert!(
+        catalogue.image_collection_fetches_failed > 0,
+        "a Fetch that always fails is marked failed"
+    );
+    assert!(
+        catalogue.image_downloads_failed > 0,
+        "a download that always fails is marked failed"
+    );
+    assert_eq!(
+        progress_field(&progress, "listing_pages_failed"),
+        catalogue.listing_pages_failed,
+        "the progress line's failed listing pages end at what the storage crate reads"
+    );
+    assert_eq!(
+        progress_field(&progress, "image_collection_fetches_failed"),
+        catalogue.image_collection_fetches_failed,
+        "the progress line's failed Fetches end at what the storage crate reads"
+    );
+    assert_eq!(
+        progress_field(&progress, "image_downloads_failed"),
+        catalogue.image_downloads_failed,
+        "the progress line's failed downloads end at what the storage crate reads"
+    );
+}
+
+#[tokio::test]
+async fn progress_lines_carry_the_concurrency_and_it_drops_after_a_push_back() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    fake.set_delay(Duration::from_millis(100));
+    fake.push_back_once(2);
+    let mut envs = FAST_RETRIES.to_vec();
+    envs.push(("RUNWAY_CONCURRENCY", "2"));
+    envs.push(("RUNWAY_PROGRESS_INTERVAL", "1s"));
+    let mut worker = Worker::start_with_env(&env.settings, &fake, &envs).await;
+    worker.until_ready().await;
+    let (status, logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "the crawl exits 0; stderr: {stderr}");
+
+    let lines = progress_lines(&logs);
+    assert!(!lines.is_empty(), "the Worker logged progress: {logs:?}");
+    assert!(
+        lines
+            .iter()
+            .all(|line| progress_field(line, "concurrency") <= 2),
+        "the line never carries more than the configured concurrency: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| progress_field(line, "concurrency") == 1),
+        "the 429 halves the limit from 2 to 1, and the progress line says so: {lines:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_crawl_stores_designers_collections_and_image_collections() {
     let env = fresh_env().await;

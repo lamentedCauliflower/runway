@@ -1,0 +1,243 @@
+//! Progress logs: one JSON line per `RUNWAY_PROGRESS_INTERVAL`.
+//!
+//! The counts that would scan a large table are running figures, seeded once
+//! at startup: the bytes stored, the Images with a full Rendition, and the
+//! Image download queue. The small tables are counted each time.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use runway_storage::Storage;
+use tokio::task::JoinHandle;
+
+use crate::politeness::Politeness;
+
+/// The crawl's running figures, shared by every task pool.
+#[derive(Clone)]
+pub struct Progress {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    storage: Storage,
+    source_id: i16,
+    source: &'static str,
+    politeness: Politeness,
+    budget: Option<i64>,
+    images_stored: AtomicI64,
+    stored_bytes: AtomicI64,
+    listing_pages_failed: AtomicI64,
+    image_collection_fetches_failed: AtomicI64,
+    image_downloads_queued: AtomicI64,
+    image_downloads_failed: AtomicI64,
+    budget_reached: AtomicBool,
+}
+
+impl Progress {
+    /// Seed the running figures and start the reporter. Its final line is
+    /// logged by `Reporter::finish`.
+    pub async fn start(
+        storage: Storage,
+        source_id: i16,
+        source: &'static str,
+        politeness: Politeness,
+        budget: Option<i64>,
+        interval: Duration,
+    ) -> Result<(Self, Reporter)> {
+        let counts = storage
+            .catalogue_counts(source_id)
+            .await
+            .with_context(|| format!("seeding the progress counts for {source}"))?;
+        let stored_bytes = storage.stored_bytes().await?;
+        if let Some(budget) = budget
+            && stored_bytes > 0
+            && stored_bytes < budget
+        {
+            tracing::info!(
+                step = "budget",
+                stored_bytes,
+                budget,
+                "the budget is lifted; downloads run"
+            );
+        }
+        let progress = Self {
+            inner: Arc::new(Inner {
+                storage,
+                source_id,
+                source,
+                politeness,
+                budget,
+                images_stored: AtomicI64::new(counts.images_stored),
+                stored_bytes: AtomicI64::new(stored_bytes),
+                listing_pages_failed: AtomicI64::new(counts.listing_pages_failed),
+                image_collection_fetches_failed: AtomicI64::new(
+                    counts.image_collection_fetches_failed,
+                ),
+                image_downloads_queued: AtomicI64::new(counts.image_downloads_queued),
+                image_downloads_failed: AtomicI64::new(counts.image_downloads_failed),
+                budget_reached: AtomicBool::new(false),
+            }),
+        };
+        let ticking = progress.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                if let Err(err) = ticking.log().await {
+                    tracing::warn!(error = format!("{err:#}"), "reading progress failed");
+                }
+            }
+        });
+        Ok((progress.clone(), Reporter::new(progress, task)))
+    }
+
+    /// The running total of stored bytes, seeded from the catalogue at startup.
+    pub fn stored_bytes(&self) -> i64 {
+        self.inner.stored_bytes.load(Ordering::SeqCst)
+    }
+
+    pub fn add_stored_bytes(&self, bytes: i64) {
+        self.inner.stored_bytes.fetch_add(bytes, Ordering::SeqCst);
+    }
+
+    /// One more Image has its full Rendition for the first time.
+    pub fn image_stored(&self) {
+        self.inner.images_stored.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Downloads a Fetch enqueued.
+    pub fn downloads_enqueued(&self, count: usize) {
+        self.inner
+            .image_downloads_queued
+            .fetch_add(count as i64, Ordering::SeqCst);
+    }
+
+    /// A listing page has finally failed after its attempts.
+    pub fn listing_page_failed(&self, failed: bool) {
+        if failed {
+            self.inner
+                .listing_pages_failed
+                .fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// An Image Collection Fetch has finally failed after its attempts.
+    pub fn fetch_failed(&self, failed: bool) {
+        if failed {
+            self.inner
+                .image_collection_fetches_failed
+                .fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A claim took a queued unit; a reclaimed lease was not queued.
+    pub fn download_claimed(&self, was_queued: bool) {
+        if was_queued {
+            self.inner
+                .image_downloads_queued
+                .fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A failed try: the unit is queued again, or it has finally failed.
+    pub fn download_failed(&self, failed: bool) {
+        if failed {
+            self.inner
+                .image_downloads_failed
+                .fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.inner
+                .image_downloads_queued
+                .fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A clean stop returned a running download to its queue.
+    pub fn download_released(&self) {
+        self.inner
+            .image_downloads_queued
+            .fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Whether the budget blocks another download. The warning is logged once.
+    pub fn budget_blocked(&self) -> bool {
+        let Some(budget) = self.inner.budget else {
+            return false;
+        };
+        let stored = self.stored_bytes();
+        if stored < budget {
+            return false;
+        }
+        if !self.inner.budget_reached.swap(true, Ordering::SeqCst) {
+            tracing::warn!(
+                stored_bytes = stored,
+                budget,
+                "Storage Budget reached; downloads stay queued"
+            );
+        }
+        true
+    }
+
+    /// One structured progress line, with each figure in its own field.
+    pub async fn log(&self) -> Result<()> {
+        let counts = self
+            .inner
+            .storage
+            .progress_counts(self.inner.source_id)
+            .await?;
+        tracing::info!(
+            step = "progress",
+            source = self.inner.source,
+            image_collections_discovered = counts.image_collections_discovered,
+            image_collections_fetched = counts.image_collections_fetched,
+            images_stored = self.inner.images_stored.load(Ordering::SeqCst),
+            stored_bytes = self.stored_bytes(),
+            budget = self.inner.budget,
+            concurrency = self.inner.politeness.limit(),
+            listing_pages_queued = counts.listing_pages_queued,
+            listing_pages_failed = self.inner.listing_pages_failed.load(Ordering::SeqCst),
+            image_collection_fetches_queued = counts.image_collection_fetches_queued,
+            image_collection_fetches_failed = self
+                .inner
+                .image_collection_fetches_failed
+                .load(Ordering::SeqCst),
+            image_downloads_queued = self.inner.image_downloads_queued.load(Ordering::SeqCst),
+            image_downloads_failed = self.inner.image_downloads_failed.load(Ordering::SeqCst),
+            "crawl progress"
+        );
+        Ok(())
+    }
+}
+
+/// Owns the reporter task. Dropping it stops the reporter; `finish` also logs
+/// the crawl's last progress line.
+pub struct Reporter {
+    progress: Progress,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Reporter {
+    fn new(progress: Progress, task: JoinHandle<()>) -> Self {
+        Self {
+            progress,
+            task: Some(task),
+        }
+    }
+
+    pub async fn finish(mut self) -> Result<()> {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        self.progress.log().await
+    }
+}
+
+impl Drop for Reporter {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}

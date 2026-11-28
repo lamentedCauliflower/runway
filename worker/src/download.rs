@@ -2,14 +2,13 @@
 //! make from it.
 
 use std::io::Cursor;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
 
 use anyhow::{Context, Result};
 use image::{DynamicImage, GenericImageView, ImageFormat, imageops::FilterType};
 use runway_storage::{ImageDownloadWork, RenditionKind, Storage};
 use tokio::task::JoinSet;
 
+use crate::progress::Progress;
 use crate::retry::Retry;
 use crate::shutdown::{POLL, Shutdown};
 use crate::source::Source;
@@ -35,13 +34,9 @@ pub async fn download<S: Source + Clone + Send + Sync + 'static>(
     lease_seconds: f64,
     retry: Retry,
     shutdown: Shutdown,
-    budget: Option<i64>,
+    progress: Progress,
     concurrency: u32,
 ) -> Result<usize> {
-    // The sum over every stored object is too slow to repeat, so it is read
-    // once here and each newly stored object is added as it is stored.
-    let stored = Arc::new(AtomicI64::new(storage.stored_bytes().await?));
-
     let mut tasks = JoinSet::new();
     for _ in 0..concurrency {
         tasks.spawn(download_images(
@@ -51,8 +46,7 @@ pub async fn download<S: Source + Clone + Send + Sync + 'static>(
             lease_seconds,
             retry.clone(),
             shutdown.clone(),
-            budget,
-            Arc::clone(&stored),
+            progress.clone(),
         ));
     }
     let mut downloaded = 0;
@@ -70,8 +64,7 @@ async fn download_images<S: Source>(
     lease_seconds: f64,
     retry: Retry,
     mut shutdown: Shutdown,
-    budget: Option<i64>,
-    stored: Arc<AtomicI64>,
+    progress: Progress,
 ) -> Result<usize> {
     let mut downloaded = 0;
     loop {
@@ -79,14 +72,7 @@ async fn download_images<S: Source>(
             break;
         }
         // Checked before every claim, so no download starts past the budget.
-        if let Some(budget) = budget
-            && stored.load(Ordering::SeqCst) >= budget
-        {
-            tracing::warn!(
-                stored_bytes = stored.load(Ordering::SeqCst),
-                budget,
-                "Storage Budget reached; downloads stay queued"
-            );
+        if progress.budget_blocked() {
             break;
         }
         let Some(work) = storage
@@ -100,15 +86,20 @@ async fn download_images<S: Source>(
             shutdown.pause(POLL).await;
             continue;
         };
+        progress.download_claimed(work.was_queued);
 
-        match shutdown.run(download_one(&source, &storage, &work)).await {
+        match shutdown
+            .run(download_one(&source, &storage, &work, &progress))
+            .await
+        {
             None => {
                 storage.release_image_download(work.id).await?;
+                progress.download_released();
                 break;
             }
             Some(Ok(added)) => {
                 storage.complete_image_download(work.id).await?;
-                stored.fetch_add(added, Ordering::SeqCst);
+                progress.add_stored_bytes(added);
                 downloaded += 1;
             }
             Some(Err(err)) => {
@@ -117,7 +108,7 @@ async fn download_images<S: Source>(
                     error = format!("{err:#}"),
                     "Image download failed"
                 );
-                storage
+                let failed = storage
                     .fail_image_download(
                         work.id,
                         &format!("{err:#}"),
@@ -125,6 +116,7 @@ async fn download_images<S: Source>(
                         retry.delay(work.attempts).as_secs_f64(),
                     )
                     .await?;
+                progress.download_failed(failed);
             }
         }
     }
@@ -136,10 +128,11 @@ async fn download_one<S: Source>(
     source: &S,
     storage: &Storage,
     work: &ImageDownloadWork,
+    progress: &Progress,
 ) -> Result<i64> {
     let bytes = source.fetch_bytes(&work.source_url).await?;
     let full = decode(&bytes)?;
-    let mut added = storage
+    let stored = storage
         .store_rendition(
             work.image_id,
             RenditionKind::Full,
@@ -149,6 +142,10 @@ async fn download_one<S: Source>(
             &full.content_type,
         )
         .await?;
+    if stored.created {
+        progress.image_stored();
+    }
+    let mut added = stored.added_bytes;
 
     let thumbnail = thumbnail(&full.image)?;
     added += storage
@@ -160,7 +157,8 @@ async fn download_one<S: Source>(
             thumbnail.height,
             "image/jpeg",
         )
-        .await?;
+        .await?
+        .added_bytes;
     Ok(added)
 }
 
