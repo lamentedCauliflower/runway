@@ -57,6 +57,16 @@ struct FakeState {
     /// How long a `/files/` response waits, so a test can catch the Worker
     /// in the middle of an Image download.
     image_delay_ms: AtomicU64,
+    /// How long every response waits, so concurrent requests overlap.
+    delay_ms: AtomicU64,
+    /// How many more requests answer 429, and the `Retry-After` that says so.
+    pushback: AtomicUsize,
+    retry_after_seconds: AtomicU64,
+    /// Requests the fake is handling right now.
+    in_flight: AtomicUsize,
+    /// Every request in the order the fake answered it.
+    served: Mutex<Vec<Served>>,
+    user_agents: Mutex<Vec<String>>,
     /// How many more requests for a Source ref answer 500; `usize::MAX` is
     /// forever.
     collection_failures: Mutex<HashMap<String, usize>>,
@@ -71,6 +81,16 @@ struct FakeState {
     listing: Mutex<Option<Vec<u8>>>,
     /// Rows a test adds to a listing page after a walk, keyed "Women:1".
     listing_rows: Mutex<HashMap<String, String>>,
+}
+
+/// One request as the fake saw it: when it arrived, when the response was
+/// written, how many requests were in flight, and what the fake answered.
+#[derive(Clone, Copy, Debug)]
+struct Served {
+    started: Instant,
+    sent: Instant,
+    in_flight: usize,
+    status: u16,
 }
 
 impl FakeFirstView {
@@ -108,20 +128,52 @@ impl FakeFirstView {
                         }
                         let request = String::from_utf8_lossy(&request);
                         let target = request.split_whitespace().nth(1).unwrap_or("/");
-                        let (status, reason, content_type, body) = route_firstview(&state, target);
-                        // The request is logged before the wait, so a test sees
-                        // the download that is in flight and can interrupt it.
+                        state
+                            .requests
+                            .lock()
+                            .expect("the fake firstVIEW's request log")
+                            .push(target.to_string());
+                        state
+                            .user_agents
+                            .lock()
+                            .expect("the fake firstVIEW's User-Agents")
+                            .push(header(&request, "user-agent"));
+                        let in_flight = state.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        let started = Instant::now();
+                        let retry_after = take_one(&state.pushback).then(|| {
+                            state.retry_after_seconds.load(Ordering::SeqCst)
+                        });
+                        let (status, reason, content_type, body) = match retry_after {
+                            Some(_) => (429, "Too Many Requests", "text/plain", Vec::new()),
+                            None => route_firstview(&state, target),
+                        };
+                        let delay = state.delay_ms.load(Ordering::SeqCst);
+                        if delay > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                        }
+                        // The delay waits after the request is logged, so a
+                        // test sees the download in flight and interrupts it.
                         let delay = state.image_delay_ms.load(Ordering::SeqCst);
                         if delay > 0 && target.starts_with("/files/") {
                             tokio::time::sleep(Duration::from_millis(delay)).await;
                         }
+                        let retry_after = retry_after
+                            .map(|seconds| format!("Retry-After: {seconds}\r\n"))
+                            .unwrap_or_default();
                         let mut response = format!(
-                            "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\n{retry_after}Content-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len()
                         )
                         .into_bytes();
                         response.extend_from_slice(&body);
                         let _ = socket.write_all(&response).await;
+                        state.in_flight.fetch_sub(1, Ordering::SeqCst);
+                        state.served.lock().expect("the fake firstVIEW's log").push(Served {
+                            started,
+                            sent: Instant::now(),
+                            in_flight,
+                            status,
+                        });
                         if status == 200 && target.starts_with("/collection_results.php") {
                             state.listing_pages_answered.fetch_add(1, Ordering::SeqCst);
                         }
@@ -161,6 +213,37 @@ impl FakeFirstView {
         self.state
             .image_delay_ms
             .store(delay.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// Make every response wait, so concurrent requests overlap at the fake.
+    fn set_delay(&self, delay: Duration) {
+        self.state
+            .delay_ms
+            .store(delay.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// Answer the next request with a 429 naming this `Retry-After` in seconds.
+    fn push_back_once(&self, retry_after_seconds: u64) {
+        self.state
+            .retry_after_seconds
+            .store(retry_after_seconds, Ordering::SeqCst);
+        self.state.pushback.store(1, Ordering::SeqCst);
+    }
+
+    fn served(&self) -> Vec<Served> {
+        self.state
+            .served
+            .lock()
+            .expect("the fake firstVIEW's log")
+            .clone()
+    }
+
+    fn user_agents(&self) -> Vec<String> {
+        self.state
+            .user_agents
+            .lock()
+            .expect("the fake firstVIEW's User-Agents")
+            .clone()
     }
 
     /// Make the next `times` requests for a collection page answer 500.
@@ -249,11 +332,6 @@ fn route_firstview(state: &FakeState, target: &str) -> (u16, &'static str, &'sta
             .image_collections_before_listings
             .fetch_add(1, Ordering::SeqCst);
     }
-    state
-        .requests
-        .lock()
-        .expect("the fake firstVIEW's request log")
-        .push(target.to_string());
 
     if target.starts_with("/files/") {
         let reference = target
@@ -377,6 +455,20 @@ fn take_one(counter: &AtomicUsize) -> bool {
             left.checked_sub(1)
         })
         .is_ok()
+}
+
+/// One request header's value, matched without regard to case.
+fn header(request: &str, name: &str) -> String {
+    request
+        .lines()
+        .find_map(|line| {
+            let (header, value) = line.split_once(':')?;
+            header
+                .trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_string())
+        })
+        .unwrap_or_default()
 }
 
 /// A full image generated at test time. The two Image Collections' first
@@ -583,7 +675,10 @@ fn worker_command_with_options(
             "RUNWAY_S3_SECRET_ACCESS_KEY",
             &settings.s3_secret_access_key,
         )
-        .env("RUNWAY_FIRSTVIEW_BASE_URL", fake.base_url());
+        .env("RUNWAY_FIRSTVIEW_BASE_URL", fake.base_url())
+        // The suite asserts request orders, so a crawl is sequential unless a
+        // test says otherwise; the concurrency tests pass their own value.
+        .env("RUNWAY_CONCURRENCY", "1");
     for (name, value) in envs {
         command.env(name, value);
     }
@@ -1374,6 +1469,40 @@ async fn a_listing_page_with_no_count_is_retried_and_the_walk_reaches_the_last_p
     assert!(
         warned(&logs, "no result count"),
         "the Worker names the soft failure: {logs:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_no_count_listing_page_at_one_concurrency_crawls_on_after_the_pause() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    fake.no_count_listing(1);
+    // The pause and the retry's wait are jittered within the same 300ms, so the
+    // retry often meets the pause still running and waits it out -- at
+    // concurrency 1 there is no other request in flight to take the slot.
+    crawl_with_env(
+        &env.settings,
+        &fake,
+        &[
+            ("RUNWAY_CONCURRENCY", "1"),
+            ("RUNWAY_MAX_ATTEMPTS", "3"),
+            ("RUNWAY_BACKOFF_BASE", "300ms"),
+            ("RUNWAY_BACKOFF_CAP", "300ms"),
+        ],
+    )
+    .await;
+
+    assert_eq!(
+        completed_walks(&env.settings).await,
+        ["men", "women"],
+        "the walk is complete past the no-count page"
+    );
+    let storage = connect_storage(&env.settings).await;
+    let designers = storage.designers().await.expect("read the Designers");
+    assert_eq!(
+        image_collection_refs(&storage, &designers).await.len(),
+        23,
+        "the listing's rows are stored once the page answers"
     );
 }
 
@@ -3037,5 +3166,161 @@ async fn sigkill_mid_crawl_resumes_the_work_after_its_lease_expires() {
         )
         .await,
         "the restart completes the crawl after the lease expires, with no duplicate"
+    );
+}
+
+/// ADR 0004's User-Agent: a common browser, which never names the project.
+const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+
+/// The most requests the fake answered at once.
+fn most_in_flight(served: &[Served]) -> usize {
+    served
+        .iter()
+        .map(|request| request.in_flight)
+        .max()
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn the_source_sees_at_most_the_configured_concurrency() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    // Slow answers, so a concurrent pool has several requests in flight.
+    fake.set_delay(Duration::from_millis(50));
+    crawl_with_env(&env.settings, &fake, &[("RUNWAY_CONCURRENCY", "4")]).await;
+
+    let served = fake.served();
+    assert!(
+        served.len() > 20,
+        "the crawl made its requests: {}",
+        served.len()
+    );
+    let most = most_in_flight(&served);
+    assert!(
+        most <= 4,
+        "at most RUNWAY_CONCURRENCY requests are in flight: {most}"
+    );
+    assert!(
+        most > 1,
+        "the task pools run requests concurrently, not one at a time: {most}"
+    );
+}
+
+#[tokio::test]
+async fn a_pushback_pauses_the_source_halves_the_limit_and_it_climbs_back() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    fake.set_delay(Duration::from_millis(50));
+    fake.push_back_once(2);
+    let mut envs = FAST_RETRIES.to_vec();
+    envs.push(("RUNWAY_CONCURRENCY", "2"));
+    crawl_with_env(&env.settings, &fake, &envs).await;
+
+    let served = fake.served();
+    let pushed = served
+        .iter()
+        .find(|request| request.status == 429)
+        .expect("the fake pushed back once");
+    let quiet = Duration::from_millis(1900);
+    let during_pause = served
+        .iter()
+        .filter(|request| request.started > pushed.sent && request.started < pushed.sent + quiet)
+        .count();
+    assert_eq!(
+        during_pause, 0,
+        "no request reaches the Source for the Retry-After's 2 seconds"
+    );
+
+    let after = served
+        .iter()
+        .filter(|request| request.started >= pushed.sent)
+        .collect::<Vec<_>>();
+    assert!(
+        after.len() > 20,
+        "the crawl goes on after the push-back: {} requests",
+        after.len()
+    );
+    let halved = after.iter().take(20).map(|request| request.in_flight);
+    assert!(
+        halved.clone().all(|in_flight| in_flight == 1),
+        "in flight drops to the halved limit of 1: {:?}",
+        halved.collect::<Vec<_>>()
+    );
+    assert!(
+        after.iter().any(|request| request.in_flight == 2),
+        "a run of successes grows the limit back to 2"
+    );
+
+    assert_eq!(
+        completed_walks(&env.settings).await,
+        ["men", "women"],
+        "the crawl still completes"
+    );
+    assert_eq!(
+        fake.image_collection_requests().len(),
+        23,
+        "every Image Collection was fetched"
+    );
+}
+
+#[tokio::test]
+async fn every_request_sends_the_configured_user_agent() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    crawl_with_env(
+        &env.settings,
+        &fake,
+        &[("RUNWAY_USER_AGENT", "SomeBrowser/2.0")],
+    )
+    .await;
+
+    let agents = fake.user_agents();
+    assert!(agents.len() > 20, "the crawl made its requests");
+    assert!(
+        agents.iter().all(|agent| agent == "SomeBrowser/2.0"),
+        "every request carries RUNWAY_USER_AGENT: {agents:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_default_user_agent_is_a_common_browser() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    crawl_with(&env.settings, &fake).await;
+
+    let agents = fake.user_agents();
+    assert!(agents.len() > 20, "the crawl made its requests");
+    assert!(
+        agents.iter().all(|agent| agent == DEFAULT_USER_AGENT),
+        "the default User-Agent is the Chrome string: {agents:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_invalid_concurrency_exits_non_zero_and_names_it() {
+    let env = fresh_env().await;
+    let output = worker_command(&env.settings)
+        .env("RUNWAY_CONCURRENCY", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the Worker binary starts")
+        .wait_with_output()
+        .await
+        .expect("the Worker exits");
+
+    assert!(
+        !output.status.success(),
+        "RUNWAY_CONCURRENCY=0 exits non-zero, got {}",
+        output.status
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        text.contains("RUNWAY_CONCURRENCY"),
+        "the error names RUNWAY_CONCURRENCY: {text}"
     );
 }

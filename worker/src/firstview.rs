@@ -3,35 +3,52 @@
 //! The structure and the field values are in `docs/research/firstview.md`.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
+use reqwest::StatusCode;
+use reqwest::header::RETRY_AFTER;
 use runway_storage::{
     Category, City, Gender, ImageCollectionDescriptor, ImageCollectionKind, ImageDescriptor,
     Season, SeasonTerm,
 };
 use scraper::{ElementRef, Html, Selector};
 
+use crate::politeness::{Politeness, retry_after};
 use crate::source::{ImageCollectionPage, Listing, ListingPage, Source};
 
 pub const NAME: &str = "firstview";
+
+/// The browser the Operator asked the Worker to look like: ADR 0004. It never
+/// names the project.
+pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+
 const LISTINGS: [&str; 2] = ["women", "men"];
 
+#[derive(Clone)]
 pub struct FirstView {
     base_url: String,
     client: reqwest::Client,
+    politeness: Politeness,
 }
 
 impl FirstView {
-    pub fn new(base_url: &str) -> Self {
+    pub fn new(
+        base_url: &str,
+        user_agent: &str,
+        timeout: Duration,
+        politeness: Politeness,
+    ) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             // No fixed rate: ADR 0004. The timeout is a request budget, not a
             // politeness setting.
             client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(30))
+                .timeout(timeout)
+                .user_agent(user_agent)
                 .build()
                 .expect("the HTTP client builds"),
+            politeness,
         }
     }
 
@@ -172,7 +189,10 @@ impl Source for FirstView {
             .select(&selector("#cd_results"))
             .next()
             .context("no #cd_results in the listing page")?;
-        let (result_count, page_count) = parse_counts(&results.text().collect::<String>())?;
+        // A page with no count is push-back, which the Source reports: the
+        // failed attempt still goes through the bounded retries.
+        let (result_count, page_count) = parse_counts(&results.text().collect::<String>())
+            .inspect_err(|_| self.politeness.pushed_back(None))?;
         let labels = city_labels(&document);
 
         let image_collections = if result_count == 0 {
@@ -244,18 +264,33 @@ impl Source for FirstView {
     }
 
     async fn fetch_bytes(&self, url: &str) -> Result<Vec<u8>> {
-        let response = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .with_context(|| format!("fetching {url}"))?
+        let _permit = self.politeness.acquire().await;
+        let response = match self.client.get(url).send().await {
+            Ok(response) => response,
+            Err(err) => {
+                if err.is_timeout() {
+                    self.politeness.pushed_back(None);
+                }
+                return Err(err).with_context(|| format!("fetching {url}"));
+            }
+        };
+        if response.status() == StatusCode::TOO_MANY_REQUESTS || response.status().is_server_error()
+        {
+            let retry_after = response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| retry_after(value, SystemTime::now()));
+            self.politeness.pushed_back(retry_after);
+        }
+        let response = response
             .error_for_status()
             .with_context(|| format!("fetching {url}"))?;
         let bytes = response
             .bytes()
             .await
             .with_context(|| format!("reading the body of {url}"))?;
+        self.politeness.succeeded();
         Ok(bytes.to_vec())
     }
 }
@@ -433,6 +468,7 @@ fn replace_page_parameter(url: &str, page: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::retry::Retry;
 
     const WOMEN_0: &str = include_str!("../tests/fixtures/firstview/women-0.html");
     const WOMEN_1: &str = include_str!("../tests/fixtures/firstview/women-1.html");
@@ -446,7 +482,19 @@ mod tests {
         include_str!("../tests/fixtures/firstview/collection-58097.html");
 
     fn firstview() -> FirstView {
-        FirstView::new("https://fake.test")
+        FirstView::new(
+            "https://fake.test",
+            USER_AGENT,
+            Duration::from_secs(30),
+            Politeness::new(
+                8,
+                Retry {
+                    max_attempts: 5,
+                    base: Duration::from_secs(1),
+                    cap: Duration::from_secs(10),
+                },
+            ),
+        )
     }
 
     fn url(listing: &'static str, page: u32) -> String {

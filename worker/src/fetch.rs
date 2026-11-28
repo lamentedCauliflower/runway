@@ -2,8 +2,9 @@
 
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use runway_storage::Storage;
+use tokio::task::JoinSet;
 
 use crate::order::CrawlOrder;
 use crate::retry::Retry;
@@ -12,15 +13,16 @@ use crate::source::Source;
 
 // The crawl's settings and the Shutdown handle, one over the lint's limit.
 #[allow(clippy::too_many_arguments)]
-pub async fn fetch<S: Source>(
-    source: &S,
-    storage: &Storage,
+pub async fn fetch<S: Source + Clone + Send + Sync + 'static>(
+    source: S,
+    storage: Storage,
     source_id: i16,
     order: CrawlOrder,
     lease_seconds: f64,
-    retry: &Retry,
+    retry: Retry,
     recheck_age: Duration,
-    shutdown: &mut Shutdown,
+    shutdown: Shutdown,
+    concurrency: u32,
 ) -> Result<usize> {
     if shutdown.requested() {
         return Ok(0);
@@ -59,6 +61,32 @@ pub async fn fetch<S: Source>(
         tracing::info!(rechecks, "enqueued the stale Image Collection rechecks");
     }
 
+    let mut tasks = JoinSet::new();
+    for _ in 0..concurrency {
+        tasks.spawn(fetch_collections(
+            source.clone(),
+            storage.clone(),
+            source_id,
+            lease_seconds,
+            retry.clone(),
+            shutdown.clone(),
+        ));
+    }
+    let mut fetched = 0;
+    while let Some(task) = tasks.join_next().await {
+        fetched += task.context("a Fetch task")??;
+    }
+    Ok(fetched)
+}
+
+async fn fetch_collections<S: Source>(
+    source: S,
+    storage: Storage,
+    source_id: i16,
+    lease_seconds: f64,
+    retry: Retry,
+    mut shutdown: Shutdown,
+) -> Result<usize> {
     let mut fetched = 0;
     loop {
         if shutdown.requested() {
@@ -78,8 +106,8 @@ pub async fn fetch<S: Source>(
 
         match shutdown
             .run(fetch_one(
-                source,
-                storage,
+                &source,
+                &storage,
                 source_id,
                 &work.source_url,
                 &work.source_ref,

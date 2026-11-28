@@ -1,6 +1,8 @@
 //! The catalogue's view of a Source: its name, its listings, and how one
 //! listing page becomes Image Collection descriptors and further pages.
 
+use std::future::Future;
+
 use anyhow::Result;
 use runway_storage::{ImageCollectionDescriptor, ImageDescriptor};
 
@@ -39,7 +41,8 @@ pub trait Source {
 
     fn parse_image_collection(&self, url: &str, body: &str) -> Result<ImageCollectionPage>;
 
-    async fn fetch(&self, url: &str) -> Result<String>;
+    /// Send, so a Source's tasks can run concurrently.
+    fn fetch(&self, url: &str) -> impl Future<Output = Result<String>> + Send;
 
-    async fn fetch_bytes(&self, url: &str) -> Result<Vec<u8>>;
+    fn fetch_bytes(&self, url: &str) -> impl Future<Output = Result<Vec<u8>>> + Send;
 }

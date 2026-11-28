@@ -237,6 +237,7 @@ pub struct DueRecheck {
     pub season: Season,
 }
 
+#[derive(Clone)]
 pub struct Storage {
     pool: PgPool,
     s3: S3,
