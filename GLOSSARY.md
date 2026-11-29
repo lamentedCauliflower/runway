@@ -77,3 +77,35 @@ _Avoid_: priority, sort
 **Storage Budget**:
 The most bytes of Renditions the catalogue may hold; unset means no limit.
 _Avoid_: quota, cap, limit
+
+**Heartbeat**:
+A Worker's periodic report of its state, which shows that it is alive.
+_Avoid_: ping, health check
+
+### Serving
+
+**Catalogue API**:
+The HTTP API through which any UI reads the catalogue and its Renditions.
+_Avoid_: public API, backend, REST API
+
+**Client**:
+An application that calls the Catalogue API under its own API key, such as the main frontend.
+_Avoid_: app, consumer, tenant
+
+**Hidden**:
+Kept in the catalogue but withheld from the Catalogue API, together with everything under it. Only an Admin hides or unhides a record.
+_Avoid_: deleted, takedown, unpublished, unlisted (an Image its Source no longer lists)
+
+### Administration
+
+**Admin**:
+A person who signs in to the Admin Console.
+_Avoid_: operator, moderator, superuser, user
+
+**Admin Console**:
+The HTML interface where Admins watch the Workers and administer the catalogue.
+_Avoid_: dashboard, back office, admin panel
+
+**Merge Candidate**:
+Two Designers whose names are close enough that they may be one, waiting for an Admin to approve them as a Merge or reject them.
+_Avoid_: duplicate, suggestion, match
