@@ -2,6 +2,9 @@
 //! make from it.
 
 use std::io::Cursor;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use image::{DynamicImage, GenericImageView, ImageFormat, imageops::FilterType};
@@ -33,6 +36,8 @@ pub async fn download<S: Source + Clone + Send + Sync + 'static>(
     source_id: i16,
     lease_seconds: f64,
     retry: Retry,
+    deadline: Instant,
+    fetching: Arc<AtomicBool>,
     shutdown: Shutdown,
     progress: Progress,
     concurrency: u32,
@@ -53,6 +58,8 @@ pub async fn download<S: Source + Clone + Send + Sync + 'static>(
             source_id,
             lease_seconds,
             retry.clone(),
+            deadline,
+            fetching.clone(),
             shutdown.clone(),
             progress.clone(),
         ));
@@ -71,12 +78,14 @@ async fn download_images<S: Source>(
     source_id: i16,
     lease_seconds: f64,
     retry: Retry,
+    deadline: Instant,
+    fetching: Arc<AtomicBool>,
     mut shutdown: Shutdown,
     progress: Progress,
 ) -> Result<usize> {
     let mut downloaded = 0;
     loop {
-        if shutdown.requested() {
+        if shutdown.requested() || Instant::now() >= deadline {
             break;
         }
         // Checked before every claim, so no download starts past the budget.
@@ -87,8 +96,11 @@ async fn download_images<S: Source>(
             .claim_image_download(source_id, lease_seconds)
             .await?
         else {
-            // Another task may still hold a lease on the last download.
-            if !storage.pending_image_downloads(source_id).await? {
+            // Another task may still hold a lease on the last download, or the
+            // Fetch running beside this pool may enqueue the first one.
+            if !storage.pending_image_downloads(source_id).await?
+                && !fetching.load(Ordering::SeqCst)
+            {
                 break;
             }
             shutdown.pause(POLL).await;

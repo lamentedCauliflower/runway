@@ -1,5 +1,7 @@
 use std::process::ExitCode;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use runway_storage::{Settings, Storage};
@@ -115,6 +117,11 @@ async fn run() -> Result<()> {
     .await?;
 
     let lease_seconds = lease.as_secs_f64();
+    let listing_keys = source
+        .listings()
+        .iter()
+        .map(|listing| listing.key)
+        .collect::<Vec<_>>();
     let mut first = true;
     loop {
         if first {
@@ -152,34 +159,41 @@ async fn run() -> Result<()> {
             break;
         }
 
-        let fetched = fetch::fetch(
-            source.clone(),
-            storage.clone(),
-            source_id,
-            order,
-            lease_seconds,
-            retry.clone(),
-            recheck_age,
-            shutdown.clone(),
-            concurrency,
-            progress.clone(),
-        )
-        .await?;
-        if shutdown.requested() {
-            break;
-        }
-
-        let downloaded = download::download(
-            source.clone(),
-            storage.clone(),
-            source_id,
-            lease_seconds,
-            retry.clone(),
-            shutdown.clone(),
-            progress.clone(),
-            concurrency,
-        )
-        .await?;
+        let deadline = Instant::now() + refresh_interval;
+        let fetching = Arc::new(AtomicBool::new(true));
+        let fetch_done = fetching.clone();
+        let (fetched, downloaded) = tokio::try_join!(
+            async {
+                let result = fetch::fetch(
+                    source.clone(),
+                    storage.clone(),
+                    source_id,
+                    order,
+                    lease_seconds,
+                    retry.clone(),
+                    recheck_age,
+                    deadline,
+                    shutdown.clone(),
+                    concurrency,
+                    progress.clone(),
+                )
+                .await;
+                fetch_done.store(false, Ordering::SeqCst);
+                result
+            },
+            download::download(
+                source.clone(),
+                storage.clone(),
+                source_id,
+                lease_seconds,
+                retry.clone(),
+                deadline,
+                fetching,
+                shutdown.clone(),
+                progress.clone(),
+                concurrency,
+            )
+        )?;
         tracing::info!(
             step = "fetch",
             fetched,
@@ -191,7 +205,16 @@ async fn run() -> Result<()> {
             tracing::info!(step = "ready", "waiting for the next Refresh or a stop");
             first = false;
         }
-        shutdown.pause(refresh_interval).await;
+        // Fetch and downloads stop at the Refresh deadline, so the next walk
+        // starts on schedule; a queue that drained first waits for its due.
+        if storage
+            .stale_listings(source_id, &listing_keys, refresh_interval.as_secs_f64())
+            .await?
+            .is_empty()
+        {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            shutdown.pause(wait).await;
+        }
         if shutdown.requested() {
             break;
         }

@@ -2696,7 +2696,7 @@ async fn a_refresh_discovers_an_image_collection_added_to_a_later_listing_page()
     let env = fresh_env().await;
     let fake = FakeFirstView::start();
     let mut worker =
-        Worker::start_with_env(&env.settings, &fake, &[("RUNWAY_REFRESH_INTERVAL", "2s")]).await;
+        Worker::start_with_env(&env.settings, &fake, &[("RUNWAY_REFRESH_INTERVAL", "30s")]).await;
     worker.until_step("fetch").await;
 
     let storage = connect_storage(&env.settings).await;
@@ -2748,7 +2748,7 @@ async fn a_refresh_creates_no_duplicate_designer_collection_or_image_collection(
     let env = fresh_env().await;
     let fake = FakeFirstView::start();
     let mut worker =
-        Worker::start_with_env(&env.settings, &fake, &[("RUNWAY_REFRESH_INTERVAL", "2s")]).await;
+        Worker::start_with_env(&env.settings, &fake, &[("RUNWAY_REFRESH_INTERVAL", "30s")]).await;
     worker.until_step("fetch").await;
     let listings_before = fake.listing_requests().len();
 
@@ -2782,7 +2782,7 @@ async fn a_failed_fetch_is_retried_at_the_next_refresh_and_its_images_are_stored
         &env.settings,
         &fake,
         &[
-            ("RUNWAY_REFRESH_INTERVAL", "2s"),
+            ("RUNWAY_REFRESH_INTERVAL", "30s"),
             ("RUNWAY_MAX_ATTEMPTS", "3"),
             ("RUNWAY_BACKOFF_BASE", "10ms"),
             ("RUNWAY_BACKOFF_CAP", "20ms"),
@@ -2819,6 +2819,125 @@ async fn a_failed_fetch_is_retried_at_the_next_refresh_and_its_images_are_stored
             .len(),
         2,
         "the retried Fetch's Images are stored after the fake recovers"
+    );
+
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
+}
+
+#[tokio::test]
+async fn a_refresh_discovers_and_fetches_a_new_image_collection_while_downloads_are_queued() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    // Slow Images leave downloads queued past the interval.
+    fake.set_image_delay(Duration::from_millis(25000));
+    let mut worker = Worker::start_with_env(
+        &env.settings,
+        &fake,
+        &[
+            ("RUNWAY_REFRESH_INTERVAL", "5s"),
+            ("RUNWAY_REQUEST_TIMEOUT", "1m"),
+        ],
+    )
+    .await;
+
+    // The first Image request means the first walk is complete and its
+    // downloads are running.
+    let before = fake.image_requests().len();
+    wait_for_image_requests(&fake, before).await;
+    fake.add_listing_row(
+        "Women",
+        "1",
+        r#"<div class="col-sm-6"><div class="fresult"><div class="ruler"></div><div class="collecListInfo">
+<h3 class="collectTitle"><a href="collection_images.php?id=9001" title="9001"><strong>Chanel</strong> - <span class="seasonX">Fall / Winter 1989</span> - <span class="gender">Women</span></a></h3>
+<p class="collecInfo"><span class="nature">Ready-to-Wear</span>, <span class="type">Runway Collection</span>, <span class="place">Paris</span></p>
+</div></div></div>"#,
+    );
+
+    worker.until_step("refresh").await;
+    wait_for_collection_requests(&fake, "9001", 0).await;
+
+    let storage = connect_storage(&env.settings).await;
+    assert!(
+        pending_download(&env.settings, "7000002").await,
+        "earlier Image downloads are still queued when the new Image Collection is fetched"
+    );
+    assert!(
+        image_collection(&storage, "9001")
+            .await
+            .checked_at
+            .is_some(),
+        "the Refresh fetched the Image Collection added since the first walk"
+    );
+
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
+}
+
+#[tokio::test]
+async fn a_failed_fetch_is_retried_at_a_refresh_while_downloads_are_queued() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    fake.set_image_delay(Duration::from_millis(25000));
+    // The fake answers 500 for every try of the first Fetch, so it ends failed.
+    fake.fail_collection("1002", 3);
+    let mut worker = Worker::start_with_env(
+        &env.settings,
+        &fake,
+        &[
+            ("RUNWAY_REFRESH_INTERVAL", "5s"),
+            ("RUNWAY_REQUEST_TIMEOUT", "1m"),
+            ("RUNWAY_MAX_ATTEMPTS", "3"),
+            ("RUNWAY_BACKOFF_BASE", "10ms"),
+            ("RUNWAY_BACKOFF_CAP", "20ms"),
+        ],
+    )
+    .await;
+
+    let before = fake.image_requests().len();
+    wait_for_image_requests(&fake, before).await;
+    wait_for_collection_requests(&fake, "1002", 2).await;
+    let failed_requests = collection_page_requests(&fake, "1002").len();
+    assert_eq!(failed_requests, 3, "the first Fetch used its attempts");
+
+    worker.until_step("refresh").await;
+    wait_for_collection_requests(&fake, "1002", failed_requests).await;
+
+    assert!(
+        pending_download(&env.settings, "7000002").await,
+        "the failed Fetch is enqueued again while Image downloads are still queued"
+    );
+
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
+}
+
+#[tokio::test]
+async fn a_stale_image_collection_is_rechecked_at_a_refresh_while_downloads_are_queued() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    fake.set_image_delay(Duration::from_millis(25000));
+    let mut worker = Worker::start_with_env(
+        &env.settings,
+        &fake,
+        &[
+            ("RUNWAY_REFRESH_INTERVAL", "5s"),
+            ("RUNWAY_REQUEST_TIMEOUT", "1m"),
+            ("RUNWAY_RECHECK_AGE", "1s"),
+        ],
+    )
+    .await;
+
+    let before = fake.image_requests().len();
+    wait_for_image_requests(&fake, before).await;
+    let checked = collection_page_requests(&fake, "1001").len();
+
+    worker.until_step("refresh").await;
+    wait_for_collection_requests(&fake, "1001", checked).await;
+
+    assert!(
+        pending_download(&env.settings, "7000002").await,
+        "the stale check is rechecked while Image downloads are still queued"
     );
 
     let (status, _logs, stderr) = worker.sigterm_and_wait().await;
@@ -2868,7 +2987,7 @@ async fn a_failed_image_download_is_retried_at_the_next_refresh_and_stored() {
         &env.settings,
         &fake,
         &[
-            ("RUNWAY_REFRESH_INTERVAL", "2s"),
+            ("RUNWAY_REFRESH_INTERVAL", "30s"),
             ("RUNWAY_MAX_ATTEMPTS", "3"),
             ("RUNWAY_BACKOFF_BASE", "10ms"),
             ("RUNWAY_BACKOFF_CAP", "20ms"),
@@ -2956,7 +3075,7 @@ async fn a_restart_before_the_interval_starts_no_walk_and_walks_once_it_passes()
     age_walks(&env.settings, "0 seconds").await;
     let listings_before = fake.listing_requests().len();
     let mut worker =
-        Worker::start_with_env(&env.settings, &fake, &[("RUNWAY_REFRESH_INTERVAL", "2s")]).await;
+        Worker::start_with_env(&env.settings, &fake, &[("RUNWAY_REFRESH_INTERVAL", "10s")]).await;
     worker.until_ready().await;
 
     assert_eq!(
@@ -3447,6 +3566,32 @@ async fn wait_for_image_requests(fake: &FakeFirstView, before: usize) {
     }
 }
 
+/// Whether one Image's download is still queued or running.
+async fn pending_download(settings: &Settings, reference: &str) -> bool {
+    sqlx::query_scalar(
+        "SELECT count(*) > 0 FROM image_download_work
+          WHERE image_ref = $1::text::source_ref
+            AND state IN ('queued', 'running')",
+    )
+    .bind(reference)
+    .fetch_one(&mut connection(settings).await)
+    .await
+    .unwrap_or_else(|err| panic!("read whether Image {reference} is still pending: {err}"))
+}
+
+/// Wait until the fake has served more requests for an Image Collection than
+/// `before`, so a test can catch the Worker in a later Fetch of it.
+async fn wait_for_collection_requests(fake: &FakeFirstView, reference: &str, before: usize) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while collection_page_requests(fake, reference).len() <= before {
+        assert!(
+            Instant::now() < deadline,
+            "the Worker never requested Image Collection {reference} again"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn connect_storage(settings: &Settings) -> Storage {
     Storage::connect(settings)
         .await
@@ -3528,16 +3673,13 @@ async fn sigkill_mid_crawl_resumes_the_work_after_its_lease_expires() {
     assert!(!status.success(), "SIGKILL does not exit 0");
 
     let storage = connect_storage(&crashed.settings).await;
-    let source_id = storage
-        .register_source("firstview")
-        .await
-        .expect("read the firstview Source id");
-    assert_eq!(
-        storage
-            .running_work(source_id)
+    let running_downloads: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM image_download_work WHERE state = 'running'")
+            .fetch_one(&mut connection(&crashed.settings).await)
             .await
-            .expect("read the running work"),
-        1,
+            .expect("read the running downloads");
+    assert_eq!(
+        running_downloads, 1,
         "the crash leaves the Image download it was running"
     );
 
