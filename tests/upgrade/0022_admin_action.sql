@@ -34,19 +34,31 @@ SELECT p.id, s.id
   FROM paused_action p, source s
  WHERE s.name = 'firstview';
 
+-- The pause the entry records, made by the same Admin on the Source the entry
+-- names, so both commit together under the deferred shape check.
+INSERT INTO source_pause (source_id, paused_by)
+SELECT t.source_id, a.admin_id
+  FROM paused_action p
+  JOIN admin_action a ON a.id = p.id
+  JOIN admin_action_source t ON t.action_id = a.id;
+
 -- The shape check is deferred, so this is where the pause and its entry commit.
 SET CONSTRAINTS ALL IMMEDIATE;
 
 DO $$
 DECLARE
   got_kind admin_action_kind;
+  got_admin_id bigint;
   got_login text;
   got_source source_name;
   got_at timestamptz;
+  got_paused_by bigint;
+  got_paused_at timestamptz;
+  pauses bigint;
   entries bigint;
 BEGIN
-  SELECT a.kind, d.login, s.name, a.acted_at
-    INTO got_kind, got_login, got_source, got_at
+  SELECT a.kind, a.admin_id, d.login, s.name, a.acted_at
+    INTO got_kind, got_admin_id, got_login, got_source, got_at
     FROM admin_action a
     JOIN admin_action_source t ON t.action_id = a.id
     JOIN source s ON s.id = t.source_id
@@ -63,6 +75,33 @@ BEGIN
 
   IF got_at IS NULL THEN
     RAISE EXCEPTION 'the upgraded entry recorded no acted_at';
+  END IF;
+
+  -- The entry records a pause that is really there, made by the same Admin on
+  -- the Source the entry names.
+  SELECT p.paused_by, p.paused_at
+    INTO got_paused_by, got_paused_at
+    FROM source_pause p
+    JOIN admin_action_source t ON t.source_id = p.source_id
+   WHERE t.action_id = (SELECT id FROM paused_action);
+
+  IF got_paused_by IS DISTINCT FROM got_admin_id THEN
+    RAISE EXCEPTION 'the upgraded pause names Admin %,'
+                    ' expected the entry''s Admin %',
+      got_paused_by, got_admin_id;
+  END IF;
+
+  IF got_paused_at IS NULL THEN
+    RAISE EXCEPTION 'the upgraded pause recorded no paused_at';
+  END IF;
+
+  SELECT count(*) INTO pauses
+    FROM source_pause p
+    JOIN source s ON s.id = p.source_id
+   WHERE s.name = 'firstview';
+  IF pauses <> 1 THEN
+    RAISE EXCEPTION 'the upgraded catalogue holds % pause(s) of firstview, expected 1',
+      pauses;
   END IF;
 
   SELECT count(*) INTO entries FROM admin_action;
