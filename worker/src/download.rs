@@ -105,9 +105,8 @@ async fn download_images<S: Source>(
                 progress.download_released();
                 break;
             }
-            Some(Ok(added)) => {
+            Some(Ok(())) => {
                 storage.complete_image_download(work.id).await?;
-                progress.add_stored_bytes(added);
                 downloaded += 1;
             }
             Some(Err(err)) => {
@@ -124,20 +123,21 @@ async fn download_images<S: Source>(
                         retry.delay(work.attempts).as_secs_f64(),
                     )
                     .await?;
-                progress.download_failed(failed);
+                progress.download_try_failed(failed);
             }
         }
     }
     Ok(downloaded)
 }
 
-/// Returns the bytes the download added to those stored.
+/// Stores the Image's two Renditions. Each new object's bytes are counted where
+/// it is stored, so a download that fails after storing one still counts it.
 async fn download_one<S: Source>(
     source: &S,
     storage: &Storage,
     work: &ImageDownloadWork,
     progress: &Progress,
-) -> Result<i64> {
+) -> Result<()> {
     let bytes = source.fetch_bytes(&work.source_url).await?;
     let full = decode(&bytes)?;
     let stored = storage
@@ -153,10 +153,10 @@ async fn download_one<S: Source>(
     if stored.created {
         progress.image_stored();
     }
-    let mut added = stored.added_bytes;
+    progress.add_stored_bytes(stored.added_bytes);
 
     let thumbnail = thumbnail(&full.image)?;
-    added += storage
+    let stored = storage
         .store_rendition(
             work.image_id,
             RenditionKind::Thumbnail,
@@ -165,9 +165,9 @@ async fn download_one<S: Source>(
             thumbnail.height,
             "image/jpeg",
         )
-        .await?
-        .added_bytes;
-    Ok(added)
+        .await?;
+    progress.add_stored_bytes(stored.added_bytes);
+    Ok(())
 }
 
 fn decode(bytes: &[u8]) -> Result<DecodedImage> {
