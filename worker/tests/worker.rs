@@ -2829,8 +2829,8 @@ async fn a_failed_fetch_is_retried_at_the_next_refresh_and_its_images_are_stored
 async fn a_refresh_discovers_and_fetches_a_new_image_collection_while_downloads_are_queued() {
     let env = fresh_env().await;
     let fake = FakeFirstView::start();
-    // Slow Images leave downloads queued past the interval.
-    fake.set_image_delay(Duration::from_millis(25000));
+    // One 25 s Image at a time, so the backlog outlives the interval.
+    slow_backlog(&fake);
     let mut worker = Worker::start_with_env(
         &env.settings,
         &fake,
@@ -2854,14 +2854,21 @@ async fn a_refresh_discovers_and_fetches_a_new_image_collection_while_downloads_
 </div></div></div>"#,
     );
 
+    // The suite's 25 s Images download one at a time, so the backlog left at
+    // the deadline is still queued when the Refresh begins.
     worker.until_step("refresh").await;
-    wait_for_collection_requests(&fake, "9001", 0).await;
-
-    let storage = connect_storage(&env.settings).await;
     assert!(
-        pending_download(&env.settings, "7000002").await,
+        pending_downloads(&env.settings).await > 0,
+        "Image downloads are still queued at the Refresh"
+    );
+
+    wait_for_collection_requests(&fake, "9001", 0).await;
+    assert!(
+        pending_downloads(&env.settings).await > 0,
         "earlier Image downloads are still queued when the new Image Collection is fetched"
     );
+
+    let storage = connect_storage(&env.settings).await;
     assert!(
         image_collection(&storage, "9001")
             .await
@@ -2878,9 +2885,11 @@ async fn a_refresh_discovers_and_fetches_a_new_image_collection_while_downloads_
 async fn a_failed_fetch_is_retried_at_a_refresh_while_downloads_are_queued() {
     let env = fresh_env().await;
     let fake = FakeFirstView::start();
-    fake.set_image_delay(Duration::from_millis(25000));
+    slow_backlog(&fake);
     // The fake answers 500 for every try of the first Fetch, so it ends failed.
-    fake.fail_collection("1002", 3);
+    // 54773 is the second-oldest Season, so its retry is claimed first in the
+    // next Fetch phase, before the long walk through the empty collections.
+    fake.fail_collection("54773", 3);
     let mut worker = Worker::start_with_env(
         &env.settings,
         &fake,
@@ -2896,15 +2905,19 @@ async fn a_failed_fetch_is_retried_at_a_refresh_while_downloads_are_queued() {
 
     let before = fake.image_requests().len();
     wait_for_image_requests(&fake, before).await;
-    wait_for_collection_requests(&fake, "1002", 2).await;
-    let failed_requests = collection_page_requests(&fake, "1002").len();
+    wait_for_collection_requests(&fake, "54773", 2).await;
+    let failed_requests = collection_page_requests(&fake, "54773").len();
     assert_eq!(failed_requests, 3, "the first Fetch used its attempts");
 
     worker.until_step("refresh").await;
-    wait_for_collection_requests(&fake, "1002", failed_requests).await;
-
     assert!(
-        pending_download(&env.settings, "7000002").await,
+        pending_downloads(&env.settings).await > 0,
+        "Image downloads are still queued at the Refresh"
+    );
+
+    wait_for_collection_requests(&fake, "54773", failed_requests).await;
+    assert!(
+        pending_downloads(&env.settings).await > 0,
         "the failed Fetch is enqueued again while Image downloads are still queued"
     );
 
@@ -2916,7 +2929,7 @@ async fn a_failed_fetch_is_retried_at_a_refresh_while_downloads_are_queued() {
 async fn a_stale_image_collection_is_rechecked_at_a_refresh_while_downloads_are_queued() {
     let env = fresh_env().await;
     let fake = FakeFirstView::start();
-    fake.set_image_delay(Duration::from_millis(25000));
+    slow_backlog(&fake);
     let mut worker = Worker::start_with_env(
         &env.settings,
         &fake,
@@ -2933,10 +2946,14 @@ async fn a_stale_image_collection_is_rechecked_at_a_refresh_while_downloads_are_
     let checked = collection_page_requests(&fake, "1001").len();
 
     worker.until_step("refresh").await;
-    wait_for_collection_requests(&fake, "1001", checked).await;
-
     assert!(
-        pending_download(&env.settings, "7000002").await,
+        pending_downloads(&env.settings).await > 0,
+        "Image downloads are still queued at the Refresh"
+    );
+
+    wait_for_collection_requests(&fake, "1001", checked).await;
+    assert!(
+        pending_downloads(&env.settings).await > 0,
         "the stale check is rechecked while Image downloads are still queued"
     );
 
@@ -3566,17 +3583,35 @@ async fn wait_for_image_requests(fake: &FakeFirstView, before: usize) {
     }
 }
 
-/// Whether one Image's download is still queued or running.
-async fn pending_download(settings: &Settings, reference: &str) -> bool {
+/// How many Image downloads are still queued or running.
+async fn pending_downloads(settings: &Settings) -> i64 {
     sqlx::query_scalar(
-        "SELECT count(*) > 0 FROM image_download_work
-          WHERE image_ref = $1::text::source_ref
-            AND state IN ('queued', 'running')",
+        "SELECT count(*) FROM image_download_work
+          WHERE state IN ('queued', 'running')",
     )
-    .bind(reference)
     .fetch_one(&mut connection(settings).await)
     .await
-    .unwrap_or_else(|err| panic!("read whether Image {reference} is still pending: {err}"))
+    .expect("count the pending Image downloads")
+}
+
+/// Fill the oldest Image Collection with seven 25 s Images. The suite
+/// downloads one at a time, so the backlog a Refresh inherits cannot drain
+/// inside the next interval.
+fn slow_backlog(fake: &FakeFirstView) {
+    fake.set_image_collection_page("1001", &collection_page_with_images(7));
+    fake.set_image_delay(Duration::from_millis(25000));
+}
+
+/// An Image Collection page with `count` Images, enough for the parser.
+fn collection_page_with_images(count: usize) -> String {
+    let mut page = format!(r#"<span class="info">{count} picture(s)</span>"#);
+    for image in 1..=count {
+        let image_ref = 7_100_000 + image;
+        page.push_str(&format!(
+            r#"<img src="/files/1001/thumb_{image_ref}-0.jpg">"#
+        ));
+    }
+    page
 }
 
 /// Wait until the fake has served more requests for an Image Collection than
