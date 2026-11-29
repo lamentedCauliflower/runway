@@ -177,14 +177,28 @@
 --     count is shared by retries of different queues. So {action_id} is the only
 --     candidate key.
 --   Join dependencies
---     The attributes are A = {action_id}, Q = {queue} and N = {enqueued}. A JD
---     holds exactly when a component contains {action_id}; every such JD is
---     implied by the key. The rest are refuted by two retries on different
---     queues with different counts, and also by two retries on one queue with
---     different counts, or two with one count on different queues. Those two-row
---     witnesses make the projections' joins larger than the table wherever no
---     component carries action_id, so no nontrivial JD holds that the key does
---     not imply.
+--     The attributes are A = {action_id}, Q = {queue} and N = {enqueued}, and
+--     {A} is the only candidate key. A component of a JD that lies inside
+--     another adds nothing to the join and drops out, so take the components
+--     pairwise incomparable; over three attributes that leaves the six binaries
+--     and the two ternaries *[A][Q][N] and *[A, Q][A, N][Q, N]. A JD follows
+--     from action_id -> Q, N exactly when two of its components share {A}, so
+--     that their intersection contains the candidate key; a component that
+--     carries {A} on its own shares it with nothing, so it implies no JD.
+--     *[A, Q][A, N] is therefore the one binary JD that holds, and the other
+--     five are refuted:
+--       *[A][Q, N]     two retries on different queues with different counts:
+--                      π_A × π_QN has 4 rows for the 2.
+--       *[Q][A, N]     those same two rows: π_Q × π_AN has 4 for the 2.
+--       *[N][A, Q]     those same two rows: π_N × π_AQ has 4 for the 2.
+--       *[A, Q][Q, N]  two retries on one queue with different counts: the join
+--                      on Q gives each action both counts, 4 rows for the 2.
+--       *[A, N][Q, N]  two retries with one count on different queues: the join
+--                      on N gives each action both queues, 4 rows for the 2.
+--     Of the ternaries, *[A][Q][N] implies *[A][Q, N], one of the five, so it
+--     does not hold either. *[A, Q][A, N][Q, N] holds: {A, Q} and {A, N} share
+--     A, and π_AQ ⋈ π_AN is the table, so joining the three projections adds no
+--     row. So no nontrivial JD holds that the key does not imply.
 --   Rules
 --     action_id references admin_action (id) ON DELETE RESTRICT.
 --
