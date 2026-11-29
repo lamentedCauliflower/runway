@@ -640,8 +640,6 @@ impl Storage {
     }
 
     /// Record a failed try: queue the unit again after `backoff_seconds`, or
-    /// mark it failed once it has had `max_attempts` tries.
-    /// Record a failed try: queue the unit again after `backoff_seconds`, or
     /// mark it failed once it has had `max_attempts` tries. Returns whether it
     /// finally failed.
     pub async fn fail_listing_page(
@@ -863,8 +861,6 @@ impl Storage {
         Ok(())
     }
 
-    /// Record a failed try: queue the unit again after `backoff_seconds`, or
-    /// mark it failed once it has had `max_attempts` tries.
     /// Record a failed try: queue the unit again after `backoff_seconds`, or
     /// mark it failed once it has had `max_attempts` tries. Returns whether it
     /// finally failed.
