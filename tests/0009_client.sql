@@ -14,8 +14,10 @@ CREATE FUNCTION pg_temp.sha(seed text) RETURNS bytea
 AS $$ SELECT decode(md5($1) || md5($1), 'hex') $$;
 
 -- Run a statement that must be refused, and pin the SQLSTATE and the constraint
--- that refused it. An empty constraint name is how a trigger's own RAISE
--- reports itself when it names no constraint.
+-- that refused it. An empty constraint name is how a NOT NULL violation (23502)
+-- and a GENERATED ALWAYS identity violation (428C9) report themselves; every
+-- trigger here names its rule in its RAISE, so a trigger's refusal pins the
+-- rule name.
 CREATE FUNCTION pg_temp.refused(
   stmt text,
   expected_sqlstate text,
