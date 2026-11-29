@@ -156,14 +156,21 @@ It:
 3. applies every migration with `sqlx migrate run`, using sqlx-cli 0.9.x from nix, pinned by `flake.lock`;
 4. runs `sqlx migrate run` a second time, and fails if `_sqlx_migrations` changed;
 5. runs every `tests/*.sql` file through `psql` with `ON_ERROR_STOP=on`;
-6. exits non-zero on the first failure, and removes the container in every case.
+6. runs the upgrade run, below, in a second database of the same container;
+7. exits non-zero on the first failure, and removes the container in every case.
 
-It needs `nix` with flakes, and rootless Docker (or Podman behind a `docker` shim). The first run pulls the image. `POSTGRES_IMAGE` overrides the image, and `RUNWAY_MIGRATIONS` / `RUNWAY_TESTS` the directories.
+**The upgrade run** proves that the migrations upgrade the database that is deployed in place (ADR 0005). In a second database, `runway_upgrade`, it applies migrations up to and including the deployed 0007 (`sqlx migrate run --target-version 7`), loads the catalogue fixture `tests/upgrade/fixture.sql`: two Sources, Designers and Collections with Source Links, refs and URLs, a merged Designer and a merged Collection, Cities, Image Collections with and without checks, listed and unlisted Images, stored objects with full and thumbnail Renditions that two Images share, queued, running, done and failed units in all three queues, and listing walks. It then fingerprints every table, applies the remaining migrations, and fails if a fingerprint changed, so no row the deployed Worker wrote may change or disappear. It runs the deployed Worker's own writes from `scripts/upgrade/worker-writes.sql` against the upgraded schema: the Image upsert under the deferred position constraint, the claim and completion of an Image download, and the enqueue that stops at `ON CONFLICT … DO NOTHING`. Finally it runs every `tests/upgrade/*.sql` file except the fixture, in name order, where later migrations show their new tables work on this catalogue.
+
+Both databases fail the harness if a migration left an index with `pg_index.indisvalid = false`, which an interrupted `CREATE INDEX CONCURRENTLY` does (research in issue #55). The upgrade fixture is loaded once and its keys are fixed: a change to it changes the `tests/upgrade/*.sql` files that read it.
+
+It needs `nix` with flakes, and rootless Docker (or Podman behind a `docker` shim). The first run pulls the image. `POSTGRES_IMAGE` overrides the image, `RUNWAY_MIGRATIONS` the migration directory, `RUNWAY_TESTS` the test directory (so `tests/upgrade/fixture.sql` and the `tests/upgrade/*.sql` files follow it), `RUNWAY_UPGRADE` the upgrade helper SQL in `scripts/upgrade` (`table-fingerprint.sql` and `worker-writes.sql`), and `RUNWAY_DEPLOYED_VERSION` the version the upgrade run starts from (0007).
 
 `nix run .` tests the tree that git tracks, so `git add` a new file before running it. To run it without nix, put `sqlx` 0.9.x on `PATH` and run `./scripts/schema-test.sh`, which reads the working tree.
 
 ## Adding a test
 
 Each migration `<NNNN>_<name>.sql` gets its own `tests/<NNNN>_<name>.sql`; the harness runs every `tests/*.sql` in name order, in one `psql` session each. A test file runs in a transaction that it rolls back, so files do not see each other's rows.
+
+A migration that changes the schema the deployed Worker runs against also gets a `tests/upgrade/<NNNN>_<name>.sql`, which the upgrade run executes against the upgraded fixture, so it shows the new tables work on the catalogue that is already there. `tests/upgrade/fixture.sql` is the fixture itself, not a test, and the `tests/*.sql` glob does not reach into `tests/upgrade/`.
 
 Assertions are `DO` blocks that raise unless the schema does what the migration's header claims. Test query results, and constraint failures: name the SQLSTATE (`unique_violation`, `check_violation`, …) and the constraint that must raise it, never the text of the DDL. `tests/0001_source.sql` is the model.
