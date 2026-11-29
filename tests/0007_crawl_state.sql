@@ -567,6 +567,9 @@ SELECT pg_temp.refused(
 -- Workspace's Postgres volume writes slowly, and one million logged rows would
 -- spend minutes in WAL. ALTER TABLE is transactional, the rows, indexes and
 -- plan are the ones the logged table has, and ROLLBACK restores the table.
+-- 0023's audit target references listing_page_work, so it is made unlogged too
+-- for this transaction; ROLLBACK restores both.
+ALTER TABLE admin_action_listing_page_work SET UNLOGGED;
 ALTER TABLE listing_page_work SET UNLOGGED;
 
 INSERT INTO listing_page_work (source_id, url, order_key)
