@@ -211,8 +211,8 @@ BEGIN
 END
 $$;
 
--- The seven catalogue kinds are enum values now, so 0023 adds none, but until
--- 0023 replaces admin_action_shape the check refuses them.
+-- The seven catalogue kinds are enum values now, and 0023 gives them shapes;
+-- without their targets the check still refuses them.
 DO $$
 DECLARE
   k admin_action_kind;
