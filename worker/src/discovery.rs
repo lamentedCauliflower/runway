@@ -7,6 +7,7 @@ use runway_storage::Storage;
 use tokio::task::JoinSet;
 
 use crate::order::CrawlOrder;
+use crate::progress::Progress;
 use crate::retry::Retry;
 use crate::shutdown::{POLL, Shutdown};
 use crate::source::Source;
@@ -24,6 +25,7 @@ pub async fn discover<S: Source + Clone + Send + Sync + 'static>(
     retry: Retry,
     shutdown: Shutdown,
     concurrency: u32,
+    progress: Progress,
 ) -> Result<usize> {
     if shutdown.requested() {
         return Ok(0);
@@ -61,6 +63,7 @@ pub async fn discover<S: Source + Clone + Send + Sync + 'static>(
             lease_seconds,
             retry.clone(),
             shutdown.clone(),
+            progress.clone(),
         ));
     }
     let mut discovered = 0;
@@ -72,6 +75,7 @@ pub async fn discover<S: Source + Clone + Send + Sync + 'static>(
     Ok(discovered)
 }
 
+#[allow(clippy::too_many_arguments)] // the crawl's settings, as `discover` takes them
 async fn discover_pages<S: Source>(
     source: S,
     storage: Storage,
@@ -80,6 +84,7 @@ async fn discover_pages<S: Source>(
     lease_seconds: f64,
     retry: Retry,
     mut shutdown: Shutdown,
+    progress: Progress,
 ) -> Result<usize> {
     let mut discovered = 0;
     loop {
@@ -118,7 +123,7 @@ async fn discover_pages<S: Source>(
                     error = format!("{err:#}"),
                     "listing page failed"
                 );
-                storage
+                let failed = storage
                     .fail_listing_page(
                         page.id,
                         &format!("{err:#}"),
@@ -126,6 +131,7 @@ async fn discover_pages<S: Source>(
                         retry.delay(page.attempts).as_secs_f64(),
                     )
                     .await?;
+                progress.listing_page_failed(failed);
             }
         }
     }
@@ -178,6 +184,11 @@ async fn record_completed_walks<S: Source>(
             .any(|url| source.listing_of(url) == Some(*listing));
         if !waiting {
             storage.record_listing_walk(source_id, listing).await?;
+            tracing::info!(
+                step = "discovery",
+                listing = *listing,
+                "listing walk completed"
+            );
         }
     }
     Ok(())

@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO rendition (image_id, kind, sha256)\n             VALUES ($1, $2::text::rendition_kind, $3::bytea::sha256_digest)\n             ON CONFLICT (image_id, kind) DO UPDATE\n                SET sha256 = EXCLUDED.sha256\n             RETURNING (xmax = 0) AS \"created!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "created!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "f237e9ae06a9f8e602ba4f8e0d3af87daa97bff567f1a2257b45f3b18eec0db8"
+}

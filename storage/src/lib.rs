@@ -208,6 +208,39 @@ pub struct ImageDownloadWork {
     pub source_url: String,
     /// Tries so far, this one included.
     pub attempts: i32,
+    /// Whether the claim took a queued unit, rather than reclaiming one whose
+    /// lease had expired.
+    pub was_queued: bool,
+}
+
+/// The counts a progress line reads directly: the catalogue's Image
+/// Collections, and the pending listing and Fetch queues. Those queues stay
+/// small enough to count through their partial indexes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressCounts {
+    pub image_collections_discovered: i64,
+    pub image_collections_fetched: i64,
+    pub listing_pages_queued: i64,
+    pub image_collection_fetches_queued: i64,
+}
+
+/// The counts too large to repeat at full scale. The Worker reads them once at
+/// startup and keeps a running figure from then on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogueCounts {
+    pub images_stored: i64,
+    pub listing_pages_failed: i64,
+    pub image_collection_fetches_failed: i64,
+    pub image_downloads_queued: i64,
+    pub image_downloads_failed: i64,
+}
+
+/// What storing a Rendition did: the bytes it added to the catalogue, and
+/// whether the Rendition itself is new.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoredRendition {
+    pub added_bytes: i64,
+    pub created: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -607,15 +640,16 @@ impl Storage {
     }
 
     /// Record a failed try: queue the unit again after `backoff_seconds`, or
-    /// mark it failed once it has had `max_attempts` tries.
+    /// mark it failed once it has had `max_attempts` tries. Returns whether it
+    /// finally failed.
     pub async fn fail_listing_page(
         &self,
         id: i64,
         error: &str,
         max_attempts: i32,
         backoff_seconds: f64,
-    ) -> Result<()> {
-        sqlx::query!(
+    ) -> Result<bool> {
+        let failed = sqlx::query_scalar!(
             "UPDATE listing_page_work
                 SET state = CASE WHEN attempts >= $3 THEN 'failed'::work_state
                                  ELSE 'queued'::work_state END,
@@ -623,16 +657,17 @@ impl Storage {
                     not_before = CASE WHEN attempts >= $3 THEN not_before
                                       ELSE now() + make_interval(secs => $4) END,
                     claimed_at = NULL, lease_expires_at = NULL
-              WHERE id = $1",
+              WHERE id = $1
+            RETURNING state = 'failed' AS \"failed!\"",
             id,
             error,
             max_attempts,
             backoff_seconds
         )
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .with_context(|| format!("failing listing page work {id}"))?;
-        Ok(())
+        Ok(failed)
     }
 
     /// Return a claimed listing page to its queue for a clean stop. The
@@ -827,15 +862,16 @@ impl Storage {
     }
 
     /// Record a failed try: queue the unit again after `backoff_seconds`, or
-    /// mark it failed once it has had `max_attempts` tries.
+    /// mark it failed once it has had `max_attempts` tries. Returns whether it
+    /// finally failed.
     pub async fn fail_image_collection_fetch(
         &self,
         id: i64,
         error: &str,
         max_attempts: i32,
         backoff_seconds: f64,
-    ) -> Result<()> {
-        sqlx::query!(
+    ) -> Result<bool> {
+        let failed = sqlx::query_scalar!(
             "UPDATE image_collection_fetch_work
                 SET state = CASE WHEN attempts >= $3 THEN 'failed'::work_state
                                  ELSE 'queued'::work_state END,
@@ -843,16 +879,17 @@ impl Storage {
                     not_before = CASE WHEN attempts >= $3 THEN not_before
                                       ELSE now() + make_interval(secs => $4) END,
                     claimed_at = NULL, lease_expires_at = NULL
-              WHERE id = $1",
+              WHERE id = $1
+            RETURNING state = 'failed' AS \"failed!\"",
             id,
             error,
             max_attempts,
             backoff_seconds
         )
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .with_context(|| format!("failing Image Collection Fetch work {id}"))?;
-        Ok(())
+        Ok(failed)
     }
 
     /// Return a claimed Fetch to its queue for a clean stop, giving its
@@ -886,7 +923,8 @@ impl Storage {
 
     /// Apply one page of Images: upsert them in order, keep the ones the
     /// Source dropped as unlisted, record the check, and queue downloads under
-    /// their Image Collection's Crawl Order key.
+    /// their Image Collection's Crawl Order key. Returns how many downloads it
+    /// newly enqueued.
     pub async fn apply_image_collection_images(
         &self,
         source_id: i16,
@@ -894,7 +932,7 @@ impl Storage {
         reported_count: i32,
         order_key: i64,
         images: &[ImageDescriptor],
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let mut tx = self
             .pool
             .begin()
@@ -936,7 +974,7 @@ impl Storage {
             tx.commit()
                 .await
                 .context("committing an unchanged Image Collection check")?;
-            return Ok(());
+            return Ok(0);
         }
 
         // A reordered show moves positions past each other before it settles.
@@ -1005,7 +1043,7 @@ impl Storage {
         .await
         .with_context(|| format!("unlisting dropped Images of {image_collection_ref}"))?;
 
-        sqlx::query!(
+        let enqueued = sqlx::query!(
             "INSERT INTO image_download_work (source_id, image_ref, order_key)
              SELECT i.source_id, i.ref, $3
                FROM image i
@@ -1024,11 +1062,13 @@ impl Storage {
         )
         .execute(&mut *tx)
         .await
-        .with_context(|| format!("enqueuing the downloads of {image_collection_ref}"))?;
+        .with_context(|| format!("enqueuing the downloads of {image_collection_ref}"))?
+        .rows_affected() as usize;
 
         tx.commit()
             .await
-            .context("committing an Image Collection apply")
+            .context("committing an Image Collection apply")?;
+        Ok(enqueued)
     }
 
     /// Claim one pending Image download under a lease, if there is one.
@@ -1045,7 +1085,7 @@ impl Storage {
         let claimed = sqlx::query!(
             r#"
             WITH claimed AS (
-                SELECT w.id
+                SELECT w.id, w.state
                   FROM image_download_work w
                   JOIN image i
                     ON i.source_id = w.source_id AND i.ref = w.image_ref
@@ -1067,7 +1107,8 @@ impl Storage {
               FROM claimed
              WHERE w.id = claimed.id
             RETURNING w.id, w.image_ref::text AS "source_ref!",
-                      w.attempts::integer AS "attempts!"
+                      w.attempts::integer AS "attempts!",
+                      claimed.state = 'queued' AS "was_queued!"
             "#,
             source_id,
             lease_seconds
@@ -1095,6 +1136,7 @@ impl Storage {
             source_ref: claimed.source_ref,
             source_url: image.url,
             attempts: claimed.attempts,
+            was_queued: claimed.was_queued,
         }))
     }
 
@@ -1112,15 +1154,16 @@ impl Storage {
     }
 
     /// Record a failed try: queue the unit again after `backoff_seconds`, or
-    /// mark it failed once it has had `max_attempts` tries.
+    /// mark it failed once it has had `max_attempts` tries. Returns whether the
+    /// unit finally failed.
     pub async fn fail_image_download(
         &self,
         id: i64,
         error: &str,
         max_attempts: i32,
         backoff_seconds: f64,
-    ) -> Result<()> {
-        sqlx::query!(
+    ) -> Result<bool> {
+        let failed = sqlx::query_scalar!(
             "UPDATE image_download_work
                 SET state = CASE WHEN attempts >= $3 THEN 'failed'::work_state
                                  ELSE 'queued'::work_state END,
@@ -1128,16 +1171,17 @@ impl Storage {
                     not_before = CASE WHEN attempts >= $3 THEN not_before
                                       ELSE now() + make_interval(secs => $4) END,
                     claimed_at = NULL, lease_expires_at = NULL
-              WHERE id = $1",
+              WHERE id = $1
+            RETURNING state = 'failed' AS \"failed!\"",
             id,
             error,
             max_attempts,
             backoff_seconds
         )
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .with_context(|| format!("failing Image download work {id}"))?;
-        Ok(())
+        Ok(failed)
     }
 
     /// Return a claimed Image download to its queue for a clean stop, giving
@@ -1221,8 +1265,9 @@ impl Storage {
     /// Store a Rendition's bytes once under their sha256, then record the
     /// stored object and the Rendition in one transaction.
     ///
-    /// Returns what this adds to the bytes stored: the object's size when it
-    /// is new, and zero when the object was already there.
+    /// Returns the bytes it added to the catalogue, and whether the Rendition
+    /// itself is new (an Image may be downloaded again after its thumbnail
+    /// failed, keeping its full Rendition).
     pub async fn store_rendition(
         &self,
         image_id: i64,
@@ -1231,7 +1276,7 @@ impl Storage {
         width: i32,
         height: i32,
         content_type: &str,
-    ) -> Result<i64> {
+    ) -> Result<StoredRendition> {
         if bytes.is_empty() {
             bail!("cannot store an empty {kind:?} Rendition");
         }
@@ -1285,22 +1330,28 @@ impl Storage {
             1 => bytes.len() as i64,
             _ => 0,
         };
-        sqlx::query!(
+        // An inserted row has xmax = 0; a row updated through ON CONFLICT has
+        // the current transaction's id there instead.
+        let created = sqlx::query_scalar!(
             "INSERT INTO rendition (image_id, kind, sha256)
              VALUES ($1, $2::text::rendition_kind, $3::bytea::sha256_digest)
              ON CONFLICT (image_id, kind) DO UPDATE
-                SET sha256 = EXCLUDED.sha256",
+                SET sha256 = EXCLUDED.sha256
+             RETURNING (xmax = 0) AS \"created!\"",
             image_id,
             kind.as_str(),
             &sha256[..]
         )
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .with_context(|| format!("recording Image {image_id}'s {kind:?} Rendition"))?;
         tx.commit()
             .await
             .context("committing a Rendition transaction")?;
-        Ok(added)
+        Ok(StoredRendition {
+            added_bytes: added,
+            created,
+        })
     }
 
     /// One Image's Renditions, full before thumbnail.
@@ -1353,6 +1404,76 @@ impl Storage {
         .fetch_one(&self.pool)
         .await
         .context("reading the bytes stored")
+    }
+
+    /// The progress counts whose tables stay small enough to read every time.
+    pub async fn progress_counts(&self, source_id: i16) -> Result<ProgressCounts> {
+        let row = sqlx::query!(
+            r#"
+            SELECT
+                (SELECT count(*) FROM image_collection
+                  WHERE source_id = $1::smallint) AS "image_collections_discovered!",
+                (SELECT count(*) FROM image_collection_check k
+                   JOIN image_collection ic ON ic.id = k.image_collection_id
+                  WHERE ic.source_id = $1::smallint) AS "image_collections_fetched!",
+                (SELECT count(*) FILTER (WHERE state = 'queued')
+                   FROM listing_page_work
+                  WHERE source_id = $1::smallint
+                    AND state IN ('queued', 'running')) AS "listing_pages_queued!",
+                (SELECT count(*) FILTER (WHERE state = 'queued')
+                   FROM image_collection_fetch_work
+                  WHERE source_id = $1::smallint
+                    AND state IN ('queued', 'running'))
+                    AS "image_collection_fetches_queued!"
+            "#,
+            source_id
+        )
+        .fetch_one(&self.pool)
+        .await
+        .context("reading the progress counts")?;
+        Ok(ProgressCounts {
+            image_collections_discovered: row.image_collections_discovered,
+            image_collections_fetched: row.image_collections_fetched,
+            listing_pages_queued: row.listing_pages_queued,
+            image_collection_fetches_queued: row.image_collection_fetches_queued,
+        })
+    }
+
+    /// The progress counts too large to repeat: the Images with a full
+    /// Rendition, and every queue's failed units and Image downloads. The
+    /// Worker seeds its running figures from these once at startup.
+    pub async fn catalogue_counts(&self, source_id: i16) -> Result<CatalogueCounts> {
+        let row = sqlx::query!(
+            r#"
+            SELECT
+                (SELECT count(*) FROM image i
+                   JOIN rendition r ON r.image_id = i.id AND r.kind = 'full'
+                  WHERE i.source_id = $1::smallint) AS "images_stored!",
+                (SELECT count(*) FROM listing_page_work
+                  WHERE source_id = $1::smallint AND state = 'failed')
+                    AS "listing_pages_failed!",
+                (SELECT count(*) FROM image_collection_fetch_work
+                  WHERE source_id = $1::smallint AND state = 'failed')
+                    AS "image_collection_fetches_failed!",
+                (SELECT count(*) FROM image_download_work
+                  WHERE source_id = $1::smallint AND state = 'queued')
+                    AS "image_downloads_queued!",
+                (SELECT count(*) FROM image_download_work
+                  WHERE source_id = $1::smallint AND state = 'failed')
+                    AS "image_downloads_failed!"
+            "#,
+            source_id
+        )
+        .fetch_one(&self.pool)
+        .await
+        .context("reading the catalogue counts")?;
+        Ok(CatalogueCounts {
+            images_stored: row.images_stored,
+            listing_pages_failed: row.listing_pages_failed,
+            image_collection_fetches_failed: row.image_collection_fetches_failed,
+            image_downloads_queued: row.image_downloads_queued,
+            image_downloads_failed: row.image_downloads_failed,
+        })
     }
 
     /// One Image Collection's Images in position order.

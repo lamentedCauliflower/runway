@@ -12,6 +12,7 @@ mod fetch;
 mod firstview;
 mod order;
 mod politeness;
+mod progress;
 mod retry;
 mod shutdown;
 mod source;
@@ -50,6 +51,7 @@ async fn run() -> Result<()> {
         cap: duration("RUNWAY_BACKOFF_CAP", "5m")?,
     };
     let concurrency = count("RUNWAY_CONCURRENCY", 8)?;
+    let progress_interval = duration("RUNWAY_PROGRESS_INTERVAL", "60s")?;
     let user_agent = or_default("RUNWAY_USER_AGENT", firstview::USER_AGENT);
     let request_timeout = duration("RUNWAY_REQUEST_TIMEOUT", "30s")?;
     tracing::info!(
@@ -81,11 +83,12 @@ async fn run() -> Result<()> {
         shutdown.pause(shutdown::POLL).await;
     };
 
+    let politeness = Politeness::new(concurrency, retry.clone());
     let source = FirstView::new(
         &or_default("RUNWAY_FIRSTVIEW_BASE_URL", "https://www.firstview.com"),
         &user_agent,
         request_timeout,
-        Politeness::new(concurrency, retry.clone()),
+        politeness.clone(),
     );
 
     tracing::info!(
@@ -100,6 +103,16 @@ async fn run() -> Result<()> {
         source_id,
         "Source registered"
     );
+
+    let (progress, reporter) = progress::Progress::start(
+        storage.clone(),
+        source_id,
+        source.name(),
+        politeness,
+        budget,
+        progress_interval,
+    )
+    .await?;
 
     let lease_seconds = lease.as_secs_f64();
     let mut first = true;
@@ -127,6 +140,7 @@ async fn run() -> Result<()> {
             retry.clone(),
             shutdown.clone(),
             concurrency,
+            progress.clone(),
         )
         .await?;
         tracing::info!(
@@ -135,7 +149,7 @@ async fn run() -> Result<()> {
             "walked the Source's listings"
         );
         if shutdown.requested() {
-            return Ok(());
+            break;
         }
 
         let fetched = fetch::fetch(
@@ -148,10 +162,11 @@ async fn run() -> Result<()> {
             recheck_age,
             shutdown.clone(),
             concurrency,
+            progress.clone(),
         )
         .await?;
         if shutdown.requested() {
-            return Ok(());
+            break;
         }
 
         let downloaded = download::download(
@@ -161,7 +176,7 @@ async fn run() -> Result<()> {
             lease_seconds,
             retry.clone(),
             shutdown.clone(),
-            budget,
+            progress.clone(),
             concurrency,
         )
         .await?;
@@ -178,9 +193,12 @@ async fn run() -> Result<()> {
         }
         shutdown.pause(refresh_interval).await;
         if shutdown.requested() {
-            return Ok(());
+            break;
         }
     }
+
+    reporter.finish().await?;
+    Ok(())
 }
 
 /// Connect, apply the migrations and ensure the bucket, which all need the

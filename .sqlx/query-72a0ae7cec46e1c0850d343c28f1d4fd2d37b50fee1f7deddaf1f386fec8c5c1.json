@@ -1,0 +1,51 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT\n                (SELECT count(*) FROM image i\n                   JOIN rendition r ON r.image_id = i.id AND r.kind = 'full'\n                  WHERE i.source_id = $1::smallint) AS \"images_stored!\",\n                (SELECT count(*) FROM listing_page_work\n                  WHERE source_id = $1::smallint AND state = 'failed')\n                    AS \"listing_pages_failed!\",\n                (SELECT count(*) FROM image_collection_fetch_work\n                  WHERE source_id = $1::smallint AND state = 'failed')\n                    AS \"image_collection_fetches_failed!\",\n                (SELECT count(*) FROM image_download_work\n                  WHERE source_id = $1::smallint AND state = 'queued')\n                    AS \"image_downloads_queued!\",\n                (SELECT count(*) FROM image_download_work\n                  WHERE source_id = $1::smallint AND state = 'failed')\n                    AS \"image_downloads_failed!\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "images_stored!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "listing_pages_failed!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "image_collection_fetches_failed!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "image_downloads_queued!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "image_downloads_failed!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int2"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "72a0ae7cec46e1c0850d343c28f1d4fd2d37b50fee1f7deddaf1f386fec8c5c1"
+}

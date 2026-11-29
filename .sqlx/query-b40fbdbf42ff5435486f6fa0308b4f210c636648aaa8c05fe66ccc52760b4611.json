@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE image_download_work\n                SET state = CASE WHEN attempts >= $3 THEN 'failed'::work_state\n                                 ELSE 'queued'::work_state END,\n                    last_error = $2::text::error_text,\n                    not_before = CASE WHEN attempts >= $3 THEN not_before\n                                      ELSE now() + make_interval(secs => $4) END,\n                    claimed_at = NULL, lease_expires_at = NULL\n              WHERE id = $1\n            RETURNING state = 'failed' AS \"failed!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "failed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Int4",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b40fbdbf42ff5435486f6fa0308b4f210c636648aaa8c05fe66ccc52760b4611"
+}

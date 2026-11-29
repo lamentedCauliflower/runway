@@ -7,6 +7,7 @@ use runway_storage::Storage;
 use tokio::task::JoinSet;
 
 use crate::order::CrawlOrder;
+use crate::progress::Progress;
 use crate::retry::Retry;
 use crate::shutdown::{POLL, Shutdown};
 use crate::source::Source;
@@ -23,6 +24,7 @@ pub async fn fetch<S: Source + Clone + Send + Sync + 'static>(
     recheck_age: Duration,
     shutdown: Shutdown,
     concurrency: u32,
+    progress: Progress,
 ) -> Result<usize> {
     if shutdown.requested() {
         return Ok(0);
@@ -70,6 +72,7 @@ pub async fn fetch<S: Source + Clone + Send + Sync + 'static>(
             lease_seconds,
             retry.clone(),
             shutdown.clone(),
+            progress.clone(),
         ));
     }
     let mut fetched = 0;
@@ -86,6 +89,7 @@ async fn fetch_collections<S: Source>(
     lease_seconds: f64,
     retry: Retry,
     mut shutdown: Shutdown,
+    progress: Progress,
 ) -> Result<usize> {
     let mut fetched = 0;
     loop {
@@ -112,6 +116,7 @@ async fn fetch_collections<S: Source>(
                 &work.source_url,
                 &work.source_ref,
                 work.order_key,
+                &progress,
             ))
             .await
         {
@@ -129,7 +134,7 @@ async fn fetch_collections<S: Source>(
                     error = format!("{err:#}"),
                     "Image Collection Fetch failed"
                 );
-                storage
+                let failed = storage
                     .fail_image_collection_fetch(
                         work.id,
                         &format!("{err:#}"),
@@ -137,6 +142,7 @@ async fn fetch_collections<S: Source>(
                         retry.delay(work.attempts).as_secs_f64(),
                     )
                     .await?;
+                progress.fetch_failed(failed);
             }
         }
     }
@@ -150,11 +156,12 @@ async fn fetch_one<S: Source>(
     image_collection_url: &str,
     image_collection_ref: &str,
     order_key: i64,
+    progress: &Progress,
 ) -> Result<()> {
     let url = source.image_collection_page_url(image_collection_url);
     let body = source.fetch(&url).await?;
     let page = source.parse_image_collection(&url, &body)?;
-    storage
+    let enqueued = storage
         .apply_image_collection_images(
             source_id,
             image_collection_ref,
@@ -162,5 +169,7 @@ async fn fetch_one<S: Source>(
             order_key,
             &page.images,
         )
-        .await
+        .await?;
+    progress.downloads_enqueued(enqueued);
+    Ok(())
 }
