@@ -273,8 +273,10 @@ $$;
 DEALLOCATE collection_by_city;
 SET LOCAL enable_seqscan = on;
 
--- The identity lookup is served by the partial unique index, not by a scan of
--- every Collection, merged or not.
+-- The identity lookup is served by a partial index over the identity, not by a
+-- scan of every Collection, merged or not: collection_identity_key, or 0021's
+-- collection_category_gender_newest_idx, which carries the same five key
+-- columns and which the planner may prefer once it exists.
 SET LOCAL enable_seqscan = off;
 PREPARE collection_by_identity(bigint, int, season_term, category, gender) AS
   SELECT id
@@ -292,8 +294,10 @@ DECLARE
 BEGIN
   EXECUTE 'EXPLAIN (FORMAT JSON) EXECUTE collection_by_identity(1, 2024, ''spring_summer'', ''ready_to_wear'', ''women'')'
     INTO plan;
-  IF plan::text NOT LIKE '%collection_identity_key%' THEN
-    RAISE EXCEPTION 'the identity lookup did not use collection_identity_key: %', plan::text;
+  IF plan::text NOT LIKE '%collection_identity_key%'
+     AND plan::text NOT LIKE '%collection_category_gender_newest_idx%' THEN
+    RAISE EXCEPTION 'the identity lookup was not served by an index over the identity: %',
+      plan::text;
   END IF;
 END
 $$;

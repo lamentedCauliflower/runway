@@ -1,0 +1,136 @@
+-- Migration 0021: browsing Collections newest Season first, with filters.
+--
+-- The Catalogue API lists Collections newest Season first, and filters that
+-- list by Season, Category, Gender, City and Designer. This migration adds the
+-- two indexes those lists scan in order; it adds no table, so it has no new
+-- domains, candidate keys or join dependencies to state, and it enforces no
+-- new rule.
+--
+-- The tables it indexes are 0003's `collection` and `collection_city`, whose
+-- domains, candidate keys and join dependencies are stated in 0003 and stay as
+-- they are. `collection` has {id} PRIMARY KEY (collection_pkey) and, among the
+-- rows where merged_into_id IS NULL, the identity
+-- {designer_id, season_year, season_term, category, gender} as
+-- collection_identity_key; `collection_city` has {collection_id} PRIMARY KEY
+-- (collection_city_pkey). Both indexes below are partial on
+-- `merged_into_id IS NULL`, which is the rule the lists already read: a
+-- Collection merged into another is not listed, only reached through
+-- merged_into_id, and its identity is then free for a new row. So the lists
+-- below state that rule in exactly the terms collection_identity_key does, and
+-- no key or JD changes.
+--
+-- Newest-first order. A Season is {season_year, season_term}, and 0003 declares
+-- season_term so that its order is chronological within a year (year_only,
+-- cruise, spring_summer, prefall, fall_winter). Newest first is therefore
+--   ORDER BY season_year DESC, season_term DESC, id DESC
+-- within a Season's year and term, and {id} breaks ties, so the order is a key
+-- over the unmerged Collections and keyset pagination is exact: page N+1 reads
+-- with `(season_year, season_term, id) < (last row's season_year, season_term,
+-- id)`, and neither a row is repeated nor one is skipped.
+--
+-- The lists, each with its keyset condition ($1, $2, $3 are the last row of the
+-- previous page, $4 the page size):
+--
+--   Unfiltered
+--     SELECT id FROM collection
+--      WHERE merged_into_id IS NULL
+--        AND (season_year, season_term, id) < ($1, $2, $3)
+--      ORDER BY season_year DESC, season_term DESC, id DESC
+--      LIMIT $4;
+--
+--   Season, the year alone
+--     SELECT id FROM collection
+--      WHERE merged_into_id IS NULL
+--        AND season_year = $1
+--        AND (season_year, season_term, id) < ($1, $2, $3)
+--      ORDER BY season_year DESC, season_term DESC, id DESC
+--      LIMIT $4;
+--
+--   Season, the year and the term
+--     SELECT id FROM collection
+--      WHERE merged_into_id IS NULL
+--        AND season_year = $1 AND season_term = $2
+--        AND (season_year, season_term, id) < ($1, $2, $3)
+--      ORDER BY season_year DESC, season_term DESC, id DESC
+--      LIMIT $4;
+--
+--   Category, and Category with Gender ($1 the category, $2 the gender when it
+--   is named, then the cursor)
+--     SELECT id FROM collection
+--      WHERE merged_into_id IS NULL
+--        AND category = $1 [AND gender = $2]
+--        AND (season_year, season_term, id) < ($3, $4, $5)
+--      ORDER BY season_year DESC, season_term DESC, id DESC
+--      LIMIT $6;
+--
+--   Gender alone: as Category, with gender = $1 and no category.
+--
+--   City
+--     SELECT c.id
+--       FROM collection c
+--       JOIN collection_city cc ON cc.collection_id = c.id
+--      WHERE c.merged_into_id IS NULL
+--        AND cc.city_id = $1
+--        AND (c.season_year, c.season_term, c.id) < ($2, $3, $4)
+--      ORDER BY c.season_year DESC, c.season_term DESC, c.id DESC
+--      LIMIT $5;
+--
+--   A Designer's Collections
+--     SELECT id FROM collection
+--      WHERE merged_into_id IS NULL
+--        AND designer_id = $1
+--        AND (season_year, season_term, id) < ($2, $3, $4)
+--      ORDER BY season_year DESC, season_term DESC, id DESC
+--      LIMIT $5;
+--
+-- What serves them:
+--
+--   collection_newest_idx (season_year DESC, season_term DESC, id DESC) WHERE
+--   merged_into_id IS NULL is the unfiltered list itself, and the Season
+--   filter's index prefix: `season_year = $1` and `season_term = $2` are its
+--   leading columns, so both Seasons forms scan only that Season, and the
+--   keyset condition stays an index condition. Both are index-only scans in
+--   list order with no Sort.
+--
+--   collection_category_gender_newest_idx (category, gender, season_year DESC,
+--   season_term DESC, id DESC) WHERE merged_into_id IS NULL serves Category and
+--   Category with Gender with the Season order as the rest of the key, so the
+--   keyset condition is again an index condition and the rows come back in
+--   list order with no Sort. Gender alone is served by the same index through
+--   PostgreSQL 18's B-tree skip scan, which jumps over the category values it
+--   does not need (research: issue #55, comment 1317, §6). A filter on Category
+--   alone or on Gender alone need not preserve the list order in the index, so
+--   that list sorts the rows its index returns, and the planner may instead
+--   walk collection_newest_idx in list order and filter those rows, which needs
+--   no sort at all; either way an index serves the filter. Only the unfiltered
+--   list, the Season lists and Category with Gender return in list order with
+--   no Sort, and a Designer's list sorts nothing but the id tie-break of each
+--   Season (below).
+--
+--   Already served, so this migration adds nothing for them, and the tests
+--   check they still are: a Designer's Collections, newest first, by a backward
+--   scan of collection_identity_key (designer_id, season_year, season_term,
+--   category, gender) WHERE merged_into_id IS NULL, whose designer_id is fixed
+--   by equality and whose next two keys are the Season in list order. The index
+--   has no id to break a tie inside one Season with, so the list needs an
+--   incremental sort of each Season's few rows by id -- a Sort node only for
+--   that tie-break, never a sort of the whole list, and a cheaper plan than the
+--   sort of everything an unordered scan would need. For the City filter,
+--   collection_city_city_id_idx on collection_city (city_id) finds a City's
+--   Collections; a City with many of them is read in list order instead, with
+--   the link looked up per row, and the rows are then sorted into Season order,
+--   which 0021's tests show.
+--
+-- Both indexes are built with a plain CREATE INDEX inside this migration's
+-- transaction, not with CREATE INDEX CONCURRENTLY: `collection` holds tens of
+-- thousands of rows, so the build blocks Discovery's Collection writes for well
+-- under a second, and a transactional migration cannot leave an INVALID index
+-- behind (ADR 0005, research §1).
+
+CREATE INDEX collection_newest_idx
+  ON collection (season_year DESC, season_term DESC, id DESC)
+  WHERE merged_into_id IS NULL;
+
+CREATE INDEX collection_category_gender_newest_idx
+  ON collection (category, gender, season_year DESC, season_term DESC, id DESC)
+  WHERE merged_into_id IS NULL;
