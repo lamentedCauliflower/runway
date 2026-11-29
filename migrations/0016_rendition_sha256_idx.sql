@@ -1,0 +1,36 @@
+-- no-transaction
+-- Migration 0016: the index that finds every Rendition of one stored object.
+--
+-- The Catalogue API serves a stored object's bytes at a URL derived from its
+-- sha256 (ADR 0007, docs/adr/0007-renditions-served-at-sha256-urls.md), and it
+-- refuses them as soon as no visible Image uses the object. Finding the Images
+-- that use one object is a lookup by sha256:
+--
+--   SELECT image_id FROM rendition WHERE sha256 = $1;
+--
+-- which rendition_sha256_idx on rendition (sha256) serves as an index scan, one
+-- lookup whatever the size of the catalogue, instead of a scan of every
+-- Rendition. 0017's stored_object_visible reads the same index and then asks
+-- 0012's image_visible about each Image it finds.
+--
+-- The index is not unique: identical bytes are stored once, and many Images'
+-- Renditions may name that one stored object, so one sha256 has many
+-- Renditions. rendition's domains, candidate keys and join dependencies are
+-- stated in 0006 and stay as they are: {image_id, kind} PRIMARY KEY
+-- (rendition_pkey), sha256 referencing stored_object (sha256) and image_id
+-- referencing image (id).
+--
+-- rendition holds about twice as many rows as image, and image holds millions,
+-- so the index is built CONCURRENTLY, which does not lock out the deployed
+-- Worker's writes. sqlx sends a file as one simple query, and two statements in
+-- that message would run in one transaction, which CREATE INDEX CONCURRENTLY
+-- refuses, so this file holds exactly one statement and its first line is
+-- -- no-transaction. The index is plain, never IF NOT EXISTS: a skipped invalid
+-- index would let the migration record success while leaving the lookup to scan
+-- the table. The harness fails on any invalid index.
+--
+-- This migration adds no table, so there are no domains, candidate keys or join
+-- dependencies to state, and it enforces no rule: it only makes a read path
+-- fast.
+
+CREATE INDEX CONCURRENTLY rendition_sha256_idx ON rendition (sha256);
