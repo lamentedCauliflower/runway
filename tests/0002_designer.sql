@@ -126,8 +126,10 @@ BEGIN
 END
 $$;
 
--- The backend's lookup by normalised name is served by the partial unique
--- index, not by a scan of every designer.
+-- The backend's lookup by normalised name is served by an index on the
+-- normalised name, not by a scan of every designer. 0013 adds
+-- designer_name_trgm_idx on the same expression, so the planner may choose
+-- either index.
 SET LOCAL enable_seqscan = off;
 
 PREPARE designer_by_normalised_name(text) AS
@@ -141,8 +143,9 @@ DECLARE
   plan json;
 BEGIN
   EXECUTE 'EXPLAIN (FORMAT JSON) EXECUTE designer_by_normalised_name(''Chanel'')' INTO plan;
-  IF plan::text NOT LIKE '%designer_normalised_name_key%' THEN
-    RAISE EXCEPTION 'the normalised-name lookup did not use designer_normalised_name_key: %', plan::text;
+  IF plan::text NOT LIKE '%designer_normalised_name_key%'
+     AND plan::text NOT LIKE '%designer_name_trgm_idx%' THEN
+    RAISE EXCEPTION 'the normalised-name lookup used no index on the normalised name: %', plan::text;
   END IF;
 END
 $$;
