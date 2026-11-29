@@ -2227,7 +2227,7 @@ async fn a_progress_line_carries_the_budget_only_when_one_is_set() {
 }
 
 #[tokio::test]
-async fn progress_lines_carry_the_queue_counts_and_a_raised_budget_is_logged() {
+async fn progress_lines_carry_the_queue_counts_and_a_restart_below_the_budget_logs_it() {
     let env = fresh_env().await;
     let fake = FakeFirstView::start();
     // One byte is already reached by the first download, so the rest stay
@@ -2286,7 +2286,8 @@ async fn progress_lines_carry_the_queue_counts_and_a_raised_budget_is_logged() {
         );
     }
 
-    // Raising the budget lets the next Worker finish, and it says so.
+    // Raising the budget lets the next Worker finish, and it logs the state it
+    // knows: the stored bytes are below the budget, so the queued downloads run.
     let mut restarted = Worker::start_with_options(
         &env.settings,
         &fake,
@@ -2298,20 +2299,69 @@ async fn progress_lines_carry_the_queue_counts_and_a_raised_budget_is_logged() {
     restarted.until_ready().await;
     let (status, logs, stderr) = restarted.sigterm_and_wait().await;
     assert!(status.success(), "the restart exits 0; stderr: {stderr}");
-    let lifted = logs
+    let below = logs
         .iter()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|value| {
-            value
-                .pointer("/fields/message")
-                .and_then(Value::as_str)
-                .is_some_and(|message| message.contains("budget is lifted"))
-        })
-        .unwrap_or_else(|| panic!("a raised budget is logged as lifted: {logs:?}"));
+        .find(|value| value.pointer("/fields/step").and_then(Value::as_str) == Some("budget"))
+        .unwrap_or_else(|| {
+            panic!("a restart below the budget logs that it runs downloads: {logs:?}")
+        });
     assert_eq!(
-        lifted.pointer("/fields/budget").and_then(Value::as_i64),
+        below.pointer("/fields/budget").and_then(Value::as_i64),
         Some(10_000_000_000),
-        "the lifted line carries the new budget: {lifted}"
+        "the line carries the budget: {below}"
+    );
+    assert_eq!(
+        below
+            .pointer("/fields/stored_bytes")
+            .and_then(Value::as_i64),
+        Some(progress_field(&progress, "stored_bytes")),
+        "the line carries the bytes stored when the Worker started: {below}"
+    );
+}
+
+#[tokio::test]
+async fn a_restart_with_nothing_queued_claims_no_budget_lift() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    // A complete crawl: the download pass ends before the Worker stops, so the
+    // restart has nothing queued to run.
+    crawl_with(&env.settings, &fake).await;
+
+    let mut worker = Worker::start_with_options(
+        &env.settings,
+        &fake,
+        &[("RUNWAY_PROGRESS_INTERVAL", "1s")],
+        None,
+        Some(10_000_000_000),
+    )
+    .await;
+    worker.until_ready().await;
+    let (status, logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "the restart exits 0; stderr: {stderr}");
+
+    let storage = connect_storage(&env.settings).await;
+    let source_id = storage
+        .register_source("firstview")
+        .await
+        .expect("read the firstview Source id");
+    let catalogue = storage
+        .catalogue_counts(source_id)
+        .await
+        .expect("read the catalogue counts");
+    assert_eq!(
+        catalogue.image_downloads_queued, 0,
+        "the finished crawl left no download queued"
+    );
+    assert!(
+        storage.stored_bytes().await.expect("read the bytes stored") > 0,
+        "the finished crawl stored objects, so a budget line would have a value to carry"
+    );
+    assert!(
+        logs.iter()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .all(|value| value.pointer("/fields/step").and_then(Value::as_str) != Some("budget")),
+        "a restart with nothing queued logs no budget line: {logs:?}"
     );
 }
 

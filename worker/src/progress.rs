@@ -51,15 +51,19 @@ impl Progress {
             .await
             .with_context(|| format!("seeding the progress counts for {source}"))?;
         let stored_bytes = storage.stored_bytes().await?;
+        // The Worker cannot see the budget a previous run was given. It logs
+        // the state it knows: queued downloads it will run because the stored
+        // bytes are below the budget. A fresh crawl has nothing queued yet and
+        // logs nothing.
         if let Some(budget) = budget
-            && stored_bytes > 0
             && stored_bytes < budget
+            && counts.image_downloads_queued > 0
         {
             tracing::info!(
                 step = "budget",
                 stored_bytes,
                 budget,
-                "the budget is lifted; downloads run"
+                "the stored bytes are below the budget; queued downloads run"
             );
         }
         let progress = Self {
@@ -141,7 +145,7 @@ impl Progress {
     }
 
     /// A failed try: the unit is queued again, or it has finally failed.
-    pub fn download_failed(&self, failed: bool) {
+    pub fn download_try_failed(&self, failed: bool) {
         if failed {
             self.inner
                 .image_downloads_failed
