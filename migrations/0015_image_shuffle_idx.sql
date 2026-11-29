@@ -1,0 +1,21 @@
+-- no-transaction
+-- Migration 0015: the index that serves the fixed shuffled Image order.
+--
+-- image_shuffle_idx on image (image_shuffle_key(id), id) serves the page query
+-- of 0014 as an index-only keyset scan: WHERE (image_shuffle_key(id), id) >
+-- ($1, $2) ORDER BY image_shuffle_key(id), id LIMIT $3 reads the table in the
+-- order the feed walks, with no sort and no stored shuffle column.
+--
+-- image holds millions of rows, so the index is built CONCURRENTLY, which does
+-- not lock out the deployed Worker's writes. sqlx sends a file as one simple
+-- query, and two statements in that message would run in one transaction, which
+-- CREATE INDEX CONCURRENTLY refuses, so this file holds exactly one statement
+-- and its first line is -- no-transaction. The index is plain, never IF NOT
+-- EXISTS: a skipped invalid index would let the migration record success while
+-- leaving the feed unserved. The harness fails on any invalid index.
+--
+-- This migration adds no table, so there are no domains, candidate keys or join
+-- dependencies to state, and it enforces no rule: it only makes a read path
+-- fast.
+
+CREATE INDEX CONCURRENTLY image_shuffle_idx ON image (image_shuffle_key(id), id);
