@@ -1,0 +1,42 @@
+-- no-transaction
+-- Migration 0020: image_download_work's failed index, built concurrently.
+--
+-- image_download_work grows with image, so its failed index is built with
+-- CREATE INDEX CONCURRENTLY and holds the table's writes only briefly
+-- (ADR 0005). 0018 adds the four indexes of the two smaller queues in a
+-- transaction, and 0019 adds this table's pending-state index the same way as
+-- this one.
+--
+-- sqlx sends a file that starts with -- no-transaction as one simple query,
+-- and PostgreSQL runs more than one statement in one simple query as a single
+-- transaction, which CREATE INDEX CONCURRENTLY refuses. So the first line
+-- above is sqlx's marker, and this file holds exactly one statement. The
+-- statement is plain, never IF NOT EXISTS: an interrupted CREATE INDEX
+-- CONCURRENTLY leaves an INVALID index behind, and IF NOT EXISTS would skip it
+-- and record success. The harness fails on any INVALID index, and
+-- REINDEX INDEX CONCURRENTLY repairs one.
+--
+-- No table, domain, candidate key or join dependency is added or changed:
+-- 0007 states image_download_work's domains, candidate keys and the join
+-- dependencies checked, and those statements still hold. There is no new key
+-- or JD to check here. The rule this migration adds is the index predicate:
+--
+--   image_download_work_failed_idx on (source_id, id) WHERE state = 'failed'
+--
+-- It keeps every done row out, so the failed count per Source and the failed
+-- list, newest first by the keyset (source_id, id), never read a done row:
+--
+--   SELECT count(*) FROM image_download_work
+--    WHERE source_id = $1 AND state = 'failed';
+--
+--   SELECT id, image_ref, attempts, last_error FROM image_download_work
+--    WHERE source_id = $1 AND state = 'failed' AND id < $2
+--    ORDER BY id DESC LIMIT $3;
+--
+-- The list reads last_error only for the page it returns; the index carries
+-- (source_id, id) and the state predicate, and its backward scan gives the
+-- newest failed unit first.
+
+CREATE INDEX CONCURRENTLY image_download_work_failed_idx
+  ON image_download_work (source_id, id)
+  WHERE state = 'failed';
