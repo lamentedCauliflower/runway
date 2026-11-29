@@ -1,6 +1,6 @@
 //! Fetch: read each discovered Image Collection's page and store its Images.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use runway_storage::Storage;
@@ -22,6 +22,7 @@ pub async fn fetch<S: Source + Clone + Send + Sync + 'static>(
     lease_seconds: f64,
     retry: Retry,
     recheck_age: Duration,
+    deadline: Instant,
     shutdown: Shutdown,
     concurrency: u32,
     progress: Progress,
@@ -71,6 +72,7 @@ pub async fn fetch<S: Source + Clone + Send + Sync + 'static>(
             source_id,
             lease_seconds,
             retry.clone(),
+            deadline,
             shutdown.clone(),
             progress.clone(),
         ));
@@ -82,18 +84,20 @@ pub async fn fetch<S: Source + Clone + Send + Sync + 'static>(
     Ok(fetched)
 }
 
+#[allow(clippy::too_many_arguments)] // the crawl's settings and the shared deadline
 async fn fetch_collections<S: Source>(
     source: S,
     storage: Storage,
     source_id: i16,
     lease_seconds: f64,
     retry: Retry,
+    deadline: Instant,
     mut shutdown: Shutdown,
     progress: Progress,
 ) -> Result<usize> {
     let mut fetched = 0;
     loop {
-        if shutdown.requested() {
+        if shutdown.requested() || Instant::now() >= deadline {
             break;
         }
         let Some(work) = storage
