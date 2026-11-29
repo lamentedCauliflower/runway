@@ -163,7 +163,7 @@ It:
 
 Both databases fail the harness if a migration left an index with `pg_index.indisvalid = false`, which an interrupted `CREATE INDEX CONCURRENTLY` does (research in issue #55). The upgrade fixture is loaded once and its keys are fixed: a change to it changes the `tests/upgrade/*.sql` files that read it.
 
-It needs `nix` with flakes, and rootless Docker (or Podman behind a `docker` shim). The first run pulls the image. `POSTGRES_IMAGE` overrides the image, `RUNWAY_MIGRATIONS` / `RUNWAY_TESTS` / `RUNWAY_UPGRADE` the directories, and `RUNWAY_DEPLOYED_VERSION` the version the upgrade run starts from (0007).
+It needs `nix` with flakes, and rootless Docker (or Podman behind a `docker` shim). The first run pulls the image. `POSTGRES_IMAGE` overrides the image, `RUNWAY_MIGRATIONS` the migration directory, `RUNWAY_TESTS` the test directory (so `tests/upgrade/fixture.sql` and the `tests/upgrade/*.sql` files follow it), `RUNWAY_UPGRADE` the upgrade helper SQL in `scripts/upgrade` (`table-fingerprint.sql` and `worker-writes.sql`), and `RUNWAY_DEPLOYED_VERSION` the version the upgrade run starts from (0007).
 
 `nix run .` tests the tree that git tracks, so `git add` a new file before running it. To run it without nix, put `sqlx` 0.9.x on `PATH` and run `./scripts/schema-test.sh`, which reads the working tree.
 

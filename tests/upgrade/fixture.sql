@@ -69,9 +69,10 @@ UPDATE designer
  WHERE id = pg_temp.designer_id('Yves Saint Laurent');
 
 -- Cities, and Collections with their Cities, Source Links, refs and URLs. The
--- merged Collection carries the merged Designer's name, and the surviving one
--- has the same identity, which the partial unique index on unmerged rows
--- allows: a Merge is exactly a duplicate identity that was folded away.
+-- merged Collection repeats the surviving Collection's identity (designer,
+-- season, category, gender), which the partial unique index
+-- collection_identity_key allows among unmerged rows only: a Merge is exactly a
+-- duplicate identity that was folded away.
 INSERT INTO city (country, name) VALUES ('France', 'Paris'), ('Italy', 'Milan');
 
 CREATE TEMP TABLE collection_ids (label text PRIMARY KEY, id bigint NOT NULL);
