@@ -50,6 +50,7 @@ pub fn decode_designer(cursor: &str) -> Result<DesignerPosition, ApiError> {
 /// The payload of a Collections cursor: the keyset position in newest-first
 /// Season order.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CollectionPayload {
     year: i16,
     term: String,
@@ -59,9 +60,7 @@ struct CollectionPayload {
 pub fn encode_collection(position: &CollectionPosition) -> String {
     let payload = CollectionPayload {
         year: position.season_year,
-        term: crate::routes::SeasonTerm::from(position.season_term)
-            .as_str()
-            .to_string(),
+        term: position.season_term.as_str().to_string(),
         id: position.id,
     };
     let bytes = serde_json::to_vec(&payload).expect("a cursor payload serialises");
