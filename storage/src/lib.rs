@@ -39,7 +39,7 @@ pub enum SeasonTerm {
 }
 
 impl SeasonTerm {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::YearOnly => "year_only",
             Self::Cruise => "cruise",
@@ -66,7 +66,7 @@ pub enum Category {
 }
 
 impl Category {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::ReadyToWear => "ready_to_wear",
             Self::HauteCouture => "haute_couture",
@@ -84,7 +84,7 @@ pub enum Gender {
 }
 
 impl Gender {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Women => "women",
             Self::Men => "men",
