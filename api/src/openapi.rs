@@ -6,7 +6,9 @@ use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityRequirement, Secur
 
 use crate::error::{ErrorBody, ErrorDetail};
 use crate::routes::{
-    CityItem, CollectionItem, DesignerDetail, DesignerItem, DesignerList, SeasonItem,
+    Category, CityItem, CityList, CollectionDetail, CollectionItem, CollectionList, DesignerDetail,
+    DesignerItem, DesignerList, Gender, ImageCollectionItem, ImageCollectionKind, SeasonItem,
+    SeasonTerm,
 };
 
 #[derive(OpenApi)]
@@ -19,17 +21,28 @@ use crate::routes::{
     paths(
         crate::routes::designers,
         crate::routes::designer,
-        crate::routes::rendition,
+        crate::routes::collections,
+        crate::routes::collection,
+        crate::routes::cities,
+        crate::routes::rendition
     ),
     components(schemas(
         DesignerItem,
         DesignerList,
         DesignerDetail,
         CollectionItem,
+        CollectionList,
+        CollectionDetail,
         SeasonItem,
+        SeasonTerm,
+        Category,
+        Gender,
         CityItem,
+        CityList,
+        ImageCollectionItem,
+        ImageCollectionKind,
         ErrorBody,
-        ErrorDetail,
+        ErrorDetail
     ))
 )]
 struct ApiDoc;

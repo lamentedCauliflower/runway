@@ -59,6 +59,12 @@ impl ApiError {
             "the server could not answer the request",
         )
     }
+
+    /// An id that names no record, or one the catalogue withholds, answers the
+    /// same, so a caller learns nothing about which.
+    pub fn not_found() -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", "no such record")
+    }
 }
 
 impl IntoResponse for ApiError {
