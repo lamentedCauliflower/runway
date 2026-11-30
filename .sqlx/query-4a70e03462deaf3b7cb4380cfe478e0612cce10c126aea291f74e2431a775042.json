@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH RECURSIVE chain (id, merged_into_id) AS (\n                SELECT d.id, d.merged_into_id\n                  FROM designer d\n                 WHERE d.id = $1\n                UNION\n                SELECT d.id, d.merged_into_id\n                  FROM designer d\n                  JOIN chain ON d.id = chain.merged_into_id\n            )\n            SELECT d.id AS \"id!\",\n                   d.name::text AS \"name!\"\n              FROM designer d\n             WHERE d.id = (SELECT id FROM chain WHERE merged_into_id IS NULL)\n               AND designer_visible($1)\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "designer",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "4a70e03462deaf3b7cb4380cfe478e0612cce10c126aea291f74e2431a775042"
+}
