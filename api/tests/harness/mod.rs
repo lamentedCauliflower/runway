@@ -356,14 +356,30 @@ pub async fn seed_merged_designer(env: &TestEnv, name: &str, survivor: i64) -> i
 /// Hide a Designer behind a seeded Admin.
 pub async fn seed_hidden_designer(env: &TestEnv, name: &str) -> i64 {
     let id = seed_designer(env, name).await;
+    hide_designer(env, id).await;
+    id
+}
+
+/// Hide an existing Designer behind a seeded Admin.
+pub async fn hide_designer(env: &TestEnv, designer_id: i64) {
     let admin = seed_admin(env).await;
     sqlx::query("INSERT INTO designer_hidden (designer_id, hidden_by) VALUES ($1, $2)")
-        .bind(id)
+        .bind(designer_id)
         .bind(admin)
         .execute(&env.pool)
         .await
         .expect("hide the Designer");
-    id
+}
+
+/// Hide an existing Collection behind a seeded Admin.
+pub async fn hide_collection(env: &TestEnv, collection_id: i64) {
+    let admin = seed_admin(env).await;
+    sqlx::query("INSERT INTO collection_hidden (collection_id, hidden_by) VALUES ($1, $2)")
+        .bind(collection_id)
+        .bind(admin)
+        .execute(&env.pool)
+        .await
+        .expect("hide the Collection");
 }
 
 /// A City, by its country and name.
@@ -458,13 +474,7 @@ pub async fn seed_merged_collection(env: &TestEnv, designer: i64, survivor: i64)
 
 /// Hide a Collection behind a seeded Admin.
 pub async fn seed_hidden_collection(env: &TestEnv, collection: i64) {
-    let admin = seed_admin(env).await;
-    sqlx::query("INSERT INTO collection_hidden (collection_id, hidden_by) VALUES ($1, $2)")
-        .bind(collection)
-        .bind(admin)
-        .execute(&env.pool)
-        .await
-        .expect("hide the Collection");
+    hide_collection(env, collection).await;
 }
 
 /// An Image Collection of `collection`, of `kind`, named by `reference`.
@@ -560,6 +570,34 @@ pub async fn designers_page(
         response.status(),
         StatusCode::OK,
         "GET /v1/designers answers 200"
+    );
+    response.json().await.expect("a JSON page of Designers")
+}
+
+/// Read one page of a Designer search through HTTP.
+pub async fn designer_search_page(
+    client: &reqwest::Client,
+    api: &Api,
+    key: &str,
+    q: &str,
+    page_size: i64,
+    cursor: Option<&str>,
+) -> Value {
+    let mut url = format!("{}?q={q}&page_size={page_size}", api.url("/v1/designers"));
+    if let Some(cursor) = cursor {
+        url.push_str("&cursor=");
+        url.push_str(cursor);
+    }
+    let response = client
+        .get(url)
+        .bearer_auth(key)
+        .send()
+        .await
+        .expect("GET /v1/designers?q=");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "GET /v1/designers?q= answers 200"
     );
     response.json().await.expect("a JSON page of Designers")
 }

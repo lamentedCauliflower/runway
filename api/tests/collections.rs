@@ -420,6 +420,19 @@ async fn an_unknown_a_hidden_and_a_hidden_designers_collection_answer_404() {
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{id}");
         assert_eq!(error_code(response).await, "not_found", "{id}");
     }
+
+    let response = client()
+        .get(api.url("/v1/collections/abc"))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .expect("GET a Collection with a non-numeric id");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND, "a non-numeric id");
+    assert_eq!(
+        error_code(response).await,
+        "not_found",
+        "a non-numeric id answers the same 404 shape"
+    );
 }
 
 #[tokio::test]

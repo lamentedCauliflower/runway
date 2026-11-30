@@ -90,6 +90,30 @@ pub struct DesignerPage {
     pub next: Option<DesignerPosition>,
 }
 
+/// Where a ranked Designer search stopped: the trigram distance, then the
+/// normalised name and id that break its ties.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DesignerSearchPosition {
+    pub distance: f32,
+    pub normalised_name: String,
+    pub id: i64,
+}
+
+/// One page of a ranked search, closest first, and where to continue.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DesignerSearchPage {
+    pub designers: Vec<Designer>,
+    pub next: Option<DesignerSearchPosition>,
+}
+
+/// One Designer with the visible Collections of it and of every Designer
+/// merged into it, newest Season first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesignerWithCollections {
+    pub designer: Designer,
+    pub collections: Vec<CatalogueCollection>,
+}
+
 impl Storage {
     /// The Client an unrevoked API key belongs to, or `None` when no key has
     /// that sha256 or the key is revoked. `api_key_client()` (0009) is the
@@ -155,6 +179,171 @@ impl Storage {
             });
         }
         Ok(DesignerPage { designers, next })
+    }
+
+    /// Up to `limit` surviving, visible Designers nearest by trigram distance
+    /// of their normalised name to the normalised `query`, closest first, after
+    /// `after`. 0013's GiST index serves the `<->` ordering. When more follow,
+    /// the page's `next` is where to resume.
+    pub async fn catalogue_designers_search(
+        &self,
+        query: &str,
+        after: Option<&DesignerSearchPosition>,
+        limit: i64,
+    ) -> Result<DesignerSearchPage> {
+        let (distance, name, id) = match after {
+            Some(position) => (
+                Some(position.distance),
+                Some(position.normalised_name.as_str()),
+                Some(position.id),
+            ),
+            None => (None, None, None),
+        };
+        let mut rows = sqlx::query!(
+            r#"
+            SELECT d.id AS "id!",
+                   d.name::text AS "name!",
+                   normalise_name(d.name) AS "normalised_name!",
+                   normalise_name(d.name) <-> normalise_name($1::text) AS "distance!"
+              FROM designer d
+             WHERE d.merged_into_id IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM designer_hidden h WHERE h.designer_id = d.id
+               )
+               AND ($2::real IS NULL
+                    OR normalise_name(d.name) <-> normalise_name($1::text) > $2
+                    OR (normalise_name(d.name) <-> normalise_name($1::text) = $2
+                        AND (normalise_name(d.name), d.id) > ($3::text, $4::bigint)))
+             ORDER BY normalise_name(d.name) <-> normalise_name($1::text),
+                      normalise_name(d.name),
+                      d.id
+             LIMIT $5
+            "#,
+            query,
+            distance,
+            name,
+            id,
+            limit + 1
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("searching the Designers")?;
+
+        let mut designers = Vec::with_capacity(rows.len().min(limit as usize));
+        let has_more = rows.len() as i64 > limit;
+        if has_more {
+            rows.truncate(limit as usize);
+        }
+        let next = if has_more {
+            rows.last().map(|row| DesignerSearchPosition {
+                distance: row.distance,
+                normalised_name: row.normalised_name.clone(),
+                id: row.id,
+            })
+        } else {
+            None
+        };
+        for row in rows {
+            designers.push(Designer {
+                id: row.id,
+                name: row.name,
+            });
+        }
+        Ok(DesignerSearchPage { designers, next })
+    }
+
+    /// One visible Designer, resolved to its Merge chain's survivor, with the
+    /// visible Collections of the survivor and of every Designer merged into
+    /// it, newest Season first. `None` when the id is unknown or Hidden, itself
+    /// or through its chain.
+    pub async fn catalogue_designer(&self, id: i64) -> Result<Option<DesignerWithCollections>> {
+        let designer = sqlx::query!(
+            r#"
+            WITH RECURSIVE chain (id, merged_into_id) AS (
+                SELECT d.id, d.merged_into_id
+                  FROM designer d
+                 WHERE d.id = $1
+                UNION
+                SELECT d.id, d.merged_into_id
+                  FROM designer d
+                  JOIN chain ON d.id = chain.merged_into_id
+            )
+            SELECT d.id AS "id!",
+                   d.name::text AS "name!"
+              FROM designer d
+             WHERE d.id = (SELECT id FROM chain WHERE merged_into_id IS NULL)
+               AND designer_visible($1)
+            "#,
+            id
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .with_context(|| format!("reading Designer {id}"))?;
+        let Some(designer) = designer else {
+            return Ok(None);
+        };
+
+        let rows = sqlx::query!(
+            r#"
+            WITH RECURSIVE designers (id) AS (
+                SELECT $1::bigint
+                UNION
+                SELECT d.id
+                  FROM designer d
+                  JOIN designers ON d.merged_into_id = designers.id
+            ),
+            collections (id, merged_into_id) AS (
+                SELECT c.id, c.merged_into_id
+                  FROM collection c
+                 WHERE c.designer_id IN (SELECT id FROM designers)
+                UNION
+                SELECT c.id, c.merged_into_id
+                  FROM collection c
+                  JOIN collections ch ON c.id = ch.merged_into_id
+            )
+            SELECT c.id AS "id!",
+                   c.season_year::smallint AS "season_year!",
+                   c.season_term AS "season_term!: SeasonTerm",
+                   c.category AS "category!: Category",
+                   c.gender AS "gender!: Gender",
+                   ct.id AS "city_id?",
+                   ct.name::text AS "city_name",
+                   ct.country::text AS "city_country"
+              FROM collections ch
+              JOIN collection c ON c.id = ch.id AND c.merged_into_id IS NULL
+              LEFT JOIN collection_city cc ON cc.collection_id = c.id
+              LEFT JOIN city ct ON ct.id = cc.city_id
+             WHERE collection_visible(c.id)
+             ORDER BY c.season_year DESC, c.season_term DESC, c.id DESC
+            "#,
+            designer.id
+        )
+        .fetch_all(&self.pool)
+        .await
+        .with_context(|| format!("reading Designer {}'s Collections", designer.id))?;
+
+        let designer = Designer {
+            id: designer.id,
+            name: designer.name,
+        };
+        let collections = rows
+            .into_iter()
+            .map(|row| CatalogueCollection {
+                id: row.id,
+                designer: designer.clone(),
+                season: Season {
+                    year: row.season_year,
+                    term: row.season_term,
+                },
+                category: row.category,
+                gender: row.gender,
+                city: city(row.city_id, row.city_name, row.city_country),
+            })
+            .collect();
+        Ok(Some(DesignerWithCollections {
+            designer,
+            collections,
+        }))
     }
 
     /// Up to `limit` surviving, visible Collections matching `filter`, newest
@@ -229,7 +418,7 @@ impl Storage {
                    p.gender AS "gender!: Gender",
                    ch.id AS "designer_id!",
                    ch.name AS "designer_name!",
-                   ct.id AS "city_id",
+                   ct.id AS "city_id?",
                    ct.name::text AS "city_name",
                    ct.country::text AS "city_country"
               FROM page p
@@ -357,7 +546,7 @@ impl Storage {
                    c.gender AS "gender!: Gender",
                    ch.id AS "designer_id!",
                    ch.name AS "designer_name!",
-                   ct.id AS "city_id",
+                   ct.id AS "city_id?",
                    ct.name::text AS "city_name",
                    ct.country::text AS "city_country"
               FROM collection c
