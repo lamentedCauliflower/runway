@@ -14,7 +14,7 @@ use crate::routes::{DesignerItem, DesignerList};
         version = "0.1.0",
         description = "The catalogue's Designers, Collections and Images, for Clients holding an API key."
     ),
-    paths(crate::routes::designers),
+    paths(crate::routes::designers, crate::routes::rendition),
     components(schemas(DesignerItem, DesignerList, ErrorBody, ErrorDetail))
 )]
 struct ApiDoc;

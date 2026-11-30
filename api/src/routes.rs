@@ -1,7 +1,11 @@
 //! The Catalogue API's routes.
 
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::header::{self, HeaderValue};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use utoipa::ToSchema;
 
 use crate::app::AppState;
@@ -12,6 +16,8 @@ use crate::error::{ApiError, ErrorBody};
 const DEFAULT_PAGE_SIZE: i64 = 25;
 /// The largest page a Client may ask for.
 const MAX_PAGE_SIZE: i64 = 100;
+/// The bytes behind a sha256 never change, so a Client may cache them for a year.
+const CACHE_IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
 /// One Designer in a list.
 #[derive(Debug, serde::Serialize, ToSchema)]
@@ -98,4 +104,125 @@ fn invalid_page_size(value: &str) -> ApiError {
         "invalid_page_size",
         format!("page_size must be a whole number from 1 to {MAX_PAGE_SIZE}: {value:?}"),
     )
+}
+
+/// Serve one stored object's bytes at the URL derived from its sha256, with no
+/// API key. A digest no visible Image uses, and a malformed one, are alike 404.
+#[utoipa::path(
+    get,
+    path = "/v1/renditions/{sha256}",
+    params(
+        ("sha256" = String, Path, description = "The stored object's sha256, as 64 hex characters."),
+    ),
+    security(()),
+    responses(
+        (status = 200, description = "The stored bytes, with their Content-Type, a year of immutable caching and a strong ETag."),
+        (status = 304, description = "The request's If-None-Match matches the ETag."),
+        (status = 404, body = ErrorBody, description = "No visible Image uses the object, or the sha256 is malformed."),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn rendition(
+    State(state): State<AppState>,
+    Path(sha256): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    // A malformed digest cannot name an object, so it is the same 404.
+    let Some(digest) = parse_sha256(&sha256) else {
+        return Ok(not_found());
+    };
+    let Some(content_type) = state
+        .storage
+        .catalogue_rendition(&digest)
+        .await
+        .map_err(ApiError::internal)?
+    else {
+        return Ok(not_found());
+    };
+
+    let etag = format!("\"{}\"", hex(&digest));
+    if if_none_match(&headers, &etag) {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        set_caching(response.headers_mut(), &etag)?;
+        return Ok(response);
+    }
+
+    let bytes = state
+        .storage
+        .rendition_bytes(&digest)
+        .await
+        .map_err(ApiError::internal)?;
+    let mut response = Response::new(Body::from(bytes));
+    set_caching(response.headers_mut(), &etag)?;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&content_type)
+            .map_err(|err| ApiError::internal(anyhow::Error::new(err)))?,
+    );
+    Ok(response)
+}
+
+fn set_caching(headers: &mut HeaderMap, etag: &str) -> Result<(), ApiError> {
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(CACHE_IMMUTABLE),
+    );
+    headers.insert(
+        header::ETAG,
+        HeaderValue::from_str(etag).map_err(|err| ApiError::internal(anyhow::Error::new(err)))?,
+    );
+    Ok(())
+}
+
+fn if_none_match(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| {
+            value.split(',').any(|candidate| {
+                let candidate = candidate.trim();
+                // If-None-Match uses the weak comparison.
+                candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag
+            })
+        })
+}
+
+fn not_found() -> Response {
+    let mut response = ApiError::new(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "no visible Rendition has that sha256",
+    )
+    .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// Exactly 64 hex characters, as 32 bytes.
+fn parse_sha256(text: &str) -> Option<Vec<u8>> {
+    if text.len() != 64 {
+        return None;
+    }
+    let digits = text.as_bytes();
+    let mut bytes = Vec::with_capacity(32);
+    for pair in digits.chunks_exact(2) {
+        bytes.push(hex_digit(pair[0])? << 4 | hex_digit(pair[1])?);
+    }
+    Some(bytes)
+}
+
+fn hex_digit(digit: u8) -> Option<u8> {
+    match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        b'A'..=b'F' => Some(digit - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

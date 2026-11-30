@@ -125,6 +125,7 @@ async fn wait_for_health(port: u16) {
 pub struct TestEnv {
     pub settings: Settings,
     pub pool: PgPool,
+    pub storage: Storage,
 }
 
 pub async fn fresh_env() -> TestEnv {
@@ -159,7 +160,11 @@ pub async fn fresh_env() -> TestEnv {
         .connect(&settings.database_url)
         .await
         .expect("open the test database pool");
-    TestEnv { settings, pool }
+    TestEnv {
+        settings,
+        pool,
+        storage,
+    }
 }
 
 fn unique() -> u64 {
@@ -353,23 +358,140 @@ pub async fn seed_merged_designer(env: &TestEnv, name: &str, survivor: i64) -> i
     id
 }
 
-/// Hide a Designer behind a seeded Admin.
-pub async fn seed_hidden_designer(env: &TestEnv, name: &str) -> i64 {
-    let id = seed_designer(env, name).await;
-    let admin: i64 = sqlx::query_scalar(
+/// The ids of one Image and the records above it, seeded for a Rendition.
+pub struct SeededImage {
+    pub designer_id: i64,
+    pub collection_id: i64,
+    pub image_collection_id: i64,
+    pub image_id: i64,
+}
+
+/// Seed a Designer, Collection, Image Collection and Image, so a Rendition can
+/// be stored for it.
+pub async fn seed_image(
+    env: &TestEnv,
+    designer_name: &str,
+    image_collection_ref: &str,
+    image_ref: &str,
+) -> SeededImage {
+    let designer_id = seed_designer(env, designer_name).await;
+    let source: i16 = sqlx::query_scalar("SELECT id FROM source WHERE name = 'firstview'")
+        .fetch_one(&env.pool)
+        .await
+        .expect("read the seeded Source");
+    let mut tx = env.pool.begin().await.expect("start a seeding transaction");
+    let collection_id: i64 = sqlx::query_scalar(
+        "INSERT INTO collection
+             (designer_id, season_year, season_term, category, gender)
+         VALUES ($1, 2026, 'spring_summer'::season_term,
+                 'ready_to_wear'::category, 'women'::gender)
+         RETURNING id",
+    )
+    .bind(designer_id)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("seed a Collection");
+    sqlx::query("INSERT INTO collection_source_link (collection_id, source_id) VALUES ($1, $2)")
+        .bind(collection_id)
+        .bind(source)
+        .execute(&mut *tx)
+        .await
+        .expect("link the Collection to its Source");
+    let image_collection_id: i64 = sqlx::query_scalar(
+        "INSERT INTO image_collection (source_id, ref, url, collection_id, kind)
+         VALUES ($1, $2::text::source_ref, $3::text::http_url, $4,
+                 'runway'::image_collection_kind)
+         RETURNING id",
+    )
+    .bind(source)
+    .bind(image_collection_ref)
+    .bind(format!("https://firstview.example/{image_collection_ref}"))
+    .bind(collection_id)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("seed an Image Collection");
+    let image_id: i64 = sqlx::query_scalar(
+        "INSERT INTO image
+             (source_id, ref, url, image_collection_ref, position, listed, last_seen_at)
+         VALUES ($1, $2::text::source_ref, $3::text::http_url,
+                 $4::text::source_ref, 0, true, now())
+         RETURNING id",
+    )
+    .bind(source)
+    .bind(image_ref)
+    .bind(format!("https://firstview.example/{image_ref}"))
+    .bind(image_collection_ref)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("seed an Image");
+    tx.commit().await.expect("commit the seeded Image");
+    SeededImage {
+        designer_id,
+        collection_id,
+        image_collection_id,
+        image_id,
+    }
+}
+
+/// The Admin every hide is attributed to.
+pub async fn seed_admin(env: &TestEnv) -> i64 {
+    sqlx::query_scalar(
         "INSERT INTO admin (login, password_hash) VALUES ('tester', $1::text)
          ON CONFLICT (login) DO UPDATE SET login = EXCLUDED.login RETURNING id",
     )
     .bind(PASSWORD_HASH)
     .fetch_one(&env.pool)
     .await
-    .expect("seed an Admin");
+    .expect("seed an Admin")
+}
+
+pub async fn hide_designer(env: &TestEnv, designer_id: i64) {
+    let admin = seed_admin(env).await;
     sqlx::query("INSERT INTO designer_hidden (designer_id, hidden_by) VALUES ($1, $2)")
-        .bind(id)
+        .bind(designer_id)
         .bind(admin)
         .execute(&env.pool)
         .await
         .expect("hide the Designer");
+}
+
+pub async fn hide_collection(env: &TestEnv, collection_id: i64) {
+    let admin = seed_admin(env).await;
+    sqlx::query("INSERT INTO collection_hidden (collection_id, hidden_by) VALUES ($1, $2)")
+        .bind(collection_id)
+        .bind(admin)
+        .execute(&env.pool)
+        .await
+        .expect("hide the Collection");
+}
+
+pub async fn hide_image_collection(env: &TestEnv, image_collection_id: i64) {
+    let admin = seed_admin(env).await;
+    sqlx::query(
+        "INSERT INTO image_collection_hidden (image_collection_id, hidden_by)
+         VALUES ($1, $2)",
+    )
+    .bind(image_collection_id)
+    .bind(admin)
+    .execute(&env.pool)
+    .await
+    .expect("hide the Image Collection");
+}
+
+pub async fn hide_image(env: &TestEnv, image_id: i64) {
+    let admin = seed_admin(env).await;
+    sqlx::query("INSERT INTO image_hidden (image_id, hidden_by) VALUES ($1, $2)")
+        .bind(image_id)
+        .bind(admin)
+        .execute(&env.pool)
+        .await
+        .expect("hide the Image");
+}
+
+/// Hide a Designer behind a seeded Admin.
+pub async fn seed_hidden_designer(env: &TestEnv, name: &str) -> i64 {
+    let id = seed_designer(env, name).await;
+    hide_designer(env, id).await;
     id
 }
 
