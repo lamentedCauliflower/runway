@@ -184,6 +184,9 @@ async fn run() -> Result<()> {
         let mut fetching_again = true;
         while fetching_again {
             heartbeat.set_state(WorkerState::Fetching);
+            // Taken before the phase, because the Fetch can outlive a budget
+            // change and sampling it after try_join would miss that change.
+            let changes = progress.budget_changes();
             let fetching = Arc::new(AtomicBool::new(true));
             let fetch_done = fetching.clone();
             let (fetched, downloaded) = tokio::try_join!(
@@ -236,7 +239,6 @@ async fn run() -> Result<()> {
             // Fetch and downloads stop at the Refresh deadline, so the next walk
             // starts on schedule. An Admin raising or clearing the Storage Budget
             // within the interval resumes the queued downloads at once.
-            let changes = progress.budget_changes();
             while Instant::now() < deadline && !shutdown.requested() {
                 if progress.budget_changes() != changes && !progress.budget_blocked() {
                     fetching_again = true;

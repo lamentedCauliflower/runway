@@ -4512,3 +4512,66 @@ async fn clearing_the_budget_override_brings_back_the_environment_budget() {
     let (status, _logs, stderr) = worker.sigterm_and_wait().await;
     assert!(status.success(), "the Worker exits 0; stderr: {stderr}");
 }
+
+#[tokio::test]
+async fn a_budget_raised_while_a_fetch_is_in_backoff_resumes_downloads_before_the_refresh() {
+    let env = fresh_env().await;
+    apply_migrations(&env.settings, None).await;
+    // A budget no stored byte fits blocks every download from the start, so the
+    // first phase's downloads wait only on the raise below.
+    set_budget_override(&env.settings, 0).await;
+    let fake = FakeFirstView::start();
+    fake.set_image_delay(Duration::from_millis(50));
+    // 58097 keeps answering 500, so its Fetch is in backoff when the budget
+    // changes and the fetch phase outlives the change.
+    fake.fail_collection("58097", usize::MAX);
+    let mut worker = Worker::start_with_env(
+        &env.settings,
+        &fake,
+        &[
+            ("RUNWAY_HEARTBEAT_INTERVAL", "50ms"),
+            // Long enough that a resume only at the next walk would be late.
+            ("RUNWAY_REFRESH_INTERVAL", "60s"),
+            ("RUNWAY_MAX_ATTEMPTS", "4"),
+            ("RUNWAY_BACKOFF_BASE", "1s"),
+            ("RUNWAY_BACKOFF_CAP", "1s"),
+        ],
+    )
+    .await;
+    worker.until_discovered().await;
+    until_async(
+        || async { pending_downloads(&env.settings).await > 0 },
+        "the blocked crawl queues downloads",
+    )
+    .await;
+    let retrying: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM image_collection_fetch_work
+          WHERE image_collection_ref = '58097' AND state IN ('queued', 'running')",
+    )
+    .fetch_one(&mut connection(&env.settings).await)
+    .await
+    .expect("read the retrying Fetch's work");
+    assert!(
+        retrying > 0,
+        "the Fetch is in backoff when the budget changes"
+    );
+
+    // The change lands inside the fetch phase, so the phase's snapshot must
+    // predate it and the queued downloads must resume before the refresh.
+    set_budget_override(&env.settings, 10_000_000_000).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (done, pending) = download_states(&env.settings).await;
+        if done > 0 && pending == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "raising the budget resumes the downloads; done {done}, pending {pending}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "the Worker exits 0; stderr: {stderr}");
+}
