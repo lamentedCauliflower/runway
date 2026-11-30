@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Transaction};
 
+pub mod catalogue;
 mod migrate;
 
 /// The settings this slice needs.
