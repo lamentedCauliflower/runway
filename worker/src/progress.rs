@@ -2,17 +2,34 @@
 //!
 //! The counts that would scan a large table are running figures, seeded once
 //! at startup: the bytes stored, the Images with a full Rendition, and the
-//! Image download queue. The small tables are counted each time.
+//! Image download queue. The small tables are counted on each progress line,
+//! and the Heartbeat reuses those counts instead of counting again.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use runway_storage::Storage;
+use runway_storage::{ProgressCounts, Storage};
 use tokio::task::JoinHandle;
 
 use crate::politeness::Politeness;
+
+/// The figures the progress line logs, and the Heartbeat reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Figures {
+    pub concurrency: i64,
+    pub image_collections_discovered: i64,
+    pub image_collections_fetched: i64,
+    pub images_stored: i64,
+    pub stored_bytes: i64,
+    pub listing_pages_queued: i64,
+    pub listing_pages_failed: i64,
+    pub image_collection_fetches_queued: i64,
+    pub image_collection_fetches_failed: i64,
+    pub image_downloads_queued: i64,
+    pub image_downloads_failed: i64,
+}
 
 /// The crawl's running figures, shared by every task pool.
 #[derive(Clone)]
@@ -33,6 +50,8 @@ struct Inner {
     image_downloads_queued: AtomicI64,
     image_downloads_failed: AtomicI64,
     budget_reached: AtomicBool,
+    /// The counts of the small tables, as of the last progress line.
+    counts: Mutex<ProgressCounts>,
 }
 
 impl Progress {
@@ -46,8 +65,12 @@ impl Progress {
         budget: Option<i64>,
         interval: Duration,
     ) -> Result<(Self, Reporter)> {
-        let counts = storage
+        let catalogue = storage
             .catalogue_counts(source_id)
+            .await
+            .with_context(|| format!("seeding the progress counts for {source}"))?;
+        let counts = storage
+            .progress_counts(source_id)
             .await
             .with_context(|| format!("seeding the progress counts for {source}"))?;
         let stored_bytes = storage.stored_bytes().await?;
@@ -57,7 +80,7 @@ impl Progress {
         // logs nothing.
         if let Some(budget) = budget
             && stored_bytes < budget
-            && counts.image_downloads_queued > 0
+            && catalogue.image_downloads_queued > 0
         {
             tracing::info!(
                 step = "budget",
@@ -73,15 +96,16 @@ impl Progress {
                 source,
                 politeness,
                 budget,
-                images_stored: AtomicI64::new(counts.images_stored),
+                images_stored: AtomicI64::new(catalogue.images_stored),
                 stored_bytes: AtomicI64::new(stored_bytes),
-                listing_pages_failed: AtomicI64::new(counts.listing_pages_failed),
+                listing_pages_failed: AtomicI64::new(catalogue.listing_pages_failed),
                 image_collection_fetches_failed: AtomicI64::new(
-                    counts.image_collection_fetches_failed,
+                    catalogue.image_collection_fetches_failed,
                 ),
-                image_downloads_queued: AtomicI64::new(counts.image_downloads_queued),
-                image_downloads_failed: AtomicI64::new(counts.image_downloads_failed),
+                image_downloads_queued: AtomicI64::new(catalogue.image_downloads_queued),
+                image_downloads_failed: AtomicI64::new(catalogue.image_downloads_failed),
                 budget_reached: AtomicBool::new(false),
+                counts: Mutex::new(counts),
             }),
         };
         let ticking = progress.clone();
@@ -183,6 +207,33 @@ impl Progress {
         true
     }
 
+    /// The figures as of the last progress line. The Heartbeat reports them
+    /// without counting a table.
+    pub fn figures(&self) -> Figures {
+        let counts = self
+            .inner
+            .counts
+            .lock()
+            .expect("the cached progress counts")
+            .clone();
+        Figures {
+            concurrency: i64::from(self.inner.politeness.limit()),
+            image_collections_discovered: counts.image_collections_discovered,
+            image_collections_fetched: counts.image_collections_fetched,
+            images_stored: self.inner.images_stored.load(Ordering::SeqCst),
+            stored_bytes: self.stored_bytes(),
+            listing_pages_queued: counts.listing_pages_queued,
+            listing_pages_failed: self.inner.listing_pages_failed.load(Ordering::SeqCst),
+            image_collection_fetches_queued: counts.image_collection_fetches_queued,
+            image_collection_fetches_failed: self
+                .inner
+                .image_collection_fetches_failed
+                .load(Ordering::SeqCst),
+            image_downloads_queued: self.inner.image_downloads_queued.load(Ordering::SeqCst),
+            image_downloads_failed: self.inner.image_downloads_failed.load(Ordering::SeqCst),
+        }
+    }
+
     /// One structured progress line, with each figure in its own field.
     pub async fn log(&self) -> Result<()> {
         let counts = self
@@ -190,6 +241,11 @@ impl Progress {
             .storage
             .progress_counts(self.inner.source_id)
             .await?;
+        *self
+            .inner
+            .counts
+            .lock()
+            .expect("the cached progress counts") = counts.clone();
         tracing::info!(
             step = "progress",
             source = self.inner.source,

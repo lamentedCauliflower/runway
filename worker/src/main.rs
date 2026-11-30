@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use runway_storage::{Settings, Storage};
+use runway_storage::{Settings, Storage, WorkerState};
 use tracing_subscriber::EnvFilter;
 
 mod budget;
@@ -12,6 +12,7 @@ mod discovery;
 mod download;
 mod fetch;
 mod firstview;
+mod heartbeat;
 mod order;
 mod politeness;
 mod progress;
@@ -54,6 +55,7 @@ async fn run() -> Result<()> {
     };
     let concurrency = count("RUNWAY_CONCURRENCY", 8)?;
     let progress_interval = duration("RUNWAY_PROGRESS_INTERVAL", "60s")?;
+    let heartbeat_interval = duration("RUNWAY_HEARTBEAT_INTERVAL", "5s")?;
     let user_agent = or_default("RUNWAY_USER_AGENT", firstview::USER_AGENT);
     let request_timeout = duration("RUNWAY_REQUEST_TIMEOUT", "30s")?;
     tracing::info!(
@@ -115,6 +117,14 @@ async fn run() -> Result<()> {
         progress_interval,
     )
     .await?;
+    let (heartbeat, heartbeats) = heartbeat::Heartbeat::start(
+        storage.clone(),
+        source_id,
+        progress.clone(),
+        budget,
+        heartbeat_interval,
+    )
+    .await;
 
     let lease_seconds = lease.as_secs_f64();
     let listing_keys = source
@@ -137,6 +147,7 @@ async fn run() -> Result<()> {
                 "walking the Source's listings again"
             );
         }
+        heartbeat.set_state(WorkerState::Discovering);
         let discovered = discovery::discover(
             source.clone(),
             storage.clone(),
@@ -160,6 +171,7 @@ async fn run() -> Result<()> {
         }
 
         let deadline = Instant::now() + refresh_interval;
+        heartbeat.set_state(WorkerState::Fetching);
         let fetching = Arc::new(AtomicBool::new(true));
         let fetch_done = fetching.clone();
         let (fetched, downloaded) = tokio::try_join!(
@@ -201,6 +213,7 @@ async fn run() -> Result<()> {
             "fetched the Image Collections and stored their Images' Renditions"
         );
 
+        heartbeat.set_state(WorkerState::WaitingForRefresh);
         if first {
             tracing::info!(step = "ready", "waiting for the next Refresh or a stop");
             first = false;
@@ -221,6 +234,7 @@ async fn run() -> Result<()> {
     }
 
     reporter.finish().await?;
+    heartbeats.finish().await;
     Ok(())
 }
 

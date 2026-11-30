@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Transaction};
+use uuid::Uuid;
 
 /// The migrations are the catalogue's schema contract (0001 onwards).
 static MIGRATIONS: Migrator = sqlx::migrate!("../migrations");
@@ -230,6 +231,54 @@ pub struct ProgressCounts {
 pub struct CatalogueCounts {
     pub images_stored: i64,
     pub listing_pages_failed: i64,
+    pub image_collection_fetches_failed: i64,
+    pub image_downloads_queued: i64,
+    pub image_downloads_failed: i64,
+}
+
+/// The phase a Worker instance is in, as migration 0010's `worker_state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(type_name = "worker_state", rename_all = "snake_case")]
+pub enum WorkerState {
+    Starting,
+    Discovering,
+    Fetching,
+    WaitingForRefresh,
+    Paused,
+    AtStorageBudget,
+    Stopping,
+}
+
+impl WorkerState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Discovering => "discovering",
+            Self::Fetching => "fetching",
+            Self::WaitingForRefresh => "waiting_for_refresh",
+            Self::Paused => "paused",
+            Self::AtStorageBudget => "at_storage_budget",
+            Self::Stopping => "stopping",
+        }
+    }
+}
+
+/// One Worker instance's report of itself, written to `worker_heartbeat`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Heartbeat {
+    pub instance_id: Uuid,
+    pub source_id: i16,
+    pub started_at: DateTime<Utc>,
+    pub reported_at: DateTime<Utc>,
+    pub state: WorkerState,
+    pub concurrency: i64,
+    pub image_collections_discovered: i64,
+    pub image_collections_fetched: i64,
+    pub images_stored: i64,
+    pub stored_bytes: i64,
+    pub listing_pages_queued: i64,
+    pub listing_pages_failed: i64,
+    pub image_collection_fetches_queued: i64,
     pub image_collection_fetches_failed: i64,
     pub image_downloads_queued: i64,
     pub image_downloads_failed: i64,
@@ -1437,6 +1486,84 @@ impl Storage {
             listing_pages_queued: row.listing_pages_queued,
             image_collection_fetches_queued: row.image_collection_fetches_queued,
         })
+    }
+
+    /// Upsert this Worker instance's Heartbeat and, in the same transaction,
+    /// the Storage Budget it applies. With no budget its budget row is removed.
+    pub async fn report_heartbeat(&self, heartbeat: &Heartbeat, budget: Option<i64>) -> Result<()> {
+        let instance_id = heartbeat.instance_id.to_string();
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("starting the Heartbeat transaction")?;
+        sqlx::query!(
+            r#"
+            INSERT INTO worker_heartbeat
+                (instance_id, source_id, started_at, reported_at, state, concurrency,
+                 image_collections_discovered, image_collections_fetched, images_stored,
+                 stored_bytes, listing_pages_queued, listing_pages_failed,
+                 image_collection_fetches_queued, image_collection_fetches_failed,
+                 image_downloads_queued, image_downloads_failed)
+            VALUES ($1::text::uuid, $2::smallint, $3, $4, $5::text::worker_state,
+                    $6::bigint, $7::bigint, $8::bigint, $9::bigint, $10::bigint,
+                    $11::bigint, $12::bigint, $13::bigint, $14::bigint, $15::bigint,
+                    $16::bigint)
+            ON CONFLICT (instance_id) DO UPDATE
+               SET reported_at = EXCLUDED.reported_at,
+                   state = EXCLUDED.state,
+                   concurrency = EXCLUDED.concurrency,
+                   image_collections_discovered = EXCLUDED.image_collections_discovered,
+                   image_collections_fetched = EXCLUDED.image_collections_fetched,
+                   images_stored = EXCLUDED.images_stored,
+                   stored_bytes = EXCLUDED.stored_bytes,
+                   listing_pages_queued = EXCLUDED.listing_pages_queued,
+                   listing_pages_failed = EXCLUDED.listing_pages_failed,
+                   image_collection_fetches_queued = EXCLUDED.image_collection_fetches_queued,
+                   image_collection_fetches_failed = EXCLUDED.image_collection_fetches_failed,
+                   image_downloads_queued = EXCLUDED.image_downloads_queued,
+                   image_downloads_failed = EXCLUDED.image_downloads_failed
+            "#,
+            instance_id.as_str(),
+            heartbeat.source_id,
+            heartbeat.started_at,
+            heartbeat.reported_at,
+            heartbeat.state.as_str(),
+            heartbeat.concurrency,
+            heartbeat.image_collections_discovered,
+            heartbeat.image_collections_fetched,
+            heartbeat.images_stored,
+            heartbeat.stored_bytes,
+            heartbeat.listing_pages_queued,
+            heartbeat.listing_pages_failed,
+            heartbeat.image_collection_fetches_queued,
+            heartbeat.image_collection_fetches_failed,
+            heartbeat.image_downloads_queued,
+            heartbeat.image_downloads_failed
+        )
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("writing the Heartbeat of {instance_id}"))?;
+        match budget {
+            Some(budget) => sqlx::query!(
+                "INSERT INTO worker_heartbeat_budget (instance_id, budget)
+                 VALUES ($1::text::uuid, $2::bigint::byte_budget)
+                 ON CONFLICT (instance_id) DO UPDATE SET budget = EXCLUDED.budget",
+                instance_id.as_str(),
+                budget
+            )
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("writing the Heartbeat's budget of {instance_id}"))?,
+            None => sqlx::query!(
+                "DELETE FROM worker_heartbeat_budget WHERE instance_id = $1::text::uuid",
+                instance_id.as_str()
+            )
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("removing the Heartbeat's budget of {instance_id}"))?,
+        };
+        tx.commit().await.context("committing the Heartbeat")
     }
 
     /// The progress counts too large to repeat: the Images with a full
