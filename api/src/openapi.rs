@@ -23,7 +23,8 @@ use crate::routes::{
         crate::routes::designer,
         crate::routes::collections,
         crate::routes::collection,
-        crate::routes::cities
+        crate::routes::cities,
+        crate::routes::rendition
     ),
     components(schemas(
         DesignerItem,

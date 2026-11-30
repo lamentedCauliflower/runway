@@ -128,6 +128,23 @@ impl Storage {
         .context("reading the Client of an API key")
     }
 
+    /// The stored object a sha256 names, when some visible Image uses it.
+    /// `None` covers both an unknown object and one every Image using it hides.
+    pub async fn catalogue_rendition(&self, sha256: &[u8]) -> Result<Option<String>> {
+        sqlx::query_scalar!(
+            r#"
+            SELECT content_type::text AS "content_type!"
+              FROM stored_object
+             WHERE sha256 = $1::bytea::sha256_digest
+               AND stored_object_visible($1::bytea::sha256_digest)
+            "#,
+            sha256
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .context("reading a visible stored object")
+    }
+
     /// Up to `limit` surviving, visible Designers after `after`, in normalised
     /// name order. When more follow, the page's `next` is where to resume.
     pub async fn catalogue_designers(
