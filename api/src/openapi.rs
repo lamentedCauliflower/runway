@@ -24,6 +24,7 @@ use crate::routes::{
         crate::routes::collections,
         crate::routes::collection,
         crate::routes::image_collection_images,
+        crate::routes::images,
         crate::routes::image,
         crate::routes::cities,
         crate::routes::rendition

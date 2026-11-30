@@ -1,0 +1,104 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH RECURSIVE\n                designer_up (id, merged_into_id) AS (\n                    SELECT d.id, d.merged_into_id\n                      FROM designer d\n                     WHERE d.id = $1::bigint\n                    UNION ALL\n                    SELECT d.id, d.merged_into_id\n                      FROM designer d\n                      JOIN designer_up s ON d.id = s.merged_into_id\n                ),\n                designer_down (id) AS (\n                    SELECT id FROM designer_up WHERE merged_into_id IS NULL\n                    UNION ALL\n                    SELECT d.id\n                      FROM designer d\n                      JOIN designer_down s ON d.merged_into_id = s.id\n                ),\n                collection_chain (from_id, id, merged_into_id) AS (\n                    SELECT c.id, c.id, c.merged_into_id\n                      FROM collection c\n                    UNION ALL\n                    SELECT ch.from_id, c.id, c.merged_into_id\n                      FROM collection c\n                      JOIN collection_chain ch ON c.id = ch.merged_into_id\n                ),\n                survivors (from_id, id) AS (\n                    SELECT from_id, id\n                      FROM collection_chain\n                     WHERE merged_into_id IS NULL\n                ),\n                page AS (\n                    SELECT i.id,\n                           i.position::integer AS position,\n                           ic.id AS image_collection_id,\n                           c.id AS collection_id,\n                           c.season_year::smallint AS season_year,\n                           c.season_term AS season_term\n                      FROM image i\n                      JOIN image_collection ic\n                        ON ic.source_id = i.source_id\n                       AND ic.ref = i.image_collection_ref\n                      JOIN survivors s ON s.from_id = ic.collection_id\n                      JOIN collection c ON c.id = s.id\n                     WHERE image_visible(i.id)\n                       AND EXISTS (\n                           SELECT 1 FROM rendition r\n                            WHERE r.image_id = i.id\n                              AND r.kind = 'thumbnail'::rendition_kind\n                       )\n                       AND EXISTS (\n                           SELECT 1 FROM rendition r\n                            WHERE r.image_id = i.id\n                              AND r.kind = 'full'::rendition_kind\n                       )\n                       AND ($1::bigint IS NULL\n                            OR c.designer_id IN (SELECT id FROM designer_down))\n                       AND ($2::smallint IS NULL OR c.season_year = $2)\n                       AND ($3::text IS NULL OR c.season_term = $3::text::season_term)\n                       AND ($4::text IS NULL OR c.category = $4::text::category)\n                       AND ($5::text IS NULL OR c.gender = $5::text::gender)\n                       AND ($6::integer IS NULL OR EXISTS (\n                               SELECT 1 FROM collection_city cc\n                                WHERE cc.collection_id = c.id\n                                  AND cc.city_id = $6\n                           ))\n                       AND ($7::text IS NULL OR ic.kind = $7::text::image_collection_kind)\n                       AND ($8::smallint IS NULL\n                            OR (c.season_year, c.season_term, c.id)\n                               < ($8::smallint, $9::text::season_term, $10::bigint)\n                            OR ((c.season_year, c.season_term, c.id)\n                                = ($8::smallint, $9::text::season_term, $10::bigint)\n                                AND (ic.id, i.position, i.id)\n                                    > ($11::bigint, $12::integer, $13::bigint)))\n                     ORDER BY c.season_year DESC, c.season_term DESC, c.id DESC,\n                              ic.id, i.position, i.id\n                     LIMIT $14\n                )\n            SELECT id AS \"id!\",\n                   position AS \"position!\",\n                   image_collection_id AS \"image_collection_id!\",\n                   collection_id AS \"collection_id!\",\n                   season_year AS \"season_year!\",\n                   season_term AS \"season_term!: SeasonTerm\"\n              FROM page\n             ORDER BY season_year DESC, season_term DESC, collection_id DESC,\n                      image_collection_id, position, id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "image",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "position!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "image_collection_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "image_collection",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "collection_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "collection",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "season_year!",
+        "type_info": "Int2",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "season_term!: SeasonTerm",
+        "type_info": {
+          "Custom": {
+            "name": "season_term",
+            "kind": {
+              "Enum": [
+                "year_only",
+                "cruise",
+                "spring_summer",
+                "prefall",
+                "fall_winter"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "collection",
+            "name": "season_term"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int2",
+        "Text",
+        "Text",
+        "Text",
+        "Int4",
+        "Text",
+        "Int2",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int4",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      false,
+      false,
+      null,
+      false
+    ]
+  },
+  "hash": "5b8d0f5d8b663e957a8d7b08dcf83e42e3265a4d121a30c52f35b82874893556"
+}

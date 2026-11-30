@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use runway_storage::catalogue::{
     CatalogueCity, CatalogueCollection, CatalogueCollectionDetail, CatalogueImage,
-    CatalogueRendition, CollectionFilter, CollectionImageCollection,
+    CatalogueRendition, CollectionFilter, CollectionImageCollection, ImageFeedFilter,
 };
 use utoipa::ToSchema;
 
@@ -209,6 +209,88 @@ pub async fn collections(
     }))
 }
 
+/// List the Image feed: newest Season first by default, or 0014's fixed order
+/// walked from the seed's start key. Filters and the Image Collection kind
+/// narrow it; Hidden and incomplete Images are absent.
+#[utoipa::path(
+    get,
+    path = "/v1/images",
+    params(
+        ("order" = Option<String>, Query, description = "`newest` (the default) or `shuffle`."),
+        ("seed" = Option<String>, Query, description = "The shuffle seed, a whole number from 0 to 2^64 - 1; required with `order=shuffle`."),
+        ("page_size" = Option<i64>, Query, description = "The most items to return, 1 to 100; 25 when absent."),
+        ("cursor" = Option<String>, Query, description = "The opaque cursor of the previous page's next_cursor; absent for the first page."),
+        ("designer" = Option<i64>, Query, description = "A Designer's id; the Images of Designers merged into it count too."),
+        ("season_year" = Option<i16>, Query, description = "The Season's year."),
+        ("season_term" = Option<String>, Query, description = "The Season's term, such as `spring_summer`."),
+        ("category" = Option<String>, Query, description = "The Category, such as `ready_to_wear`."),
+        ("gender" = Option<String>, Query, description = "The Gender: `women` or `men`."),
+        ("city" = Option<i32>, Query, description = "A City's id, as `/v1/cities` lists it."),
+        ("kind" = Option<String>, Query, description = "The Image Collection's kind, such as `runway`."),
+    ),
+    responses(
+        (status = 200, body = ImageList),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn images(
+    State(state): State<AppState>,
+    Query(query): Query<ImageFeedQuery>,
+) -> Result<Json<ImageList>, ApiError> {
+    let page_size = page_size(query.page_size.as_deref())?;
+    let filter = query.filter()?;
+    let (items, next_cursor) = match query.order.as_deref().unwrap_or("newest") {
+        "newest" => {
+            let after = query
+                .cursor
+                .as_deref()
+                .map(cursor::decode_newest_image)
+                .transpose()?;
+            let page = state
+                .storage
+                .catalogue_images_newest(&filter, after.as_ref(), page_size)
+                .await
+                .map_err(ApiError::internal)?;
+            let next_cursor = page.next.as_ref().map(cursor::encode_newest_image);
+            let items = page
+                .images
+                .into_iter()
+                .map(|image| image_item(image, &state.public_url))
+                .collect();
+            (items, next_cursor)
+        }
+        "shuffle" => {
+            let seed = shuffle_seed(query.seed.as_deref())?;
+            let after = query
+                .cursor
+                .as_deref()
+                .map(cursor::decode_shuffle_image)
+                .transpose()?;
+            let page = state
+                .storage
+                .catalogue_images_shuffled(&filter, seed, after.as_ref(), page_size)
+                .await
+                .map_err(ApiError::internal)?;
+            let next_cursor = page.next.as_ref().map(cursor::encode_shuffle_image);
+            let items = page
+                .images
+                .into_iter()
+                .map(|image| image_item(image, &state.public_url))
+                .collect();
+            (items, next_cursor)
+        }
+        other => {
+            return Err(ApiError::bad_request(
+                "invalid_order",
+                format!("order must be newest or shuffle: {other:?}"),
+            ));
+        }
+    };
+    Ok(Json(ImageList { items, next_cursor }))
+}
+
 /// List a visible Image Collection's visible Images that have both Renditions,
 /// in position order, paged by an opaque keyset cursor. An Image its Source no
 /// longer lists is still returned; an unknown or Hidden Image Collection is
@@ -349,6 +431,58 @@ pub async fn collection(
 pub struct ImageQuery {
     pub page_size: Option<String>,
     pub cursor: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ImageFeedQuery {
+    pub order: Option<String>,
+    pub seed: Option<String>,
+    pub page_size: Option<String>,
+    pub cursor: Option<String>,
+    pub designer: Option<String>,
+    pub season_year: Option<String>,
+    pub season_term: Option<String>,
+    pub category: Option<String>,
+    pub gender: Option<String>,
+    pub city: Option<String>,
+    pub kind: Option<String>,
+}
+
+impl ImageFeedQuery {
+    fn filter(&self) -> Result<ImageFeedFilter, ApiError> {
+        Ok(ImageFeedFilter {
+            collection: CollectionFilter {
+                designer: number("designer", self.designer.as_deref())?,
+                season_year: number("season_year", self.season_year.as_deref())?,
+                season_term: value(
+                    "season_term",
+                    self.season_term.as_deref(),
+                    SeasonTerm::parse,
+                )?
+                .map(Into::into),
+                category: value("category", self.category.as_deref(), Category::parse)?
+                    .map(Into::into),
+                gender: value("gender", self.gender.as_deref(), Gender::parse)?.map(Into::into),
+                city: number("city", self.city.as_deref())?,
+            },
+            kind: value("kind", self.kind.as_deref(), ImageCollectionKind::parse)?.map(Into::into),
+        })
+    }
+}
+
+fn shuffle_seed(value: Option<&str>) -> Result<i64, ApiError> {
+    let Some(value) = value else {
+        return Err(ApiError::bad_request(
+            "invalid_seed",
+            "order=shuffle needs a seed from 0 to 18446744073709551615",
+        ));
+    };
+    value.parse::<u64>().map(|seed| seed as i64).map_err(|_| {
+        ApiError::bad_request(
+            "invalid_seed",
+            format!("seed must be a whole number from 0 to 18446744073709551615: {value:?}"),
+        )
+    })
 }
 
 fn image_item(image: CatalogueImage, public_url: &str) -> ImageItem {
@@ -552,6 +686,31 @@ pub enum ImageCollectionKind {
     Atmosphere,
     Backstage,
     Lookbook,
+}
+
+impl ImageCollectionKind {
+    fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "runway" => Self::Runway,
+            "details" => Self::Details,
+            "atmosphere" => Self::Atmosphere,
+            "backstage" => Self::Backstage,
+            "lookbook" => Self::Lookbook,
+            _ => return None,
+        })
+    }
+}
+
+impl From<ImageCollectionKind> for runway_storage::ImageCollectionKind {
+    fn from(kind: ImageCollectionKind) -> Self {
+        match kind {
+            ImageCollectionKind::Runway => Self::Runway,
+            ImageCollectionKind::Details => Self::Details,
+            ImageCollectionKind::Atmosphere => Self::Atmosphere,
+            ImageCollectionKind::Backstage => Self::Backstage,
+            ImageCollectionKind::Lookbook => Self::Lookbook,
+        }
+    }
 }
 
 impl From<runway_storage::ImageCollectionKind> for ImageCollectionKind {
