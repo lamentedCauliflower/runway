@@ -1,0 +1,44 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT d.id AS \"id!\",\n                   d.name::text AS \"name!\",\n                   normalise_name(d.name) AS \"normalised_name!\"\n              FROM designer d\n             WHERE d.merged_into_id IS NULL\n               AND NOT EXISTS (\n                   SELECT 1 FROM designer_hidden h WHERE h.designer_id = d.id\n               )\n               AND ($1::text IS NULL OR (normalise_name(d.name), d.id) > ($1, $2))\n             ORDER BY normalise_name(d.name), d.id\n             LIMIT $3\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "designer",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "normalised_name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "2fc836f3819d7d94beb05da19c8500c23eaf84c11faa2073bf1946de4a4b1709"
+}

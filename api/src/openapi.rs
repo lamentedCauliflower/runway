@@ -1,0 +1,37 @@
+//! The OpenAPI 3.1 document, generated from the handlers' types.
+
+use utoipa::OpenApi;
+use utoipa::openapi::OpenApi as Document;
+use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityRequirement, SecurityScheme};
+
+use crate::error::{ErrorBody, ErrorDetail};
+use crate::routes::{DesignerItem, DesignerList};
+
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "runway Catalogue API",
+        version = "0.1.0",
+        description = "The catalogue's Designers, Collections and Images, for Clients holding an API key."
+    ),
+    paths(crate::routes::designers),
+    components(schemas(DesignerItem, DesignerList, ErrorBody, ErrorDetail))
+)]
+struct ApiDoc;
+
+/// The document, declaring the bearer scheme every `/v1` call uses.
+pub fn document() -> Document {
+    let mut document = ApiDoc::openapi();
+    document
+        .components
+        .get_or_insert_with(Default::default)
+        .add_security_scheme(
+            "bearer",
+            SecurityScheme::Http(Http::new(HttpAuthScheme::Bearer)),
+        );
+    document.security = Some(vec![SecurityRequirement::new("bearer", [] as [&str; 0])]);
+    document
+}
+
+/// The browsable docs page: Scalar reads the document at `/v1/openapi.json`.
+pub const DOCS_HTML: &str = include_str!("docs.html");

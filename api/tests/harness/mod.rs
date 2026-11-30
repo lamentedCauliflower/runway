@@ -1,0 +1,445 @@
+//! The `runway-api` end-to-end harness: Postgres 18 and RustFS in containers,
+//! the real binary started with its settings in the environment, and seeding
+//! through SQL. A test asserts only through HTTP.
+//!
+//! Every test file shares this module, so a later ticket adds a file instead of
+//! editing another ticket's tests.
+
+#![allow(dead_code)]
+
+use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use reqwest::StatusCode;
+use runway_storage::{Settings, Storage};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use sqlx::postgres::{PgPool, PgPoolOptions};
+use testcontainers::core::IntoContainerPort;
+use testcontainers::runners::AsyncRunner;
+use testcontainers::{ContainerAsync, GenericImage, ImageExt};
+use tokio::net::TcpStream;
+use tokio::process::{Child, Command};
+use tokio::sync::OnceCell;
+
+const PASSWORD: &str = "runway";
+const ACCESS_KEY: &str = "runway";
+const SECRET_KEY: &str = "runway-secret";
+
+/// A password hash the `argon2id_phc` domain accepts; tests never sign in.
+const PASSWORD_HASH: &str =
+    "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$c29tZWhhc2hzb21laGFzaA";
+
+struct Containers {
+    _postgres: ContainerAsync<GenericImage>,
+    _rustfs: ContainerAsync<GenericImage>,
+    pg_port: u16,
+    s3_endpoint: String,
+}
+
+static CONTAINERS: OnceCell<Containers> = OnceCell::const_new();
+
+async fn containers() -> &'static Containers {
+    CONTAINERS
+        .get_or_init(|| async {
+            let postgres = GenericImage::new("docker.io/library/postgres", "18")
+                .with_exposed_port(5432.tcp())
+                .with_env_var("POSTGRES_USER", PASSWORD)
+                .with_env_var("POSTGRES_PASSWORD", PASSWORD)
+                .with_env_var("POSTGRES_DB", "runway")
+                .with_startup_timeout(Duration::from_secs(300))
+                .start()
+                .await
+                .expect("postgres:18 starts");
+            let pg_port = postgres
+                .get_host_port_ipv4(5432)
+                .await
+                .expect("the Postgres port");
+            wait_for_tcp(pg_port).await;
+
+            let rustfs = GenericImage::new("docker.io/rustfs/rustfs", "1.0.7")
+                .with_exposed_port(9000.tcp())
+                .with_env_var("RUSTFS_ACCESS_KEY", ACCESS_KEY)
+                .with_env_var("RUSTFS_SECRET_KEY", SECRET_KEY)
+                .with_startup_timeout(Duration::from_secs(300))
+                .start()
+                .await
+                .expect("rustfs/rustfs:1.0.7 starts");
+            let s3_port = rustfs
+                .get_host_port_ipv4(9000)
+                .await
+                .expect("the RustFS port");
+            wait_for_health(s3_port).await;
+
+            Containers {
+                pg_port,
+                s3_endpoint: format!("http://127.0.0.1:{s3_port}"),
+                _postgres: postgres,
+                _rustfs: rustfs,
+            }
+        })
+        .await
+}
+
+async fn wait_for_tcp(port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "nothing listens on 127.0.0.1:{port}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn wait_for_health(port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)).await {
+            let request = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+            let mut response = String::new();
+            if tokio::io::AsyncWriteExt::write_all(&mut stream, request.as_bytes())
+                .await
+                .is_ok()
+                && tokio::io::AsyncReadExt::read_to_string(&mut stream, &mut response)
+                    .await
+                    .is_ok()
+                && response.starts_with("HTTP/1.1 200")
+            {
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "RustFS never answered /health on 127.0.0.1:{port}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A fresh database and bucket, migrated, with a pool for seeding.
+pub struct TestEnv {
+    pub settings: Settings,
+    pub pool: PgPool,
+}
+
+pub async fn fresh_env() -> TestEnv {
+    let containers = containers().await;
+    let id = unique();
+    let database = format!("runway_api_test_{id}");
+
+    let mut admin = admin_connection(containers.pg_port).await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
+        .execute(&mut admin)
+        .await
+        .expect("create a fresh database");
+
+    let settings = Settings {
+        database_url: format!(
+            "postgres://{PASSWORD}:{PASSWORD}@127.0.0.1:{}/{database}",
+            containers.pg_port
+        ),
+        s3_endpoint: containers.s3_endpoint.clone(),
+        s3_region: "us-east-1".to_string(),
+        s3_bucket: format!("runway-api-test-{id}"),
+        s3_access_key_id: ACCESS_KEY.to_string(),
+        s3_secret_access_key: SECRET_KEY.to_string(),
+    };
+    let storage = Storage::connect(&settings)
+        .await
+        .expect("connect to the test database");
+    storage.migrate().await.expect("apply the migrations");
+    storage.ensure_bucket().await.expect("ensure the bucket");
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&settings.database_url)
+        .await
+        .expect("open the test database pool");
+    TestEnv { settings, pool }
+}
+
+fn unique() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+async fn admin_connection(pg_port: u16) -> sqlx::PgConnection {
+    let url = format!("postgres://{PASSWORD}:{PASSWORD}@127.0.0.1:{pg_port}/runway");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        if let Ok(mut connection) = <sqlx::PgConnection as sqlx::Connection>::connect(&url).await
+            && sqlx::query("SELECT 1")
+                .execute(&mut connection)
+                .await
+                .is_ok()
+        {
+            return connection;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Postgres on 127.0.0.1:{pg_port} never answered"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// The binary with the storage settings and JSON logs, and nothing else: a
+/// test adds the API settings it cares about.
+pub fn command(env: &TestEnv) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_runway-api"));
+    command
+        .env("DATABASE_URL", &env.settings.database_url)
+        .env("RUNWAY_S3_ENDPOINT", &env.settings.s3_endpoint)
+        .env("RUNWAY_S3_REGION", &env.settings.s3_region)
+        .env("RUNWAY_S3_BUCKET", &env.settings.s3_bucket)
+        .env("RUNWAY_S3_ACCESS_KEY_ID", &env.settings.s3_access_key_id)
+        .env(
+            "RUNWAY_S3_SECRET_ACCESS_KEY",
+            &env.settings.s3_secret_access_key,
+        )
+        .env("RUST_LOG", "info");
+    command
+}
+
+/// A free loopback port for one API.
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a loopback port");
+    listener.local_addr().expect("the port").port()
+}
+
+pub struct Api {
+    child: Child,
+    pub base_url: String,
+}
+
+impl Api {
+    /// Start the real binary and wait until it answers the OpenAPI document.
+    pub async fn start(env: &TestEnv, envs: &[(&str, &str)]) -> Self {
+        let port = free_port();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let mut command = command(env);
+        command
+            .env("RUNWAY_API_LISTEN", format!("127.0.0.1:{port}"))
+            .env("RUNWAY_API_PUBLIC_URL", &base_url)
+            .env("RUNWAY_API_CORS_ORIGINS", "")
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        for (name, value) in envs {
+            command.env(name, value);
+        }
+        let mut child = command.spawn().expect("the runway-api binary starts");
+
+        let client = reqwest::Client::new();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            if let Some(status) = child.try_wait().expect("the runway-api status") {
+                panic!("runway-api exited before it answered: {status}");
+            }
+            if let Ok(response) = client
+                .get(format!("{base_url}/v1/openapi.json"))
+                .send()
+                .await
+                && response.status() == StatusCode::OK
+            {
+                return Self { child, base_url };
+            }
+            assert!(
+                Instant::now() < deadline,
+                "runway-api never answered on {base_url}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base_url)
+    }
+
+    /// Stop with SIGTERM, which must exit 0.
+    pub async fn sigterm(mut self) -> ExitStatus {
+        let pid = self.child.id().expect("the runway-api has a pid");
+        Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .status()
+            .await
+            .expect("send SIGTERM to runway-api");
+        self.child.wait().await.expect("runway-api exits")
+    }
+}
+
+impl Drop for Api {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+// ---- Seeding, through SQL, so the tests assert only through HTTP. ----
+
+/// Register a Client and issue it one key, returning the key's id.
+pub async fn seed_client(env: &TestEnv, name: &str, key: &str) -> i64 {
+    let client_id: i64 =
+        sqlx::query_scalar("INSERT INTO client (name) VALUES ($1::text) RETURNING id")
+            .bind(name)
+            .fetch_one(&env.pool)
+            .await
+            .expect("register a Client");
+    let hash = Sha256::digest(key.as_bytes());
+    let prefix = &key[..4.min(key.len())];
+    sqlx::query_scalar(
+        "INSERT INTO api_key (client_id, key_hash, prefix)
+         VALUES ($1, $2::sha256_digest, $3::text) RETURNING id",
+    )
+    .bind(client_id)
+    .bind(hash.to_vec())
+    .bind(prefix)
+    .fetch_one(&env.pool)
+    .await
+    .expect("issue an API key")
+}
+
+/// Revoke a key returned by [`seed_client`].
+pub async fn revoke_key(env: &TestEnv, key_id: i64) {
+    sqlx::query("INSERT INTO api_key_revoked (api_key_id) VALUES ($1)")
+        .bind(key_id)
+        .execute(&env.pool)
+        .await
+        .expect("revoke the API key");
+}
+
+pub async fn seed_designer(env: &TestEnv, name: &str) -> i64 {
+    // A Designer needs at least one Source Link, which the deferred constraint
+    // trigger checks at commit, so seed the Source and the link with it.
+    let mut tx = env.pool.begin().await.expect("start a seeding transaction");
+    let source: i16 = sqlx::query_scalar(
+        "INSERT INTO source (name) VALUES ('firstview')
+         ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("seed a Source");
+    let id: i64 = sqlx::query_scalar("INSERT INTO designer (name) VALUES ($1::text) RETURNING id")
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("seed a Designer");
+    sqlx::query(
+        "INSERT INTO designer_source_link (designer_id, source_id, name)
+         VALUES ($1, $2, $3::text)",
+    )
+    .bind(id)
+    .bind(source)
+    .bind(name)
+    .execute(&mut *tx)
+    .await
+    .expect("link the Designer to its Source");
+    tx.commit().await.expect("commit the seeded Designer");
+    id
+}
+
+/// Seed a Designer merged into `survivor`, which must be a surviving Designer.
+pub async fn seed_merged_designer(env: &TestEnv, name: &str, survivor: i64) -> i64 {
+    let id = seed_designer(env, name).await;
+    sqlx::query("UPDATE designer SET merged_into_id = $1 WHERE id = $2")
+        .bind(survivor)
+        .bind(id)
+        .execute(&env.pool)
+        .await
+        .expect("merge the Designer");
+    id
+}
+
+/// Hide a Designer behind a seeded Admin.
+pub async fn seed_hidden_designer(env: &TestEnv, name: &str) -> i64 {
+    let id = seed_designer(env, name).await;
+    let admin: i64 = sqlx::query_scalar(
+        "INSERT INTO admin (login, password_hash) VALUES ('tester', $1::text)
+         ON CONFLICT (login) DO UPDATE SET login = EXCLUDED.login RETURNING id",
+    )
+    .bind(PASSWORD_HASH)
+    .fetch_one(&env.pool)
+    .await
+    .expect("seed an Admin");
+    sqlx::query("INSERT INTO designer_hidden (designer_id, hidden_by) VALUES ($1, $2)")
+        .bind(id)
+        .bind(admin)
+        .execute(&env.pool)
+        .await
+        .expect("hide the Designer");
+    id
+}
+
+/// The versions applied to the test database, as sqlx recorded them.
+pub async fn migrated_versions(env: &TestEnv) -> Vec<i64> {
+    sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success ORDER BY version")
+        .fetch_all(&env.pool)
+        .await
+        .expect("read _sqlx_migrations")
+}
+
+/// Record a migration newer than any the binary embeds, as a newer release
+/// would leave it.
+pub async fn record_newer_migration(env: &TestEnv, version: i64) {
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+         VALUES ($1, 'a migration newer than any this binary embeds', true, ''::bytea, 0)",
+    )
+    .bind(version)
+    .execute(&env.pool)
+    .await
+    .expect("record a newer migration");
+}
+
+/// Read one page of Designers through HTTP.
+pub async fn designers_page(
+    client: &reqwest::Client,
+    api: &Api,
+    key: &str,
+    page_size: i64,
+    cursor: Option<&str>,
+) -> Value {
+    let url = match cursor {
+        Some(cursor) => format!(
+            "{}?page_size={page_size}&cursor={cursor}",
+            api.url("/v1/designers")
+        ),
+        None => format!("{}?page_size={page_size}", api.url("/v1/designers")),
+    };
+    let response = client
+        .get(url)
+        .bearer_auth(key)
+        .send()
+        .await
+        .expect("GET /v1/designers");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "GET /v1/designers answers 200"
+    );
+    response.json().await.expect("a JSON page of Designers")
+}
+
+/// Assert a response is the JSON error shape, and return its code.
+pub async fn error_code(response: reqwest::Response) -> String {
+    let status = response.status();
+    let text = response.text().await.expect("an error body");
+    let value: Value = serde_json::from_str(&text)
+        .unwrap_or_else(|err| panic!("the error body is not JSON ({err}): {text}"));
+    assert!(
+        value["error"]["message"].is_string(),
+        "the error has a message: {text}"
+    );
+    assert!(
+        value["error"]["code"].is_string(),
+        "the error has a code: {text}"
+    );
+    assert_ne!(status, StatusCode::OK, "a failed request: {text}");
+    value["error"]["code"]
+        .as_str()
+        .expect("the error code is a string")
+        .to_string()
+}
