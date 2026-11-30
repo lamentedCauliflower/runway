@@ -44,6 +44,43 @@ pub struct CatalogueCollectionDetail {
     pub image_collections: Vec<CollectionImageCollection>,
 }
 
+/// One stored size of an Image, with the facts about its stored bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogueRendition {
+    pub sha256: Vec<u8>,
+    pub width: i32,
+    pub height: i32,
+    pub byte_size: i64,
+    pub content_type: String,
+}
+
+/// One visible Image with both Renditions, its Image Collection and its
+/// Collection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogueImage {
+    pub id: i64,
+    pub position: i32,
+    pub image_collection: CollectionImageCollection,
+    pub collection: CatalogueCollection,
+    pub thumbnail: CatalogueRendition,
+    pub full: CatalogueRendition,
+}
+
+/// Where an Images page stopped: the keyset position `(position, id)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImagePosition {
+    pub position: i32,
+    pub id: i64,
+}
+
+/// One page of an Image Collection's Images, in position order, and the
+/// position to continue after when there are more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImagePage {
+    pub images: Vec<CatalogueImage>,
+    pub next: Option<ImagePosition>,
+}
+
 /// The filters `GET /v1/collections` accepts; each is optional.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CollectionFilter {
@@ -626,6 +663,235 @@ impl Storage {
                 })
                 .collect(),
         }))
+    }
+
+    /// One page of a visible Image Collection's visible Images that have both
+    /// Renditions, in position order, after `after`. `None` when the Image
+    /// Collection is unknown or Hidden, so its list answers 404. An Image its
+    /// Source no longer lists is still returned.
+    pub async fn catalogue_image_collection_images(
+        &self,
+        image_collection: i64,
+        after: Option<&ImagePosition>,
+        limit: i64,
+    ) -> Result<Option<ImagePage>> {
+        let visible = sqlx::query_scalar!(
+            r#"SELECT image_collection_visible($1) AS "visible!""#,
+            image_collection
+        )
+        .fetch_one(&self.pool)
+        .await
+        .with_context(|| format!("reading Image Collection {image_collection}'s visibility"))?;
+        if !visible {
+            return Ok(None);
+        }
+
+        let mut rows = self
+            .catalogue_image_rows(Some(image_collection), None, after, limit + 1)
+            .await?;
+        let has_more = rows.len() as i64 > limit;
+        if has_more {
+            rows.truncate(limit as usize);
+        }
+        let next = if has_more {
+            rows.last().map(|row| ImagePosition {
+                position: row.position,
+                id: row.id,
+            })
+        } else {
+            None
+        };
+        Ok(Some(ImagePage {
+            images: rows.into_iter().map(image_from_row).collect(),
+            next,
+        }))
+    }
+
+    /// One visible Image with both Renditions. `None` when the id is unknown,
+    /// Hidden or short of a Rendition, so its detail answers 404.
+    pub async fn catalogue_image(&self, id: i64) -> Result<Option<CatalogueImage>> {
+        let mut rows = self.catalogue_image_rows(None, Some(id), None, 1).await?;
+        Ok(rows.pop().map(image_from_row))
+    }
+
+    /// The Image rows both reads share: the Image Collection filter selects a
+    /// list, the Image filter one Image, and `after` pages a list.
+    async fn catalogue_image_rows(
+        &self,
+        image_collection: Option<i64>,
+        image: Option<i64>,
+        after: Option<&ImagePosition>,
+        limit: i64,
+    ) -> Result<Vec<ImageRow>> {
+        sqlx::query_as!(
+            ImageRow,
+            r#"
+            WITH RECURSIVE page (
+                id, position, image_collection_id, image_collection_kind,
+                collection_id,
+                thumbnail_sha256, thumbnail_width, thumbnail_height,
+                thumbnail_byte_size, thumbnail_content_type,
+                full_sha256, full_width, full_height,
+                full_byte_size, full_content_type
+            ) AS (
+                SELECT i.id, i.position::integer, ic.id, ic.kind, ic.collection_id,
+                       rt.sha256, st.width::integer, st.height::integer,
+                       st.byte_size::bigint, st.content_type::text,
+                       rf.sha256, sf.width::integer, sf.height::integer,
+                       sf.byte_size::bigint, sf.content_type::text
+                  FROM image_collection ic
+                  JOIN image i
+                    ON i.source_id = ic.source_id
+                   AND i.image_collection_ref = ic.ref
+                  JOIN rendition rt
+                    ON rt.image_id = i.id AND rt.kind = 'thumbnail'::rendition_kind
+                  JOIN stored_object st ON st.sha256 = rt.sha256
+                  JOIN rendition rf
+                    ON rf.image_id = i.id AND rf.kind = 'full'::rendition_kind
+                  JOIN stored_object sf ON sf.sha256 = rf.sha256
+                 WHERE ($1::bigint IS NULL OR ic.id = $1::bigint)
+                   AND ($5::bigint IS NULL OR i.id = $5::bigint)
+                   AND image_visible(i.id)
+                   AND ($2::integer IS NULL
+                        OR (i.position, i.id) > ($2::integer, $3::bigint))
+                 ORDER BY i.position, i.id
+                 LIMIT $4
+            ),
+            collection_chain (from_id, id, merged_into_id) AS (
+                SELECT c.id, c.id, c.merged_into_id
+                  FROM collection c
+                 WHERE c.id IN (SELECT collection_id FROM page)
+                UNION ALL
+                SELECT ch.from_id, c.id, c.merged_into_id
+                  FROM collection c
+                  JOIN collection_chain ch ON c.id = ch.merged_into_id
+            ),
+            survivors (from_id, collection_id) AS (
+                SELECT from_id, id
+                  FROM collection_chain
+                 WHERE merged_into_id IS NULL
+            ),
+            designer_chain (from_id, id, name, merged_into_id) AS (
+                SELECT s.from_id, d.id, d.name::text, d.merged_into_id
+                  FROM survivors s
+                  JOIN collection c ON c.id = s.collection_id
+                  JOIN designer d ON d.id = c.designer_id
+                UNION ALL
+                SELECT ch.from_id, d.id, d.name::text, d.merged_into_id
+                  FROM designer d
+                  JOIN designer_chain ch ON d.id = ch.merged_into_id
+            )
+            SELECT p.id AS "id!",
+                   p.position AS "position!",
+                   p.image_collection_id AS "image_collection_id!",
+                   p.image_collection_kind AS "image_collection_kind!: ImageCollectionKind",
+                   c.id AS "collection_id!",
+                   dch.id AS "designer_id!",
+                   dch.name AS "designer_name!",
+                   c.season_year::smallint AS "season_year!",
+                   c.season_term AS "season_term!: SeasonTerm",
+                   c.category AS "category!: Category",
+                   c.gender AS "gender!: Gender",
+                   ct.id AS "city_id?",
+                   ct.name::text AS "city_name",
+                   ct.country::text AS "city_country",
+                   p.thumbnail_sha256 AS "thumbnail_sha256!",
+                   p.thumbnail_width AS "thumbnail_width!",
+                   p.thumbnail_height AS "thumbnail_height!",
+                   p.thumbnail_byte_size AS "thumbnail_byte_size!",
+                   p.thumbnail_content_type AS "thumbnail_content_type!",
+                   p.full_sha256 AS "full_sha256!",
+                   p.full_width AS "full_width!",
+                   p.full_height AS "full_height!",
+                   p.full_byte_size AS "full_byte_size!",
+                   p.full_content_type AS "full_content_type!"
+              FROM page p
+              JOIN survivors s ON s.from_id = p.collection_id
+              JOIN collection c ON c.id = s.collection_id
+              JOIN designer_chain dch
+                ON dch.from_id = s.from_id AND dch.merged_into_id IS NULL
+              LEFT JOIN collection_city cc ON cc.collection_id = c.id
+              LEFT JOIN city ct ON ct.id = cc.city_id
+             ORDER BY p.position, p.id
+            "#,
+            image_collection,
+            after.map(|position| position.position),
+            after.map(|position| position.id),
+            limit,
+            image
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("reading a page of Images")
+    }
+}
+
+/// One Image row with its Collection, resolved through both Merge chains,
+/// and both Renditions.
+#[derive(Debug, sqlx::FromRow)]
+struct ImageRow {
+    id: i64,
+    position: i32,
+    image_collection_id: i64,
+    image_collection_kind: ImageCollectionKind,
+    collection_id: i64,
+    designer_id: i64,
+    designer_name: String,
+    season_year: i16,
+    season_term: SeasonTerm,
+    category: Category,
+    gender: Gender,
+    city_id: Option<i32>,
+    city_name: Option<String>,
+    city_country: Option<String>,
+    thumbnail_sha256: Vec<u8>,
+    thumbnail_width: i32,
+    thumbnail_height: i32,
+    thumbnail_byte_size: i64,
+    thumbnail_content_type: String,
+    full_sha256: Vec<u8>,
+    full_width: i32,
+    full_height: i32,
+    full_byte_size: i64,
+    full_content_type: String,
+}
+
+fn image_from_row(row: ImageRow) -> CatalogueImage {
+    CatalogueImage {
+        id: row.id,
+        position: row.position,
+        image_collection: CollectionImageCollection {
+            id: row.image_collection_id,
+            kind: row.image_collection_kind,
+        },
+        collection: CatalogueCollection {
+            id: row.collection_id,
+            designer: Designer {
+                id: row.designer_id,
+                name: row.designer_name,
+            },
+            season: Season {
+                year: row.season_year,
+                term: row.season_term,
+            },
+            category: row.category,
+            gender: row.gender,
+            city: city(row.city_id, row.city_name, row.city_country),
+        },
+        thumbnail: CatalogueRendition {
+            sha256: row.thumbnail_sha256,
+            width: row.thumbnail_width,
+            height: row.thumbnail_height,
+            byte_size: row.thumbnail_byte_size,
+            content_type: row.thumbnail_content_type,
+        },
+        full: CatalogueRendition {
+            sha256: row.full_sha256,
+            width: row.full_width,
+            height: row.full_height,
+            byte_size: row.full_byte_size,
+            content_type: row.full_content_type,
+        },
     }
 }
 

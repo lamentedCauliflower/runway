@@ -7,8 +7,8 @@ use axum::http::header::{self, HeaderValue};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use runway_storage::catalogue::{
-    CatalogueCity, CatalogueCollection, CatalogueCollectionDetail, CollectionFilter,
-    CollectionImageCollection,
+    CatalogueCity, CatalogueCollection, CatalogueCollectionDetail, CatalogueImage,
+    CatalogueRendition, CollectionFilter, CollectionImageCollection,
 };
 use utoipa::ToSchema;
 
@@ -209,6 +209,89 @@ pub async fn collections(
     }))
 }
 
+/// List a visible Image Collection's visible Images that have both Renditions,
+/// in position order, paged by an opaque keyset cursor. An Image its Source no
+/// longer lists is still returned; an unknown or Hidden Image Collection is
+/// 404.
+#[utoipa::path(
+    get,
+    path = "/v1/image-collections/{id}/images",
+    params(
+        ("id" = i64, Path, description = "The Image Collection's id."),
+        ("page_size" = Option<i64>, Query, description = "The most items to return, 1 to 100; 25 when absent."),
+        ("cursor" = Option<String>, Query, description = "The opaque cursor of the previous page's next_cursor; absent for the first page."),
+    ),
+    responses(
+        (status = 200, body = ImageList),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn image_collection_images(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<ImageQuery>,
+) -> Result<Json<ImageList>, ApiError> {
+    let Ok(id) = id.parse::<i64>() else {
+        return Err(ApiError::not_found());
+    };
+    let page_size = page_size(query.page_size.as_deref())?;
+    let after = query
+        .cursor
+        .as_deref()
+        .map(cursor::decode_image)
+        .transpose()?;
+    let Some(page) = state
+        .storage
+        .catalogue_image_collection_images(id, after.as_ref(), page_size)
+        .await
+        .map_err(ApiError::internal)?
+    else {
+        return Err(ApiError::not_found());
+    };
+    Ok(Json(ImageList {
+        items: page
+            .images
+            .into_iter()
+            .map(|image| image_item(image, &state.public_url))
+            .collect(),
+        next_cursor: page.next.as_ref().map(cursor::encode_image),
+    }))
+}
+
+/// One visible Image with both Renditions. An unknown, Hidden or incomplete
+/// Image is 404.
+#[utoipa::path(
+    get,
+    path = "/v1/images/{id}",
+    params(
+        ("id" = i64, Path, description = "The Image's id."),
+    ),
+    responses(
+        (status = 200, body = ImageItem),
+        (status = 401, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn image(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<ImageItem>, ApiError> {
+    let Ok(id) = id.parse::<i64>() else {
+        return Err(ApiError::not_found());
+    };
+    let found = state
+        .storage
+        .catalogue_image(id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(ApiError::not_found)?;
+    Ok(Json(image_item(found, &state.public_url)))
+}
+
 /// Every City, in name order, so a UI can offer the filter.
 #[utoipa::path(
     get,
@@ -260,6 +343,39 @@ pub async fn collection(
         .map_err(ApiError::internal)?
         .ok_or_else(ApiError::not_found)?;
     Ok(Json(CollectionDetail::from(detail)))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ImageQuery {
+    pub page_size: Option<String>,
+    pub cursor: Option<String>,
+}
+
+fn image_item(image: CatalogueImage, public_url: &str) -> ImageItem {
+    ImageItem {
+        id: image.id,
+        position: image.position,
+        image_collection: ImageCollectionItem::from(image.image_collection),
+        collection: CollectionItem::from(image.collection),
+        renditions: ImageRenditions {
+            thumbnail: rendition_item(image.thumbnail, public_url),
+            full: rendition_item(image.full, public_url),
+        },
+    }
+}
+
+fn rendition_item(rendition: CatalogueRendition, public_url: &str) -> ImageRendition {
+    ImageRendition {
+        url: format!(
+            "{}/v1/renditions/{}",
+            public_url.trim_end_matches('/'),
+            hex(&rendition.sha256)
+        ),
+        width: rendition.width,
+        height: rendition.height,
+        byte_size: rendition.byte_size,
+        content_type: rendition.content_type,
+    }
 }
 
 fn designer_item(designer: runway_storage::Designer) -> DesignerItem {
@@ -514,6 +630,43 @@ pub struct CollectionDetail {
 pub struct CityList {
     pub items: Vec<CityItem>,
     /// Always `null`: the Cities are never paged.
+    pub next_cursor: Option<String>,
+}
+
+/// One stored size of an Image.
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct ImageRendition {
+    /// `RUNWAY_API_PUBLIC_URL` and the sha256 of the stored bytes.
+    pub url: String,
+    pub width: i32,
+    pub height: i32,
+    pub byte_size: i64,
+    pub content_type: String,
+}
+
+/// An Image's two Renditions, which a masonry layout needs before it loads.
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct ImageRenditions {
+    pub thumbnail: ImageRendition,
+    pub full: ImageRendition,
+}
+
+/// One Image, with its position, its Image Collection and its Collection.
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct ImageItem {
+    pub id: i64,
+    /// The 0-based position in the Image Collection.
+    pub position: i32,
+    pub image_collection: ImageCollectionItem,
+    pub collection: CollectionItem,
+    pub renditions: ImageRenditions,
+}
+
+/// A page of an Image Collection's Images, in position order.
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct ImageList {
+    pub items: Vec<ImageItem>,
+    /// The opaque cursor of the next page, or `null` on the last page.
     pub next_cursor: Option<String>,
 }
 

@@ -84,7 +84,12 @@ async fn run() -> Result<()> {
         "runway-api is serving the Catalogue API"
     );
 
-    let app = app::router(storage, openapi::document(), cors(&settings));
+    let app = app::router(
+        storage,
+        openapi::document(),
+        cors(&settings),
+        settings.public_url.clone(),
+    );
     let mut stop = shutdown.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move { stop.wait().await })

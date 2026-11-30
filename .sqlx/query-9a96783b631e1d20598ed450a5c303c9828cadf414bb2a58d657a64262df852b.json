@@ -1,0 +1,286 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH RECURSIVE page (\n                id, position, image_collection_id, image_collection_kind,\n                collection_id,\n                thumbnail_sha256, thumbnail_width, thumbnail_height,\n                thumbnail_byte_size, thumbnail_content_type,\n                full_sha256, full_width, full_height,\n                full_byte_size, full_content_type\n            ) AS (\n                SELECT i.id, i.position::integer, ic.id, ic.kind, ic.collection_id,\n                       rt.sha256, st.width::integer, st.height::integer,\n                       st.byte_size::bigint, st.content_type::text,\n                       rf.sha256, sf.width::integer, sf.height::integer,\n                       sf.byte_size::bigint, sf.content_type::text\n                  FROM image_collection ic\n                  JOIN image i\n                    ON i.source_id = ic.source_id\n                   AND i.image_collection_ref = ic.ref\n                  JOIN rendition rt\n                    ON rt.image_id = i.id AND rt.kind = 'thumbnail'::rendition_kind\n                  JOIN stored_object st ON st.sha256 = rt.sha256\n                  JOIN rendition rf\n                    ON rf.image_id = i.id AND rf.kind = 'full'::rendition_kind\n                  JOIN stored_object sf ON sf.sha256 = rf.sha256\n                 WHERE ($1::bigint IS NULL OR ic.id = $1::bigint)\n                   AND ($5::bigint IS NULL OR i.id = $5::bigint)\n                   AND image_visible(i.id)\n                   AND ($2::integer IS NULL\n                        OR (i.position, i.id) > ($2::integer, $3::bigint))\n                 ORDER BY i.position, i.id\n                 LIMIT $4\n            ),\n            collection_chain (from_id, id, merged_into_id) AS (\n                SELECT c.id, c.id, c.merged_into_id\n                  FROM collection c\n                 WHERE c.id IN (SELECT collection_id FROM page)\n                UNION ALL\n                SELECT ch.from_id, c.id, c.merged_into_id\n                  FROM collection c\n                  JOIN collection_chain ch ON c.id = ch.merged_into_id\n            ),\n            survivors (from_id, collection_id) AS (\n                SELECT from_id, id\n                  FROM collection_chain\n                 WHERE merged_into_id IS NULL\n            ),\n            designer_chain (from_id, id, name, merged_into_id) AS (\n                SELECT s.from_id, d.id, d.name::text, d.merged_into_id\n                  FROM survivors s\n                  JOIN collection c ON c.id = s.collection_id\n                  JOIN designer d ON d.id = c.designer_id\n                UNION ALL\n                SELECT ch.from_id, d.id, d.name::text, d.merged_into_id\n                  FROM designer d\n                  JOIN designer_chain ch ON d.id = ch.merged_into_id\n            )\n            SELECT p.id AS \"id!\",\n                   p.position AS \"position!\",\n                   p.image_collection_id AS \"image_collection_id!\",\n                   p.image_collection_kind AS \"image_collection_kind!: ImageCollectionKind\",\n                   c.id AS \"collection_id!\",\n                   dch.id AS \"designer_id!\",\n                   dch.name AS \"designer_name!\",\n                   c.season_year::smallint AS \"season_year!\",\n                   c.season_term AS \"season_term!: SeasonTerm\",\n                   c.category AS \"category!: Category\",\n                   c.gender AS \"gender!: Gender\",\n                   ct.id AS \"city_id?\",\n                   ct.name::text AS \"city_name\",\n                   ct.country::text AS \"city_country\",\n                   p.thumbnail_sha256 AS \"thumbnail_sha256!\",\n                   p.thumbnail_width AS \"thumbnail_width!\",\n                   p.thumbnail_height AS \"thumbnail_height!\",\n                   p.thumbnail_byte_size AS \"thumbnail_byte_size!\",\n                   p.thumbnail_content_type AS \"thumbnail_content_type!\",\n                   p.full_sha256 AS \"full_sha256!\",\n                   p.full_width AS \"full_width!\",\n                   p.full_height AS \"full_height!\",\n                   p.full_byte_size AS \"full_byte_size!\",\n                   p.full_content_type AS \"full_content_type!\"\n              FROM page p\n              JOIN survivors s ON s.from_id = p.collection_id\n              JOIN collection c ON c.id = s.collection_id\n              JOIN designer_chain dch\n                ON dch.from_id = s.from_id AND dch.merged_into_id IS NULL\n              LEFT JOIN collection_city cc ON cc.collection_id = c.id\n              LEFT JOIN city ct ON ct.id = cc.city_id\n             ORDER BY p.position, p.id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "image",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "position!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "image_collection_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "image_collection",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "image_collection_kind!: ImageCollectionKind",
+        "type_info": {
+          "Custom": {
+            "name": "image_collection_kind",
+            "kind": {
+              "Enum": [
+                "runway",
+                "details",
+                "atmosphere",
+                "backstage",
+                "lookbook"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "image_collection",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "collection_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "collection",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "designer_id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "designer_name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "season_year!",
+        "type_info": "Int2",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "season_term!: SeasonTerm",
+        "type_info": {
+          "Custom": {
+            "name": "season_term",
+            "kind": {
+              "Enum": [
+                "year_only",
+                "cruise",
+                "spring_summer",
+                "prefall",
+                "fall_winter"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "collection",
+            "name": "season_term"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "category!: Category",
+        "type_info": {
+          "Custom": {
+            "name": "category",
+            "kind": {
+              "Enum": [
+                "ready_to_wear",
+                "haute_couture",
+                "swim",
+                "bridal"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "collection",
+            "name": "category"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "gender!: Gender",
+        "type_info": {
+          "Custom": {
+            "name": "gender",
+            "kind": {
+              "Enum": [
+                "women",
+                "men"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "collection",
+            "name": "gender"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "city_id?",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "city",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "city_name",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "city_country",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "thumbnail_sha256!",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "rendition",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "thumbnail_width!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "thumbnail_height!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 17,
+        "name": "thumbnail_byte_size!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 18,
+        "name": "thumbnail_content_type!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 19,
+        "name": "full_sha256!",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "rendition",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "full_width!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 21,
+        "name": "full_height!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 22,
+        "name": "full_byte_size!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 23,
+        "name": "full_content_type!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      false,
+      false,
+      false,
+      null,
+      null,
+      null,
+      false,
+      false,
+      false,
+      true,
+      null,
+      null,
+      false,
+      null,
+      null,
+      null,
+      null,
+      false,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "9a96783b631e1d20598ed450a5c303c9828cadf414bb2a58d657a64262df852b"
+}

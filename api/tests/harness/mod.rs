@@ -426,6 +426,34 @@ pub async fn seed_image(
     }
 }
 
+/// An Image of `image_collection` at `position`, listed or not, named by
+/// `reference`.
+pub async fn seed_image_at(
+    env: &TestEnv,
+    image_collection: i64,
+    reference: &str,
+    position: i32,
+    listed: bool,
+) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO image
+             (source_id, ref, url, image_collection_ref, position, listed, last_seen_at)
+         SELECT ic.source_id, $2::text, $3::text, ic.ref,
+                $4::int::image_position, $5, now()
+           FROM image_collection ic
+          WHERE ic.id = $1
+         RETURNING id",
+    )
+    .bind(image_collection)
+    .bind(reference)
+    .bind(format!("https://firstview.example/{reference}"))
+    .bind(position)
+    .bind(listed)
+    .fetch_one(&env.pool)
+    .await
+    .expect("seed an Image at a position")
+}
+
 /// Hide a Designer behind a seeded Admin.
 pub async fn seed_hidden_designer(env: &TestEnv, name: &str) -> i64 {
     let id = seed_designer(env, name).await;

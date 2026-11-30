@@ -7,8 +7,8 @@ use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityRequirement, Secur
 use crate::error::{ErrorBody, ErrorDetail};
 use crate::routes::{
     Category, CityItem, CityList, CollectionDetail, CollectionItem, CollectionList, DesignerDetail,
-    DesignerItem, DesignerList, Gender, ImageCollectionItem, ImageCollectionKind, SeasonItem,
-    SeasonTerm,
+    DesignerItem, DesignerList, Gender, ImageCollectionItem, ImageCollectionKind, ImageItem,
+    ImageList, ImageRendition, ImageRenditions, SeasonItem, SeasonTerm,
 };
 
 #[derive(OpenApi)]
@@ -23,6 +23,8 @@ use crate::routes::{
         crate::routes::designer,
         crate::routes::collections,
         crate::routes::collection,
+        crate::routes::image_collection_images,
+        crate::routes::image,
         crate::routes::cities,
         crate::routes::rendition
     ),
@@ -41,6 +43,10 @@ use crate::routes::{
         CityList,
         ImageCollectionItem,
         ImageCollectionKind,
+        ImageItem,
+        ImageList,
+        ImageRendition,
+        ImageRenditions,
         ErrorBody,
         ErrorDetail
     ))
