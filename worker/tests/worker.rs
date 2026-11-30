@@ -969,8 +969,8 @@ async fn fresh_worker_migrates_creates_the_bucket_and_registers_firstview() {
 
     assert_eq!(
         migrated_versions(&env.settings).await,
-        (1..=7).collect::<Vec<i64>>(),
-        "the Worker applies migrations 0001 to 0007"
+        (1..=23).collect::<Vec<i64>>(),
+        "the Worker applies every embedded migration"
     );
 
     let storage = Storage::connect(&env.settings)
