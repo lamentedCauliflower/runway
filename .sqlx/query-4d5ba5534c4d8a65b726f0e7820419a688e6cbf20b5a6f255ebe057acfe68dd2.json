@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO worker_heartbeat_budget (instance_id, budget)\n                 VALUES ($1::text::uuid, $2::bigint::byte_budget)\n                 ON CONFLICT (instance_id) DO UPDATE SET budget = EXCLUDED.budget",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4d5ba5534c4d8a65b726f0e7820419a688e6cbf20b5a6f255ebe057acfe68dd2"
+}

@@ -29,6 +29,8 @@ At startup it connects to Postgres and S3 (waiting for them if they do not answe
 
 **Logs** are one JSON line per event on stdout, each with its fields, including a `step`, under `fields` (`connect`, `migrate`, `discovery`, `progress`, `stop`, ...). Every `RUNWAY_PROGRESS_INTERVAL` a `step: "progress"` line carries the counts: Image Collections discovered and fetched, Images and bytes stored, the budget when one is set, the Source's current concurrency, and the queued and failed units of each queue.
 
+**Heartbeat.** Each start makes an instance id and writes one `worker_heartbeat` row, which it refreshes every `RUNWAY_HEARTBEAT_INTERVAL` with the state it is in (`starting`, `discovering`, `fetching` or `waiting_for_refresh`), the current concurrency and the figures of its progress line. It counts no large table for it: the running figures are in memory, and the counts of the small tables are those of the last progress line. A clean stop writes a final `stopping` row. The Storage Budget the Worker applies is in `worker_heartbeat_budget`, and no row means no budget. A failed write is logged and does not stop the crawl. The Admin Console reads these rows ([ADR 0009](docs/adr/0009-worker-control-in-postgres.md)).
+
 A setting the Worker cannot parse makes it exit non-zero, naming the setting. A wrong `DATABASE_URL` or S3 setting does not: the Worker retries every second and logs `step: "storage"` with the error until the services answer.
 
 ## Configuration
@@ -57,6 +59,7 @@ These are all the environment variables the Worker reads. A duration is [humanti
 | `RUNWAY_REFRESH_INTERVAL` | `6h` | How long Fetch and the Image downloads run before the next Refresh, and how old a listing's last completed walk must be for that Refresh to walk it again. A backlog does not delay it. |
 | `RUNWAY_RECHECK_AGE` | `7d` | How old an Image Collection's last check must be for a Refresh to enqueue a Recheck of it. |
 | `RUNWAY_PROGRESS_INTERVAL` | `60s` | How often the Worker logs a progress line. |
+| `RUNWAY_HEARTBEAT_INTERVAL` | `5s` | How often the Worker writes its Heartbeat to Postgres. |
 | `RUST_LOG` | `info` | The log filter, in [`EnvFilter` syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html), such as `warn` or `runway_worker=debug`. |
 
 Changing `RUNWAY_CRAWL_ORDER` or `RUNWAY_CRAWL_SEED` applies only to work enqueued afterwards. Work already queued keeps the key it was given, so a running crawl does not re-order what it has already discovered, fetched or queued to download.

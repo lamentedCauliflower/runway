@@ -4034,3 +4034,188 @@ async fn an_invalid_concurrency_exits_non_zero_and_names_it() {
         "the error names RUNWAY_CONCURRENCY: {text}"
     );
 }
+
+/// One Worker instance's Heartbeat, as the Worker wrote it.
+#[derive(Debug, sqlx::FromRow)]
+struct HeartbeatRow {
+    instance_id: String,
+    state: String,
+    started_at: chrono::DateTime<chrono::Utc>,
+    reported_at: chrono::DateTime<chrono::Utc>,
+    concurrency: i64,
+    images_stored: i64,
+    stored_bytes: i64,
+}
+
+async fn heartbeats(settings: &Settings) -> Result<Vec<HeartbeatRow>, sqlx::Error> {
+    sqlx::query_as::<_, HeartbeatRow>(
+        "SELECT instance_id::text AS instance_id, state::text AS state,
+                started_at, reported_at,
+                concurrency::bigint AS concurrency,
+                images_stored::bigint AS images_stored,
+                stored_bytes::bigint AS stored_bytes
+           FROM worker_heartbeat
+          ORDER BY started_at",
+    )
+    .fetch_all(&mut connection(settings).await)
+    .await
+}
+
+/// The Heartbeat row, once the Worker has migrated the fresh database.
+async fn heartbeat(settings: &Settings) -> Option<HeartbeatRow> {
+    match heartbeats(settings).await {
+        Ok(rows) => rows.into_iter().next_back(),
+        // 42P01: the Worker has not applied the migrations yet.
+        Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42P01") => None,
+        Err(err) => panic!("read the Heartbeats: {err}"),
+    }
+}
+
+/// Poll until the Worker's Heartbeat reports `wanted`, or panic naming the
+/// states it did report.
+async fn until_heartbeat_state(settings: &Settings, wanted: &str) -> HeartbeatRow {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut seen = Vec::new();
+    loop {
+        if let Some(row) = heartbeat(settings).await {
+            if !seen.contains(&row.state) {
+                seen.push(row.state.clone());
+            }
+            if row.state == wanted {
+                return row;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the Heartbeat never reported {wanted}; it reported {seen:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The Storage Budget the Heartbeat's instance applies, if it wrote one.
+async fn heartbeat_budget(settings: &Settings) -> Option<i64> {
+    sqlx::query_scalar("SELECT budget::bigint FROM worker_heartbeat_budget")
+        .fetch_optional(&mut connection(settings).await)
+        .await
+        .expect("read the Heartbeat's Storage Budget")
+}
+
+#[tokio::test]
+async fn the_heartbeat_appears_and_its_figures_advance_through_the_crawl() {
+    let env = fresh_env().await;
+    // A delay per response keeps Discovery and Fetch long enough that a
+    // Heartbeat lands in each.
+    let fake = FakeFirstView::start();
+    fake.set_delay(Duration::from_millis(100));
+    let worker = Worker::start_with_env(
+        &env.settings,
+        &fake,
+        &[("RUNWAY_HEARTBEAT_INTERVAL", "20ms")],
+    )
+    .await;
+
+    let discovering = until_heartbeat_state(&env.settings, "discovering").await;
+    assert!(
+        uuid::Uuid::parse_str(&discovering.instance_id).is_ok(),
+        "the Heartbeat is keyed by a uuid instance id: {}",
+        discovering.instance_id
+    );
+    assert!(
+        discovering.reported_at >= discovering.started_at,
+        "a report cannot predate the start: {discovering:?}"
+    );
+    assert_eq!(
+        discovering.concurrency, 1,
+        "the Heartbeat carries the concurrency"
+    );
+    until_heartbeat_state(&env.settings, "fetching").await;
+    let waiting = until_heartbeat_state(&env.settings, "waiting_for_refresh").await;
+
+    assert!(
+        waiting.reported_at > discovering.reported_at,
+        "the reported time advances: {:?} then {:?}",
+        discovering.reported_at,
+        waiting.reported_at
+    );
+    assert!(
+        waiting.images_stored > discovering.images_stored
+            && waiting.stored_bytes > discovering.stored_bytes,
+        "the figures advance: {:?} then {:?}",
+        discovering,
+        waiting
+    );
+    assert_eq!(
+        heartbeat_budget(&env.settings).await,
+        None,
+        "a Worker with no Storage Budget writes no budget row"
+    );
+
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
+    assert!(
+        heartbeat(&env.settings)
+            .await
+            .is_some_and(|row| row.state == "stopping"),
+        "a clean stop writes a final stopping Heartbeat"
+    );
+}
+
+#[tokio::test]
+async fn the_heartbeat_holds_the_storage_budget_and_stops_when_the_worker_stops() {
+    let env = fresh_env().await;
+    let budget = 10_000_000_000_i64;
+    let worker = Worker::start_with_options(
+        &env.settings,
+        fake_firstview(),
+        &[("RUNWAY_HEARTBEAT_INTERVAL", "20ms")],
+        None,
+        Some(budget),
+    )
+    .await;
+
+    until_heartbeat_state(&env.settings, "waiting_for_refresh").await;
+    assert_eq!(
+        heartbeat_budget(&env.settings).await,
+        Some(budget),
+        "the budget row holds the Storage Budget the Worker applies"
+    );
+
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
+    let stopping = heartbeat(&env.settings)
+        .await
+        .expect("the Worker left its Heartbeat row");
+    assert_eq!(stopping.state, "stopping");
+}
+
+#[tokio::test]
+async fn an_invalid_heartbeat_interval_exits_non_zero_and_names_it() {
+    let env = fresh_env().await;
+    for value in ["soon", "0s"] {
+        let output = worker_command(&env.settings)
+            .env("RUNWAY_HEARTBEAT_INTERVAL", value)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the Worker binary starts")
+            .wait_with_output()
+            .await
+            .expect("the Worker exits");
+
+        assert!(
+            !output.status.success(),
+            "RUNWAY_HEARTBEAT_INTERVAL={value} exits non-zero, got {}",
+            output.status
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            text.contains("RUNWAY_HEARTBEAT_INTERVAL"),
+            "the error names RUNWAY_HEARTBEAT_INTERVAL: {text}"
+        );
+    }
+}
