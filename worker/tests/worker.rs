@@ -17,6 +17,7 @@ use runway_storage::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use sqlx::migrate::Migrator;
 use testcontainers::core::IntoContainerPort;
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
@@ -28,6 +29,9 @@ use tokio::sync::OnceCell;
 const PASSWORD: &str = "runway";
 const ACCESS_KEY: &str = "runway";
 const SECRET_KEY: &str = "runway-secret";
+
+/// The embedded migrations, so a test can apply them up to a version.
+static MIGRATIONS: Migrator = sqlx::migrate!("../migrations");
 
 /// One Postgres and one RustFS per test binary, as the ticket asks.
 struct Containers {
@@ -914,6 +918,38 @@ async fn migrated_versions(settings: &Settings) -> Vec<i64> {
         .expect("read _sqlx_migrations")
 }
 
+fn embedded_versions() -> Vec<i64> {
+    MIGRATIONS
+        .iter()
+        .map(|migration| migration.version)
+        .collect()
+}
+
+/// Apply the embedded migrations the way sqlx does, up to a version when a
+/// test interrupts them there.
+async fn apply_migrations(settings: &Settings, target: Option<i64>) {
+    let mut connection = connection(settings).await;
+    match target {
+        Some(target) => MIGRATIONS.run_to(target, &mut connection).await,
+        None => MIGRATIONS.run(&mut connection).await,
+    }
+    .expect("apply the embedded migrations");
+}
+
+async fn invalid_indexes(settings: &Settings) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT c.relname::text
+           FROM pg_index i
+           JOIN pg_class c ON c.oid = i.indexrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE NOT i.indisvalid AND n.nspname = current_schema()
+          ORDER BY c.relname",
+    )
+    .fetch_all(&mut connection(settings).await)
+    .await
+    .expect("read the INVALID indexes")
+}
+
 async fn object_keys(settings: &Settings) -> Vec<String> {
     let response = s3_client(settings)
         .list_objects_v2()
@@ -969,7 +1005,7 @@ async fn fresh_worker_migrates_creates_the_bucket_and_registers_firstview() {
 
     assert_eq!(
         migrated_versions(&env.settings).await,
-        (1..=23).collect::<Vec<i64>>(),
+        embedded_versions(),
         "the Worker applies every embedded migration"
     );
 
@@ -993,6 +1029,114 @@ async fn fresh_worker_migrates_creates_the_bucket_and_registers_firstview() {
         "SIGTERM exits 0, got {status}; stderr: {stderr}"
     );
     assert_every_line_is_json(&logs);
+}
+
+#[tokio::test]
+async fn a_database_with_a_newer_migration_still_starts_and_crawls() {
+    let env = fresh_env().await;
+    apply_migrations(&env.settings, None).await;
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+         VALUES (24, 'a migration newer than any this binary embeds', true, ''::bytea, 0)",
+    )
+    .execute(&mut connection(&env.settings).await)
+    .await
+    .expect("record a migration newer than any this binary embeds");
+
+    let mut worker = Worker::start(&env.settings).await;
+    assert_ne!(
+        worker.until_discovered().await,
+        0,
+        "the Worker crawls on the newer database"
+    );
+    worker.until_ready().await;
+
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
+
+    let mut expected = embedded_versions();
+    expected.push(24);
+    assert_eq!(
+        migrated_versions(&env.settings).await,
+        expected,
+        "the newer migration is left alone and none is applied twice"
+    );
+}
+
+#[tokio::test]
+async fn two_workers_starting_together_apply_each_migration_once() {
+    let env = fresh_env().await;
+    let mut first = Worker::start(&env.settings).await;
+    let mut second = Worker::start(&env.settings).await;
+    tokio::join!(first.until_ready(), second.until_ready());
+
+    assert_eq!(
+        migrated_versions(&env.settings).await,
+        embedded_versions(),
+        "every migration is applied once"
+    );
+    assert!(
+        invalid_indexes(&env.settings).await.is_empty(),
+        "no index is left INVALID"
+    );
+
+    for worker in [first, second] {
+        let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+        assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
+    }
+}
+
+/// An interrupted concurrent build leaves an INVALID index with the pending
+/// migration's name, which makes that migration fail on every start until it
+/// is dropped. A unique build over duplicate rows fails the same way, so the
+/// test needs no race with a cancellation.
+#[tokio::test]
+async fn an_invalid_index_from_an_interrupted_build_is_repaired_on_start() {
+    let env = fresh_env().await;
+    apply_migrations(&env.settings, Some(14)).await;
+
+    let mut setup = connection(&env.settings).await;
+    for statement in [
+        "CREATE TABLE scratch (x integer)",
+        "INSERT INTO scratch VALUES (1), (1)",
+    ] {
+        sqlx::query(statement)
+            .execute(&mut setup)
+            .await
+            .expect("set up the duplicate rows");
+    }
+    let build = sqlx::query("CREATE UNIQUE INDEX CONCURRENTLY image_shuffle_idx ON scratch (x)")
+        .execute(&mut setup)
+        .await;
+    assert!(
+        build.is_err(),
+        "the duplicate rows stop the concurrent build"
+    );
+    assert_eq!(
+        invalid_indexes(&env.settings).await,
+        vec!["image_shuffle_idx".to_string()],
+        "0015's index is left INVALID"
+    );
+
+    let mut worker = Worker::start(&env.settings).await;
+    assert_ne!(
+        worker.until_discovered().await,
+        0,
+        "the Worker crawls after the repair"
+    );
+    worker.until_ready().await;
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
+
+    assert!(
+        invalid_indexes(&env.settings).await.is_empty(),
+        "the INVALID index is dropped and 0015 builds it again"
+    );
+    assert_eq!(
+        migrated_versions(&env.settings).await,
+        embedded_versions(),
+        "0015 is recorded as applied"
+    );
 }
 
 #[tokio::test]

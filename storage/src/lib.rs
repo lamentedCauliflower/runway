@@ -10,13 +10,11 @@ use aws_sdk_s3::config::{Credentials, Region};
 use aws_sdk_s3::primitives::ByteStream;
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
-use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
-/// The migrations are the catalogue's schema contract (0001 onwards).
-static MIGRATIONS: Migrator = sqlx::migrate!("../migrations");
+mod migrate;
 
 /// The settings this slice needs.
 pub struct Settings {
@@ -354,10 +352,7 @@ impl Storage {
     }
 
     pub async fn migrate(&self) -> Result<()> {
-        MIGRATIONS
-            .run(&self.pool)
-            .await
-            .context("applying the embedded migrations")
+        migrate::run(&self.pool).await
     }
 
     /// RustFS answers 200 for a bucket it already owns; other S3 providers say
