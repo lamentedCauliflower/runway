@@ -6,7 +6,9 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use runway_storage::catalogue::{CollectionPosition, DesignerPosition, DesignerSearchPosition};
+use runway_storage::catalogue::{
+    CollectionPosition, DesignerPosition, DesignerSearchPosition, ImagePosition,
+};
 
 use crate::error::ApiError;
 
@@ -74,6 +76,32 @@ pub fn decode_collection(cursor: &str) -> Result<CollectionPosition, ApiError> {
     Ok(CollectionPosition {
         season_year: payload.year,
         season_term: term.into(),
+        id: payload.id,
+    })
+}
+
+/// The payload of an Images cursor: the keyset position in position order.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImagePayload {
+    position: i32,
+    id: i64,
+}
+
+pub fn encode_image(position: &ImagePosition) -> String {
+    let payload = ImagePayload {
+        position: position.position,
+        id: position.id,
+    };
+    let bytes = serde_json::to_vec(&payload).expect("a cursor payload serialises");
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+pub fn decode_image(cursor: &str) -> Result<ImagePosition, ApiError> {
+    let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| malformed())?;
+    let payload: ImagePayload = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
+    Ok(ImagePosition {
+        position: payload.position,
         id: payload.id,
     })
 }
