@@ -356,14 +356,7 @@ pub async fn seed_merged_designer(env: &TestEnv, name: &str, survivor: i64) -> i
 /// Hide a Designer behind a seeded Admin.
 pub async fn seed_hidden_designer(env: &TestEnv, name: &str) -> i64 {
     let id = seed_designer(env, name).await;
-    let admin: i64 = sqlx::query_scalar(
-        "INSERT INTO admin (login, password_hash) VALUES ('tester', $1::text)
-         ON CONFLICT (login) DO UPDATE SET login = EXCLUDED.login RETURNING id",
-    )
-    .bind(PASSWORD_HASH)
-    .fetch_one(&env.pool)
-    .await
-    .expect("seed an Admin");
+    let admin = seed_admin(env).await;
     sqlx::query("INSERT INTO designer_hidden (designer_id, hidden_by) VALUES ($1, $2)")
         .bind(id)
         .bind(admin)
@@ -371,6 +364,154 @@ pub async fn seed_hidden_designer(env: &TestEnv, name: &str) -> i64 {
         .await
         .expect("hide the Designer");
     id
+}
+
+/// A City, by its country and name.
+pub async fn seed_city(env: &TestEnv, country: &str, name: &str) -> i32 {
+    sqlx::query_scalar(
+        "INSERT INTO city (country, name) VALUES ($1::text, $2::text)
+         ON CONFLICT (country, name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
+    )
+    .bind(country)
+    .bind(name)
+    .fetch_one(&env.pool)
+    .await
+    .expect("seed a City")
+}
+
+/// A Collection of `designer`, with the Source Link the deferred constraint
+/// requires, and optionally shown in `city`.
+#[allow(clippy::too_many_arguments)]
+pub async fn seed_collection(
+    env: &TestEnv,
+    designer: i64,
+    season_year: i16,
+    season_term: &str,
+    category: &str,
+    gender: &str,
+    city: Option<i32>,
+) -> i64 {
+    let mut tx = env.pool.begin().await.expect("start a seeding transaction");
+    let source = source_in(&mut tx).await;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO collection (designer_id, season_year, season_term, category, gender)
+         VALUES ($1, $2::smallint, $3::season_term, $4::category, $5::gender) RETURNING id",
+    )
+    .bind(designer)
+    .bind(season_year)
+    .bind(season_term)
+    .bind(category)
+    .bind(gender)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("seed a Collection");
+    sqlx::query("INSERT INTO collection_source_link (collection_id, source_id) VALUES ($1, $2)")
+        .bind(id)
+        .bind(source)
+        .execute(&mut *tx)
+        .await
+        .expect("link the Collection to its Source");
+    if let Some(city) = city {
+        sqlx::query("INSERT INTO collection_city (collection_id, city_id) VALUES ($1, $2)")
+            .bind(id)
+            .bind(city)
+            .execute(&mut *tx)
+            .await
+            .expect("place the Collection in a City");
+    }
+    tx.commit().await.expect("commit the seeded Collection");
+    id
+}
+
+async fn source_in(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> i16 {
+    sqlx::query_scalar(
+        "INSERT INTO source (name) VALUES ('firstview')
+         ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .expect("seed a Source")
+}
+
+/// Merge a Collection into `survivor`, which must be a surviving one. The
+/// Collection's identity differs from the survivor's, because the identity key
+/// holds among the unmerged Collections.
+pub async fn seed_merged_collection(env: &TestEnv, designer: i64, survivor: i64) -> i64 {
+    let id = seed_collection(
+        env,
+        designer,
+        1999,
+        "year_only",
+        "ready_to_wear",
+        "women",
+        None,
+    )
+    .await;
+    sqlx::query("UPDATE collection SET merged_into_id = $1 WHERE id = $2")
+        .bind(survivor)
+        .bind(id)
+        .execute(&env.pool)
+        .await
+        .expect("merge the Collection");
+    id
+}
+
+/// Hide a Collection behind a seeded Admin.
+pub async fn seed_hidden_collection(env: &TestEnv, collection: i64) {
+    let admin = seed_admin(env).await;
+    sqlx::query("INSERT INTO collection_hidden (collection_id, hidden_by) VALUES ($1, $2)")
+        .bind(collection)
+        .bind(admin)
+        .execute(&env.pool)
+        .await
+        .expect("hide the Collection");
+}
+
+/// An Image Collection of `collection`, of `kind`, named by `reference`.
+pub async fn seed_image_collection(
+    env: &TestEnv,
+    collection: i64,
+    kind: &str,
+    reference: &str,
+) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO image_collection (source_id, ref, url, collection_id, kind)
+         SELECT l.source_id, $2::text, $3::text, $1, $4::image_collection_kind
+           FROM collection_source_link l
+          WHERE l.collection_id = $1
+         RETURNING id",
+    )
+    .bind(collection)
+    .bind(reference)
+    .bind(format!("https://firstview.example/{reference}"))
+    .bind(kind)
+    .fetch_one(&env.pool)
+    .await
+    .expect("seed an Image Collection")
+}
+
+/// Hide an Image Collection behind a seeded Admin.
+pub async fn seed_hidden_image_collection(env: &TestEnv, image_collection: i64) {
+    let admin = seed_admin(env).await;
+    sqlx::query(
+        "INSERT INTO image_collection_hidden (image_collection_id, hidden_by) VALUES ($1, $2)",
+    )
+    .bind(image_collection)
+    .bind(admin)
+    .execute(&env.pool)
+    .await
+    .expect("hide the Image Collection");
+}
+
+async fn seed_admin(env: &TestEnv) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO admin (login, password_hash) VALUES ('tester', $1::text)
+         ON CONFLICT (login) DO UPDATE SET login = EXCLUDED.login RETURNING id",
+    )
+    .bind(PASSWORD_HASH)
+    .fetch_one(&env.pool)
+    .await
+    .expect("seed an Admin")
 }
 
 /// The versions applied to the test database, as sqlx recorded them.
