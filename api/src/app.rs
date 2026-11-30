@@ -30,6 +30,9 @@ pub fn router(storage: Storage, openapi: OpenApi, cors: CorsLayer) -> Router {
     };
     let protected = Router::new()
         .route("/v1/designers", get(routes::designers))
+        .route("/v1/collections", get(routes::collections))
+        .route("/v1/collections/{id}", get(routes::collection))
+        .route("/v1/cities", get(routes::cities))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_api_key,

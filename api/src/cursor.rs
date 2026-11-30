@@ -6,7 +6,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use runway_storage::catalogue::DesignerPosition;
+use runway_storage::catalogue::{CollectionPosition, DesignerPosition};
 
 use crate::error::ApiError;
 
@@ -32,6 +32,38 @@ pub fn decode_designer(cursor: &str) -> Result<DesignerPosition, ApiError> {
     let payload: Payload = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
     Ok(DesignerPosition {
         normalised_name: payload.name,
+        id: payload.id,
+    })
+}
+
+/// The payload of a Collections cursor: the keyset position in newest-first
+/// Season order.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct CollectionPayload {
+    year: i16,
+    term: String,
+    id: i64,
+}
+
+pub fn encode_collection(position: &CollectionPosition) -> String {
+    let payload = CollectionPayload {
+        year: position.season_year,
+        term: crate::routes::SeasonTerm::from(position.season_term)
+            .as_str()
+            .to_string(),
+        id: position.id,
+    };
+    let bytes = serde_json::to_vec(&payload).expect("a cursor payload serialises");
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+pub fn decode_collection(cursor: &str) -> Result<CollectionPosition, ApiError> {
+    let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| malformed())?;
+    let payload: CollectionPayload = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
+    let term = crate::routes::SeasonTerm::parse(&payload.term).ok_or_else(malformed)?;
+    Ok(CollectionPosition {
+        season_year: payload.year,
+        season_term: term.into(),
         id: payload.id,
     })
 }

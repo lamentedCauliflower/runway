@@ -5,7 +5,10 @@ use utoipa::openapi::OpenApi as Document;
 use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityRequirement, SecurityScheme};
 
 use crate::error::{ErrorBody, ErrorDetail};
-use crate::routes::{DesignerItem, DesignerList};
+use crate::routes::{
+    Category, CityItem, CityList, CollectionDetail, CollectionItem, CollectionList, DesignerItem,
+    DesignerList, Gender, ImageCollectionItem, ImageCollectionKind, Season, SeasonTerm,
+};
 
 #[derive(OpenApi)]
 #[openapi(
@@ -14,8 +17,29 @@ use crate::routes::{DesignerItem, DesignerList};
         version = "0.1.0",
         description = "The catalogue's Designers, Collections and Images, for Clients holding an API key."
     ),
-    paths(crate::routes::designers),
-    components(schemas(DesignerItem, DesignerList, ErrorBody, ErrorDetail))
+    paths(
+        crate::routes::designers,
+        crate::routes::collections,
+        crate::routes::collection,
+        crate::routes::cities
+    ),
+    components(schemas(
+        DesignerItem,
+        DesignerList,
+        CollectionItem,
+        CollectionList,
+        CollectionDetail,
+        Season,
+        SeasonTerm,
+        Category,
+        Gender,
+        CityItem,
+        CityList,
+        ImageCollectionItem,
+        ImageCollectionKind,
+        ErrorBody,
+        ErrorDetail
+    ))
 )]
 struct ApiDoc;
 

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH RECURSIVE up (id, merged_into_id) AS (\n                SELECT c.id, c.merged_into_id\n                  FROM collection c\n                 WHERE c.id = $1\n                UNION ALL\n                SELECT c.id, c.merged_into_id\n                  FROM collection c\n                  JOIN up ON c.id = up.merged_into_id\n            )\n            SELECT up.id AS \"id!\"\n              FROM up\n             WHERE up.merged_into_id IS NULL AND collection_visible(up.id)\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "9d8fce392c3626a2292a6d385d2356aaac5f57d4ca81fa35b53385ca88063997"
+}
