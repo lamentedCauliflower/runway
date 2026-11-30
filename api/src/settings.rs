@@ -2,6 +2,7 @@
 //! and names it, as the Worker does.
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use axum::http::{HeaderValue, Uri};
@@ -17,6 +18,10 @@ pub struct Settings {
     pub public_url: String,
     /// `RUNWAY_API_CORS_ORIGINS`, the origins answered with CORS headers.
     pub cors_origins: Vec<HeaderValue>,
+    /// `RUNWAY_ADMIN_LISTEN`, where the Admin Console is served.
+    pub admin_listen: SocketAddr,
+    /// `RUNWAY_ADMIN_SESSION_LIFETIME`, how long a session stays live.
+    pub session_lifetime: Duration,
 }
 
 impl Settings {
@@ -33,6 +38,8 @@ impl Settings {
             listen: address("RUNWAY_API_LISTEN", "0.0.0.0:8080")?,
             public_url: url("RUNWAY_API_PUBLIC_URL", "http://127.0.0.1:8080")?,
             cors_origins: origins("RUNWAY_API_CORS_ORIGINS")?,
+            admin_listen: address("RUNWAY_ADMIN_LISTEN", "127.0.0.1:8081")?,
+            session_lifetime: lifetime("RUNWAY_ADMIN_SESSION_LIFETIME", "12h")?,
         })
     }
 }
@@ -50,6 +57,16 @@ fn address(name: &str, default: &str) -> Result<SocketAddr> {
     value
         .parse()
         .with_context(|| format!("{name} is not an address: {value}"))
+}
+
+fn lifetime(name: &str, default: &str) -> Result<Duration> {
+    let value = or_default(name, default);
+    let lifetime = humantime::parse_duration(&value)
+        .with_context(|| format!("{name} is not a duration: {value}"))?;
+    if lifetime.is_zero() {
+        bail!("{name} must be longer than zero: {value}");
+    }
+    Ok(lifetime)
 }
 
 fn url(name: &str, default: &str) -> Result<String> {

@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM admin_session WHERE token_hash = $1::sha256_digest",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        {
+          "Custom": {
+            "name": "sha256_digest",
+            "kind": {
+              "Domain": "Bytea"
+            }
+          }
+        }
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5b42b6f74aeb0064e6aa2c568c1f0a87b33fe3964f57812a8406bc31cd72a8d8"
+}
