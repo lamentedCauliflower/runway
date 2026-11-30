@@ -14,15 +14,10 @@ use sha2::{Digest, Sha256};
 use crate::app::AppState;
 use crate::error::ApiError;
 
-/// The Client an authenticated request belongs to.
-#[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
-pub struct ClientId(pub i64);
-
 /// The middleware on `/v1`: check the bearer key, then continue.
 pub async fn require_api_key(
     State(state): State<AppState>,
-    mut request: Request,
+    request: Request,
     next: Next,
 ) -> Response {
     let Some(key) = bearer(request.headers()) else {
@@ -30,10 +25,7 @@ pub async fn require_api_key(
     };
     let hash = Sha256::digest(key.as_bytes());
     match state.storage.api_key_client(&hash).await {
-        Ok(Some(client_id)) => {
-            request.extensions_mut().insert(ClientId(client_id));
-            next.run(request).await
-        }
+        Ok(Some(_)) => next.run(request).await,
         Ok(None) => ApiError::unauthorized().into_response(),
         Err(err) => ApiError::internal(err).into_response(),
     }
