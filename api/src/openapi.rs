@@ -16,7 +16,11 @@ use crate::routes::{
         version = "0.1.0",
         description = "The catalogue's Designers, Collections and Images, for Clients holding an API key."
     ),
-    paths(crate::routes::designers, crate::routes::designer),
+    paths(
+        crate::routes::designers,
+        crate::routes::designer,
+        crate::routes::rendition,
+    ),
     components(schemas(
         DesignerItem,
         DesignerList,

@@ -36,6 +36,7 @@ pub fn router(storage: Storage, openapi: OpenApi, cors: CorsLayer) -> Router {
             auth::require_api_key,
         ));
     let public = Router::new()
+        .route("/v1/renditions/{sha256}", get(routes::rendition))
         .route("/v1/openapi.json", get(document))
         .route("/v1/docs", get(docs));
     protected.merge(public).layer(cors).with_state(state)
