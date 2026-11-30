@@ -36,3 +36,4 @@ tower-http = { version = "0.6", features = ["cors"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 utoipa = "6"
+uuid = { version = "1", features = ["v4"] }
