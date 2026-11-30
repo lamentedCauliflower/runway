@@ -41,10 +41,15 @@ pub struct PageQuery {
 #[utoipa::path(
     get,
     path = "/v1/designers",
+    params(
+        ("page_size" = Option<i64>, Query, description = "The most items to return, 1 to 100; 25 when absent."),
+        ("cursor" = Option<String>, Query, description = "The opaque cursor of the previous page's next_cursor; absent for the first page."),
+    ),
     responses(
         (status = 200, body = DesignerList),
         (status = 400, body = ErrorBody),
         (status = 401, body = ErrorBody),
+        (status = 500, body = ErrorBody),
     )
 )]
 pub async fn designers(
