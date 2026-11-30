@@ -73,6 +73,17 @@ async fn a_missing_an_unknown_and_a_revoked_key_each_answer_401() {
 
 async fn assert_unauthorized(response: reqwest::Response) {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let challenge = response
+        .headers()
+        .get(reqwest::header::WWW_AUTHENTICATE)
+        .expect("a 401 names a challenge")
+        .to_str()
+        .expect("a header value")
+        .to_string();
+    assert!(
+        challenge.to_ascii_lowercase().starts_with("bearer"),
+        "the challenge is Bearer: {challenge}"
+    );
     assert_eq!(error_code(response).await, "unauthorized");
 }
 
@@ -276,6 +287,26 @@ async fn the_openapi_document_parses_as_3_1_and_the_docs_page_is_html() {
         document["components"]["securitySchemes"]["bearer"]["scheme"], "bearer",
         "the document declares the bearer scheme"
     );
+
+    let operation = &document["paths"]["/v1/designers"]["get"];
+    let parameters = operation["parameters"]
+        .as_array()
+        .expect("the operation declares its query parameters");
+    for name in ["page_size", "cursor"] {
+        assert!(
+            parameters
+                .iter()
+                .any(|p| p["name"] == name && p["in"] == "query"),
+            "the document declares the {name} query parameter: {parameters:?}"
+        );
+    }
+    for status in ["200", "400", "401", "500"] {
+        assert!(
+            !operation["responses"][status].is_null(),
+            "the document declares the {status} response: {}",
+            operation["responses"]
+        );
+    }
 
     let docs = client
         .get(api.url("/v1/docs"))
