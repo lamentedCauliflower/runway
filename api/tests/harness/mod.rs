@@ -356,20 +356,99 @@ pub async fn seed_merged_designer(env: &TestEnv, name: &str, survivor: i64) -> i
 /// Hide a Designer behind a seeded Admin.
 pub async fn seed_hidden_designer(env: &TestEnv, name: &str) -> i64 {
     let id = seed_designer(env, name).await;
-    let admin: i64 = sqlx::query_scalar(
+    hide_designer(env, id).await;
+    id
+}
+
+/// Hide an existing Designer behind a seeded Admin.
+pub async fn hide_designer(env: &TestEnv, designer_id: i64) {
+    let admin = seed_admin(env).await;
+    sqlx::query("INSERT INTO designer_hidden (designer_id, hidden_by) VALUES ($1, $2)")
+        .bind(designer_id)
+        .bind(admin)
+        .execute(&env.pool)
+        .await
+        .expect("hide the Designer");
+}
+
+/// Hide an existing Collection behind a seeded Admin.
+pub async fn hide_collection(env: &TestEnv, collection_id: i64) {
+    let admin = seed_admin(env).await;
+    sqlx::query("INSERT INTO collection_hidden (collection_id, hidden_by) VALUES ($1, $2)")
+        .bind(collection_id)
+        .bind(admin)
+        .execute(&env.pool)
+        .await
+        .expect("hide the Collection");
+}
+
+async fn seed_admin(env: &TestEnv) -> i64 {
+    sqlx::query_scalar(
         "INSERT INTO admin (login, password_hash) VALUES ('tester', $1::text)
          ON CONFLICT (login) DO UPDATE SET login = EXCLUDED.login RETURNING id",
     )
     .bind(PASSWORD_HASH)
     .fetch_one(&env.pool)
     .await
-    .expect("seed an Admin");
-    sqlx::query("INSERT INTO designer_hidden (designer_id, hidden_by) VALUES ($1, $2)")
+    .expect("seed an Admin")
+}
+
+/// Seed a Collection, with its Source Link and optionally a City.
+#[allow(clippy::too_many_arguments)]
+pub async fn seed_collection(
+    env: &TestEnv,
+    designer_id: i64,
+    season_year: i16,
+    season_term: &str,
+    category: &str,
+    gender: &str,
+    city: Option<(&str, &str)>,
+) -> i64 {
+    let mut tx = env.pool.begin().await.expect("start a seeding transaction");
+    let source: i16 = sqlx::query_scalar(
+        "INSERT INTO source (name) VALUES ('firstview')
+         ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("seed a Source");
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO collection (designer_id, season_year, season_term, category, gender)
+         VALUES ($1, $2::smallint, $3::text::season_term, $4::text::category, $5::text::gender)
+         RETURNING id",
+    )
+    .bind(designer_id)
+    .bind(season_year)
+    .bind(season_term)
+    .bind(category)
+    .bind(gender)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("seed a Collection");
+    sqlx::query("INSERT INTO collection_source_link (collection_id, source_id) VALUES ($1, $2)")
         .bind(id)
-        .bind(admin)
-        .execute(&env.pool)
+        .bind(source)
+        .execute(&mut *tx)
         .await
-        .expect("hide the Designer");
+        .expect("link the Collection to its Source");
+    if let Some((country, name)) = city {
+        let city_id: i32 = sqlx::query_scalar(
+            "INSERT INTO city (country, name) VALUES ($1::text, $2::text)
+             ON CONFLICT (country, name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
+        )
+        .bind(country)
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("seed a City");
+        sqlx::query("INSERT INTO collection_city (collection_id, city_id) VALUES ($1, $2)")
+            .bind(id)
+            .bind(city_id)
+            .execute(&mut *tx)
+            .await
+            .expect("place the Collection in its City");
+    }
+    tx.commit().await.expect("commit the seeded Collection");
     id
 }
 
@@ -419,6 +498,34 @@ pub async fn designers_page(
         response.status(),
         StatusCode::OK,
         "GET /v1/designers answers 200"
+    );
+    response.json().await.expect("a JSON page of Designers")
+}
+
+/// Read one page of a Designer search through HTTP.
+pub async fn designer_search_page(
+    client: &reqwest::Client,
+    api: &Api,
+    key: &str,
+    q: &str,
+    page_size: i64,
+    cursor: Option<&str>,
+) -> Value {
+    let mut url = format!("{}?q={q}&page_size={page_size}", api.url("/v1/designers"));
+    if let Some(cursor) = cursor {
+        url.push_str("&cursor=");
+        url.push_str(cursor);
+    }
+    let response = client
+        .get(url)
+        .bearer_auth(key)
+        .send()
+        .await
+        .expect("GET /v1/designers?q=");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "GET /v1/designers?q= answers 200"
     );
     response.json().await.expect("a JSON page of Designers")
 }
