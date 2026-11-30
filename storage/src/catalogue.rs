@@ -710,16 +710,27 @@ impl Storage {
     /// One visible Image with both Renditions. `None` when the id is unknown,
     /// Hidden or short of a Rendition, so its detail answers 404.
     pub async fn catalogue_image(&self, id: i64) -> Result<Option<CatalogueImage>> {
-        let mut rows = self.catalogue_image_rows(None, Some(id), None, 1).await?;
+        let mut rows = self
+            .catalogue_image_rows(None, Some(std::slice::from_ref(&id)), None, 1)
+            .await?;
         Ok(rows.pop().map(image_from_row))
     }
 
+    /// Up to 100 visible Images by id, each with both Renditions. An id that
+    /// is unknown, Hidden or short of a Rendition is simply absent.
+    pub async fn catalogue_images(&self, ids: &[i64]) -> Result<Vec<CatalogueImage>> {
+        let rows = self
+            .catalogue_image_rows(None, Some(ids), None, ids.len() as i64)
+            .await?;
+        Ok(rows.into_iter().map(image_from_row).collect())
+    }
+
     /// The Image rows both reads share: the Image Collection filter selects a
-    /// list, the Image filter one Image, and `after` pages a list.
+    /// list, the Image filter one or more Images, and `after` pages a list.
     async fn catalogue_image_rows(
         &self,
         image_collection: Option<i64>,
-        image: Option<i64>,
+        images: Option<&[i64]>,
         after: Option<&ImagePosition>,
         limit: i64,
     ) -> Result<Vec<ImageRow>> {
@@ -750,7 +761,7 @@ impl Storage {
                     ON rf.image_id = i.id AND rf.kind = 'full'::rendition_kind
                   JOIN stored_object sf ON sf.sha256 = rf.sha256
                  WHERE ($1::bigint IS NULL OR ic.id = $1::bigint)
-                   AND ($5::bigint IS NULL OR i.id = $5::bigint)
+                   AND ($5::bigint[] IS NULL OR i.id = ANY($5))
                    AND image_visible(i.id)
                    AND ($2::integer IS NULL
                         OR (i.position, i.id) > ($2::integer, $3::bigint))
@@ -818,7 +829,7 @@ impl Storage {
             after.map(|position| position.position),
             after.map(|position| position.id),
             limit,
-            image
+            images
         )
         .fetch_all(&self.pool)
         .await
