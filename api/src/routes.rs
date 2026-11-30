@@ -206,12 +206,12 @@ fn parse_sha256(text: &str) -> Option<Vec<u8>> {
     if text.len() != 64 {
         return None;
     }
-    let digits = text.as_bytes();
-    let mut bytes = Vec::with_capacity(32);
-    for pair in digits.chunks_exact(2) {
-        bytes.push(hex_digit(pair[0])? << 4 | hex_digit(pair[1])?);
-    }
-    Some(bytes)
+    text.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| Some(hex_digit(pair[0])? << 4 | hex_digit(pair[1])?))
+        .collect()
 }
 
 fn hex_digit(digit: u8) -> Option<u8> {
