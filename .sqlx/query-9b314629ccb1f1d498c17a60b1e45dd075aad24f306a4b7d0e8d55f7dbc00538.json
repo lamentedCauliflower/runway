@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT budget::bigint AS \"budget!\" FROM storage_budget_override",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "budget!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "9b314629ccb1f1d498c17a60b1e45dd075aad24f306a4b7d0e8d55f7dbc00538"
+}

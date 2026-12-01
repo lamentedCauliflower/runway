@@ -5,7 +5,7 @@
 //! Image download queue. The small tables are counted on each progress line,
 //! and the Heartbeat reuses those counts instead of counting again.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,7 +42,14 @@ struct Inner {
     source_id: i16,
     source: &'static str,
     politeness: Politeness,
-    budget: Option<i64>,
+    /// `RUNWAY_STORAGE_BUDGET`, read once at startup.
+    env_budget: Option<i64>,
+    /// The Admin's override; a negative value means none is set.
+    budget_override: AtomicI64,
+    /// Counts the changes to the effective Storage Budget.
+    budget_changes: AtomicU64,
+    /// An Admin paused this Source's crawl (migration 0011).
+    paused: AtomicBool,
     images_stored: AtomicI64,
     stored_bytes: AtomicI64,
     listing_pages_failed: AtomicI64,
@@ -95,7 +102,10 @@ impl Progress {
                 source_id,
                 source,
                 politeness,
-                budget,
+                env_budget: budget,
+                budget_override: AtomicI64::new(-1),
+                budget_changes: AtomicU64::new(0),
+                paused: AtomicBool::new(false),
                 images_stored: AtomicI64::new(catalogue.images_stored),
                 stored_bytes: AtomicI64::new(stored_bytes),
                 listing_pages_failed: AtomicI64::new(catalogue.listing_pages_failed),
@@ -188,13 +198,48 @@ impl Progress {
             .fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Whether the budget blocks another download. The warning is logged once.
+    /// The effective Storage Budget: the Admin's override when one is set,
+    /// otherwise `RUNWAY_STORAGE_BUDGET`, which is `None` when unset.
+    pub fn budget(&self) -> Option<i64> {
+        match self.inner.budget_override.load(Ordering::SeqCst) {
+            override_budget if override_budget >= 0 => Some(override_budget),
+            _ => self.inner.env_budget,
+        }
+    }
+
+    /// Apply the Admin's override: `Some` sets it, `None` clears it.
+    pub fn set_budget_override(&self, budget: Option<i64>) {
+        let value = budget.unwrap_or(-1);
+        if self.inner.budget_override.swap(value, Ordering::SeqCst) != value {
+            self.inner.budget_changes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Changes whenever the effective Storage Budget does, so a crawl can
+    /// resume downloads when an Admin raises or clears the override.
+    pub fn budget_changes(&self) -> u64 {
+        self.inner.budget_changes.load(Ordering::SeqCst)
+    }
+
+    /// Whether an Admin paused this Source's crawl.
+    pub fn paused(&self) -> bool {
+        self.inner.paused.load(Ordering::SeqCst)
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.inner.paused.store(paused, Ordering::SeqCst);
+    }
+
+    /// Whether the budget blocks another download. The warning is logged once
+    /// per time the budget is reached.
     pub fn budget_blocked(&self) -> bool {
-        let Some(budget) = self.inner.budget else {
+        let Some(budget) = self.budget() else {
+            self.inner.budget_reached.store(false, Ordering::SeqCst);
             return false;
         };
         let stored = self.stored_bytes();
         if stored < budget {
+            self.inner.budget_reached.store(false, Ordering::SeqCst);
             return false;
         }
         if !self.inner.budget_reached.swap(true, Ordering::SeqCst) {
@@ -253,7 +298,7 @@ impl Progress {
             image_collections_fetched = counts.image_collections_fetched,
             images_stored = self.inner.images_stored.load(Ordering::SeqCst),
             stored_bytes = self.stored_bytes(),
-            budget = self.inner.budget,
+            budget = self.budget(),
             concurrency = self.inner.politeness.limit(),
             listing_pages_queued = counts.listing_pages_queued,
             listing_pages_failed = self.inner.listing_pages_failed.load(Ordering::SeqCst),

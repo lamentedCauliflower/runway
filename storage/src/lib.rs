@@ -1451,6 +1451,28 @@ impl Storage {
         .context("reading the bytes stored")
     }
 
+    /// Whether an Admin has paused this Source's crawl (migration 0011). A row
+    /// means paused; deleting it means resumed.
+    pub async fn source_paused(&self, source_id: i16) -> Result<bool> {
+        sqlx::query_scalar!(
+            "SELECT EXISTS (SELECT 1 FROM source_pause WHERE source_id = $1::smallint)
+                AS \"paused!\"",
+            source_id
+        )
+        .fetch_one(&self.pool)
+        .await
+        .context("reading the Source's pause")
+    }
+
+    /// The Storage Budget an Admin set, if one is set; otherwise
+    /// `RUNWAY_STORAGE_BUDGET` applies.
+    pub async fn storage_budget_override(&self) -> Result<Option<i64>> {
+        sqlx::query_scalar!("SELECT budget::bigint AS \"budget!\" FROM storage_budget_override")
+            .fetch_optional(&self.pool)
+            .await
+            .context("reading the Storage Budget override")
+    }
+
     /// The progress counts whose tables stay small enough to read every time.
     pub async fn progress_counts(&self, source_id: i16) -> Result<ProgressCounts> {
         let row = sqlx::query!(
