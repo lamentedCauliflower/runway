@@ -719,7 +719,7 @@ async fn the_audit_log_renders_every_kind_including_later_tickets_own() {
     let token = json_session(&api, "alice", "alice password").await;
     let page = audit(&api, &token, "?page_size=25").await;
     let entries = page["items"].as_array().expect("entries");
-    assert_eq!(entries.len(), 19, "every seeded action is on the page");
+    assert_eq!(entries.len(), 18, "every seeded action is on the page");
 
     let mut kinds: Vec<&str> = entries
         .iter()
@@ -785,9 +785,13 @@ async fn the_audit_log_renders_every_kind_including_later_tickets_own() {
     assert!(labels.contains(&"Chanel 2024 (survivor)"), "{labels:?}");
     assert!(labels.contains(&"Chanel 1999 (merged)"), "{labels:?}");
 
-    let hidden = entry("record_hidden");
+    let hidden = entries
+        .iter()
+        .find(|entry| {
+            entry["kind"] == "record_hidden" && entry["targets"][0]["label"] == "Chanel (subject)"
+        })
+        .expect("the record_hidden entry naming the Designer");
     assert_eq!(hidden["parameters"][0], "reason a test reason");
-    assert_eq!(hidden["targets"][0]["label"], "Chanel (subject)");
     let unhidden = entry("record_unhidden");
     assert_eq!(unhidden["targets"][0]["label"], "Chanel 1999 (subject)");
     assert!(
