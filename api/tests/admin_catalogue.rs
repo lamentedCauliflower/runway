@@ -223,6 +223,11 @@ async fn a_misspelt_designer_search_walks_to_an_image_and_its_thumbnail() {
         .expect("GET the full Rendition from the Console");
     assert_eq!(full_response.status(), StatusCode::OK);
 
+    let home = html(&api, &cookie, "/").await;
+    assert!(
+        home.contains("href=\"/designers\""),
+        "the home page links to the catalogue: {home}"
+    );
     let designers_html = html(&api, &cookie, "/designers?q=balenciag").await;
     assert!(designers_html.contains("Balenciaga"));
     let designer_html = html(&api, &cookie, &format!("/designers/{}", image.designer_id)).await;
@@ -300,6 +305,7 @@ async fn hidden_and_merged_records_are_listed_and_marked_with_the_hidden_reason(
     .expect("record the Image's hide reason");
     let api = Api::start(&env, &[]).await;
     let token = sign_in(&api, "alice", "a password").await;
+    let cookie = sign_in_cookie(&api, "alice", "a password").await;
 
     let page = json(&api, &token, "/api/designers?page_size=100").await;
     let items = page["items"].as_array().expect("a list of Designers");
@@ -317,8 +323,11 @@ async fn hidden_and_merged_records_are_listed_and_marked_with_the_hidden_reason(
     assert_eq!(hidden_item["hidden"]["reason"], "takedown request");
 
     let collection_detail = json(&api, &token, &format!("/api/collections/{collection}")).await;
-    assert_eq!(collection_detail["hidden"]["hidden"], true);
-    assert_eq!(collection_detail["hidden"]["reason"], "takedown request");
+    assert_eq!(collection_detail["collection"]["hidden"]["hidden"], true);
+    assert_eq!(
+        collection_detail["collection"]["hidden"]["reason"],
+        "takedown request"
+    );
 
     let images = json(
         &api,
@@ -335,10 +344,10 @@ async fn hidden_and_merged_records_are_listed_and_marked_with_the_hidden_reason(
     assert_eq!(image_item["hidden"]["hidden"], true);
     assert_eq!(image_item["hidden"]["reason"], "duplicate photograph");
 
-    let designers_html = html(&api, &token, "/designers?page_size=100").await;
+    let designers_html = html(&api, &cookie, "/designers?page_size=100").await;
     assert!(designers_html.contains("Maison Merged"));
     assert!(designers_html.contains("takedown request"));
-    let image_html = html(&api, &token, &format!("/images/{}", image.image_id)).await;
+    let image_html = html(&api, &cookie, &format!("/images/{}", image.image_id)).await;
     assert!(image_html.contains("duplicate photograph"));
 }
 
@@ -405,6 +414,7 @@ async fn every_list_pages_without_repeating_or_skipping_a_record() {
     );
     let image = seed_image(&env, "Chanel", "chanel-look", "chanel-image-0").await;
     store_both(&env, &image, "chanel-0").await;
+    seed_designer(&env, "Dior").await;
     let mut image_ids = vec![image.image_id];
     for position in 1..5 {
         let id = seed_image_at(
@@ -428,21 +438,19 @@ async fn every_list_pages_without_repeating_or_skipping_a_record() {
     let token = sign_in(&api, "alice", "a password").await;
 
     let mut seen = Vec::new();
-    let mut path = "/api/image-collections/{id}/images?page_size=2".to_string();
+    let mut path = format!(
+        "/api/image-collections/{}?page_size=2",
+        image.image_collection_id
+    );
     for _ in 0..10 {
-        let page = json(
-            &api,
-            &token,
-            &path.replace("{id}", &image.image_collection_id.to_string()),
-        )
-        .await;
+        let page = json(&api, &token, &path).await;
         for item in page["images"].as_array().expect("an Images page") {
             seen.push(item["id"].as_i64().expect("an Image id"));
         }
         match page["next_cursor"].as_str() {
             Some(cursor) => {
                 path = format!(
-                    "/api/image-collections/{}/images?page_size=2&cursor={cursor}",
+                    "/api/image-collections/{}?page_size=2&cursor={cursor}",
                     image.image_collection_id
                 );
             }

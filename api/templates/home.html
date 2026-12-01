@@ -2,6 +2,7 @@
 
 {% block content %}
 <p>Signed in as <strong>{{ login }}</strong>.</p>
+<p><a href="/designers">Browse the catalogue</a></p>
 <form method="post" action="/sign-out">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   <button type="submit">Sign out</button>
