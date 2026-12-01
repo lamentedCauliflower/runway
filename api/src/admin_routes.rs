@@ -14,6 +14,7 @@ use crate::admin::{self, AdminSession};
 use crate::app::AdminState;
 use crate::error::{ApiError, ErrorBody};
 use crate::templates::{HTMX, HomeTemplate, SignInTemplate};
+use crate::workers;
 
 /// The one message a wrong password, an unknown login and a disabled Admin
 /// all answer, so sign-in says nothing about which.
@@ -38,7 +39,7 @@ pub struct SessionInfo {
     pub login: String,
 }
 
-fn render<T: Template>(template: &T, status: StatusCode) -> Response {
+pub(crate) fn render<T: Template>(template: &T, status: StatusCode) -> Response {
     match template.render() {
         Ok(html) => (status, Html(html)).into_response(),
         Err(err) => ApiError::internal(anyhow::Error::new(err)).into_response(),
@@ -96,13 +97,21 @@ pub async fn sign_in(
     response
 }
 
-/// The home page: the signed-in Admin's login and a sign-out button.
-pub async fn home(Extension(session): Extension<AdminSession>) -> Response {
+/// The home page: the dashboard, the signed-in Admin's login and a sign-out button.
+pub async fn home(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+) -> Response {
+    let dashboard = match workers::load(&state.storage, state.worker_down_after).await {
+        Ok(dashboard) => dashboard,
+        Err(err) => return ApiError::internal(err).into_response(),
+    };
     let csrf = admin::csrf_token(&session.token);
     render(
         &HomeTemplate {
             login: &session.login,
             csrf_token: &csrf,
+            dashboard: &dashboard,
         },
         StatusCode::OK,
     )
