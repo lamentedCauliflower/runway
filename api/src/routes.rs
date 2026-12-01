@@ -10,6 +10,7 @@ use runway_storage::catalogue::{
     CatalogueCity, CatalogueCollection, CatalogueCollectionDetail, CatalogueImage,
     CatalogueRendition, CollectionFilter, CollectionImageCollection, ImageFeedFilter,
 };
+use std::collections::HashMap;
 use utoipa::ToSchema;
 
 use crate::app::AppState;
@@ -374,6 +375,44 @@ pub async fn image(
     Ok(Json(image_item(found, &state.public_url)))
 }
 
+/// Up to 100 visible Images by id, in the order asked, with the requested ids
+/// that came back empty in `missing`.
+#[utoipa::path(
+    get,
+    path = "/v1/images/batch",
+    params(
+        ("ids" = String, Query, description = "1 to 100 Image ids, comma separated."),
+    ),
+    responses(
+        (status = 200, body = ImageBatch),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn images_batch(
+    State(state): State<AppState>,
+    Query(query): Query<BatchQuery>,
+) -> Result<Json<ImageBatch>, ApiError> {
+    let ids = batch_ids(query.ids.as_deref())?;
+    let found = state
+        .storage
+        .catalogue_images(&ids)
+        .await
+        .map_err(ApiError::internal)?;
+    let mut found: HashMap<i64, CatalogueImage> =
+        found.into_iter().map(|image| (image.id, image)).collect();
+    let mut items = Vec::with_capacity(ids.len());
+    let mut missing = Vec::new();
+    for id in ids {
+        match found.remove(&id) {
+            Some(image) => items.push(image_item(image, &state.public_url)),
+            None => missing.push(id),
+        }
+    }
+    Ok(Json(ImageBatch { items, missing }))
+}
+
 /// Every City, in name order, so a UI can offer the filter.
 #[utoipa::path(
     get,
@@ -483,6 +522,42 @@ fn shuffle_seed(value: Option<&str>) -> Result<i64, ApiError> {
             format!("seed must be a whole number from 0 to 18446744073709551615: {value:?}"),
         )
     })
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct BatchQuery {
+    pub ids: Option<String>,
+}
+
+/// The ids `GET /v1/images/batch` asked for: 1 to 100 whole numbers, each once
+/// and in the order asked.
+fn batch_ids(value: Option<&str>) -> Result<Vec<i64>, ApiError> {
+    let Some(value) = value else {
+        return Err(invalid_ids("ids is required"));
+    };
+    let mut asked = Vec::new();
+    for part in value.split(',') {
+        let Ok(id) = part.trim().parse::<i64>() else {
+            return Err(invalid_ids(format!("ids must be whole numbers: {part:?}")));
+        };
+        asked.push(id);
+        if asked.len() > MAX_PAGE_SIZE as usize {
+            return Err(invalid_ids(format!(
+                "ids must name 1 to {MAX_PAGE_SIZE} Images"
+            )));
+        }
+    }
+    let mut ids = Vec::with_capacity(asked.len());
+    for id in asked {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+fn invalid_ids(message: impl Into<String>) -> ApiError {
+    ApiError::bad_request("invalid_ids", message)
 }
 
 fn image_item(image: CatalogueImage, public_url: &str) -> ImageItem {
@@ -827,6 +902,16 @@ pub struct ImageList {
     pub items: Vec<ImageItem>,
     /// The opaque cursor of the next page, or `null` on the last page.
     pub next_cursor: Option<String>,
+}
+
+/// Images by id, in the order asked, and the requested ids that came back
+/// empty.
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct ImageBatch {
+    pub items: Vec<ImageItem>,
+    /// The requested ids that are unknown, Hidden or short of a Rendition, in
+    /// the order asked.
+    pub missing: Vec<i64>,
 }
 
 impl From<CatalogueCollection> for CollectionItem {

@@ -91,6 +91,11 @@ async fn discover_pages<S: Source>(
         if shutdown.requested() {
             break;
         }
+        // A pause lets the page in flight finish and claims no new one.
+        if progress.paused() {
+            shutdown.pause(POLL).await;
+            continue;
+        }
         let Some(page) = storage.claim_listing_page(source_id, lease_seconds).await? else {
             // Another task may still hold the lease on a page, or a backoff
             // may end; a stop request ends the wait at once.

@@ -88,6 +88,11 @@ async fn download_images<S: Source>(
         if shutdown.requested() || Instant::now() >= deadline {
             break;
         }
+        // A pause lets the download in flight finish and claims no new one.
+        if progress.paused() {
+            shutdown.pause(POLL).await;
+            continue;
+        }
         // Checked before every claim, so no download starts past the budget.
         if progress.budget_blocked() {
             break;

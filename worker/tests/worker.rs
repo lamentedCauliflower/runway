@@ -303,6 +303,15 @@ impl FakeFirstView {
             .collect()
     }
 
+    /// Every request the fake saw, in the order it saw them.
+    fn requests(&self) -> Vec<String> {
+        self.state
+            .requests
+            .lock()
+            .expect("the fake firstVIEW's request log")
+            .clone()
+    }
+
     /// Add a row to a listing page, so a later walk finds it.
     fn add_listing_row(&self, listing: &str, page: &str, row: &str) {
         self.state
@@ -4218,4 +4227,351 @@ async fn an_invalid_heartbeat_interval_exits_non_zero_and_names_it() {
             "the error names RUNWAY_HEARTBEAT_INTERVAL: {text}"
         );
     }
+}
+
+/// A password hash the `argon2id_phc` domain accepts; these tests never sign in.
+const ADMIN_PASSWORD_HASH: &str =
+    "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$c29tZWhhc2hzb21laGFzaA";
+
+/// An Admin for the Console's pause and override rows, which name one.
+async fn seed_admin(settings: &Settings) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO admin (login, password_hash) VALUES ('tester', $1::text)
+         ON CONFLICT (login) DO UPDATE SET login = EXCLUDED.login
+         RETURNING id",
+    )
+    .bind(ADMIN_PASSWORD_HASH)
+    .fetch_one(&mut connection(settings).await)
+    .await
+    .expect("seed an Admin")
+}
+
+/// Pause the firstview Source's crawl, as the Admin Console's INSERT does.
+async fn pause_source(settings: &Settings) -> i16 {
+    let admin = seed_admin(settings).await;
+    let source_id = sqlx::query_scalar("SELECT id FROM source WHERE name = 'firstview'")
+        .fetch_one(&mut connection(settings).await)
+        .await
+        .expect("read the firstview Source");
+    sqlx::query(
+        "INSERT INTO source_pause (source_id, paused_by) VALUES ($1, $2)
+         ON CONFLICT (source_id) DO NOTHING",
+    )
+    .bind(source_id)
+    .bind(admin)
+    .execute(&mut connection(settings).await)
+    .await
+    .expect("pause the Source");
+    source_id
+}
+
+/// Resume the firstview Source's crawl, as the Console's DELETE does.
+async fn resume_source(settings: &Settings) {
+    sqlx::query("DELETE FROM source_pause")
+        .execute(&mut connection(settings).await)
+        .await
+        .expect("resume the Source");
+}
+
+/// Set the catalogue-wide Storage Budget override, as the Console's upsert does.
+async fn set_budget_override(settings: &Settings, budget: i64) {
+    let admin = seed_admin(settings).await;
+    sqlx::query(
+        "INSERT INTO storage_budget_override (budget, set_by)
+         VALUES ($1::bigint::byte_budget, $2)
+         ON CONFLICT ((true)) DO UPDATE
+            SET budget = EXCLUDED.budget,
+                set_by = EXCLUDED.set_by,
+                set_at = EXCLUDED.set_at",
+    )
+    .bind(budget)
+    .bind(admin)
+    .execute(&mut connection(settings).await)
+    .await
+    .expect("set the Storage Budget override");
+}
+
+/// Clear the override, after which RUNWAY_STORAGE_BUDGET applies again.
+async fn clear_budget_override(settings: &Settings) {
+    sqlx::query("DELETE FROM storage_budget_override")
+        .execute(&mut connection(settings).await)
+        .await
+        .expect("clear the Storage Budget override");
+}
+
+/// Poll until `condition` holds, or panic naming what never happened.
+async fn until_async<F, Fut>(mut condition: F, what: &str)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !condition().await {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_source_pause_stops_new_work_and_deleting_it_resumes_the_crawl() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    // Slow downloads, so the pause lands in the middle of the crawl.
+    fake.set_image_delay(Duration::from_millis(100));
+    let mut worker = Worker::start_with_env(
+        &env.settings,
+        &fake,
+        &[("RUNWAY_HEARTBEAT_INTERVAL", "50ms")],
+    )
+    .await;
+    worker.until_discovered().await;
+    let fake_ref = &fake;
+    until_async(
+        || async { !fake_ref.image_requests().is_empty() },
+        "the crawl starts downloading",
+    )
+    .await;
+
+    pause_source(&env.settings).await;
+    until_heartbeat_state(&env.settings, "paused").await;
+
+    let requests = fake.requests().len();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        fake.requests().len(),
+        requests,
+        "a paused Source claims no new listing page, Fetch or download"
+    );
+
+    resume_source(&env.settings).await;
+    until_async(
+        || async { download_states(&env.settings).await == (7, 0) },
+        "deleting the pause finishes the crawl",
+    )
+    .await;
+
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "the Worker exits 0; stderr: {stderr}");
+}
+
+#[tokio::test]
+async fn a_worker_started_on_a_paused_source_claims_nothing_until_the_pause_is_deleted() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    // The Worker registers the Source; do it first so the pause can name it,
+    // which needs the migrations applied.
+    apply_migrations(&env.settings, None).await;
+    let storage = connect_storage(&env.settings).await;
+    storage
+        .register_source("firstview")
+        .await
+        .expect("register the firstview Source");
+    pause_source(&env.settings).await;
+
+    let mut worker = Worker::start_with_env(
+        &env.settings,
+        &fake,
+        &[("RUNWAY_HEARTBEAT_INTERVAL", "50ms")],
+    )
+    .await;
+    until_heartbeat_state(&env.settings, "paused").await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        fake.requests().is_empty(),
+        "a paused Source is not contacted: {:?}",
+        fake.requests()
+    );
+
+    resume_source(&env.settings).await;
+    let discovered = worker.until_discovered().await;
+    assert!(discovered > 0, "the resumed crawl walks the listings");
+
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "the Worker exits 0; stderr: {stderr}");
+}
+
+#[tokio::test]
+async fn an_admin_budget_override_below_the_stored_bytes_stops_downloads_until_it_is_raised() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    fake.set_image_delay(Duration::from_millis(100));
+    let mut worker = Worker::start_with_env(
+        &env.settings,
+        &fake,
+        &[("RUNWAY_HEARTBEAT_INTERVAL", "50ms")],
+    )
+    .await;
+    worker.until_discovered().await;
+    let fake_ref = &fake;
+    until_async(
+        || async { !fake_ref.image_requests().is_empty() },
+        "the crawl starts downloading",
+    )
+    .await;
+    let storage = connect_storage(&env.settings).await;
+    let storage_ref = &storage;
+    until_async(
+        || async {
+            storage_ref
+                .stored_bytes()
+                .await
+                .is_ok_and(|bytes| bytes > 0)
+        },
+        "the crawl stores bytes",
+    )
+    .await;
+
+    let stored = storage.stored_bytes().await.expect("read the bytes stored");
+    let budget = stored / 2;
+    set_budget_override(&env.settings, budget).await;
+
+    until_heartbeat_state(&env.settings, "at_storage_budget").await;
+    assert_eq!(
+        heartbeat_budget(&env.settings).await,
+        Some(budget),
+        "the Heartbeat holds the effective budget, the override"
+    );
+    let requests = fake.image_requests().len();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        fake.image_requests().len(),
+        requests,
+        "no new download starts at the budget"
+    );
+    let (_, pending) = download_states(&env.settings).await;
+    assert!(pending > 0, "the downloads stay queued");
+
+    // Raising the override resumes the downloads without a restart.
+    set_budget_override(&env.settings, stored + 10_000_000_000).await;
+    until_async(
+        || async { download_states(&env.settings).await == (7, 0) },
+        "raising the budget resumes the downloads",
+    )
+    .await;
+
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "the Worker exits 0; stderr: {stderr}");
+}
+
+#[tokio::test]
+async fn clearing_the_budget_override_brings_back_the_environment_budget() {
+    let env = fresh_env().await;
+    let fake = FakeFirstView::start();
+    fake.set_image_delay(Duration::from_millis(100));
+    let env_budget = 10_000_000_000_i64;
+    let mut worker = Worker::start_with_options(
+        &env.settings,
+        &fake,
+        &[("RUNWAY_HEARTBEAT_INTERVAL", "50ms")],
+        None,
+        Some(env_budget),
+    )
+    .await;
+    worker.until_discovered().await;
+    let fake_ref = &fake;
+    until_async(
+        || async { !fake_ref.image_requests().is_empty() },
+        "the crawl starts downloading",
+    )
+    .await;
+    let storage = connect_storage(&env.settings).await;
+    let storage_ref = &storage;
+    until_async(
+        || async {
+            storage_ref
+                .stored_bytes()
+                .await
+                .is_ok_and(|bytes| bytes > 0)
+        },
+        "the crawl stores bytes",
+    )
+    .await;
+
+    let stored = storage.stored_bytes().await.expect("read the bytes stored");
+    let override_budget = stored / 2;
+    set_budget_override(&env.settings, override_budget).await;
+    until_heartbeat_state(&env.settings, "at_storage_budget").await;
+    assert_eq!(
+        heartbeat_budget(&env.settings).await,
+        Some(override_budget),
+        "the override overrules the environment"
+    );
+
+    clear_budget_override(&env.settings).await;
+    until_async(
+        || async { heartbeat_budget(&env.settings).await == Some(env_budget) },
+        "the Heartbeat budget returns to RUNWAY_STORAGE_BUDGET",
+    )
+    .await;
+    until_async(
+        || async { download_states(&env.settings).await == (7, 0) },
+        "the crawl finishes below the environment's budget",
+    )
+    .await;
+
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "the Worker exits 0; stderr: {stderr}");
+}
+
+#[tokio::test]
+async fn a_budget_raised_while_a_fetch_is_in_backoff_resumes_downloads_before_the_refresh() {
+    let env = fresh_env().await;
+    apply_migrations(&env.settings, None).await;
+    // A budget no stored byte fits blocks every download from the start, so the
+    // first phase's downloads wait only on the raise below.
+    set_budget_override(&env.settings, 0).await;
+    let fake = FakeFirstView::start();
+    fake.set_image_delay(Duration::from_millis(50));
+    // 58097 keeps answering 500, so its Fetch is in backoff when the budget
+    // changes and the fetch phase outlives the change.
+    fake.fail_collection("58097", usize::MAX);
+    let mut worker = Worker::start_with_env(
+        &env.settings,
+        &fake,
+        &[
+            ("RUNWAY_HEARTBEAT_INTERVAL", "50ms"),
+            // Long enough that a resume only at the next walk would be late.
+            ("RUNWAY_REFRESH_INTERVAL", "60s"),
+            ("RUNWAY_MAX_ATTEMPTS", "4"),
+            ("RUNWAY_BACKOFF_BASE", "1s"),
+            ("RUNWAY_BACKOFF_CAP", "1s"),
+        ],
+    )
+    .await;
+    worker.until_discovered().await;
+    until_async(
+        || async { pending_downloads(&env.settings).await > 0 },
+        "the blocked crawl queues downloads",
+    )
+    .await;
+    let retrying: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM image_collection_fetch_work
+          WHERE image_collection_ref = '58097' AND state IN ('queued', 'running')",
+    )
+    .fetch_one(&mut connection(&env.settings).await)
+    .await
+    .expect("read the retrying Fetch's work");
+    assert!(
+        retrying > 0,
+        "the Fetch is in backoff when the budget changes"
+    );
+
+    // The change lands inside the fetch phase, so the phase's snapshot must
+    // predate it and the queued downloads must resume before the refresh.
+    set_budget_override(&env.settings, 10_000_000_000).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (done, pending) = download_states(&env.settings).await;
+        if done > 0 && pending == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "raising the budget resumes the downloads; done {done}, pending {pending}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    assert!(status.success(), "the Worker exits 0; stderr: {stderr}");
 }

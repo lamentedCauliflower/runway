@@ -733,7 +733,7 @@ impl Storage {
         }
 
         let mut rows = self
-            .catalogue_image_rows(Some(image_collection), None, after, limit + 1, None)
+            .catalogue_image_rows(Some(image_collection), None, after, limit + 1)
             .await?;
         let has_more = rows.len() as i64 > limit;
         if has_more {
@@ -757,7 +757,7 @@ impl Storage {
     /// Hidden or short of a Rendition, so its detail answers 404.
     pub async fn catalogue_image(&self, id: i64) -> Result<Option<CatalogueImage>> {
         let mut rows = self
-            .catalogue_image_rows(None, Some(id), None, 1, None)
+            .catalogue_image_rows(None, Some(std::slice::from_ref(&id)), None, 1)
             .await?;
         Ok(rows.pop().map(image_from_row))
     }
@@ -962,7 +962,7 @@ impl Storage {
                 // page carries on from the last row returned.
                 rows = above;
                 rows.truncate(limit as usize);
-                next = rows.last().map(|&(id, key)| ShuffleImagePosition {
+                next = rows.last().map(|&(key, id)| ShuffleImagePosition {
                     key,
                     id,
                     start_key,
@@ -1003,7 +1003,7 @@ impl Storage {
                         wrapped: true,
                     }
                 } else {
-                    let &(id, key) = rows.last().expect("a full page");
+                    let &(key, id) = rows.last().expect("a full page");
                     ShuffleImagePosition {
                         key,
                         id,
@@ -1015,13 +1015,15 @@ impl Storage {
                 rows.extend(rest);
             }
         }
-        let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+        let ids: Vec<i64> = rows.iter().map(|(_, id)| *id).collect();
         Ok(ShuffleImagePage {
             images: self.catalogue_images_by_ids(&ids).await?,
             next,
         })
     }
 
+    /// One page of the shuffled walk: `(key, id)` pairs in the fixed order,
+    /// after `after` and before `before`, both keyset bounds being `(key, id)`.
     async fn shuffle_rows(
         &self,
         filter: &ImageFeedFilter,
@@ -1118,33 +1120,41 @@ impl Storage {
         .fetch_all(&self.pool)
         .await
         .context("reading a page of the shuffled Image feed")?;
-        Ok(rows.into_iter().map(|row| (row.id, row.key)).collect())
+        Ok(rows.into_iter().map(|row| (row.key, row.id)).collect())
     }
 
     async fn catalogue_images_by_ids(&self, ids: &[i64]) -> Result<Vec<CatalogueImage>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let rows = self
-            .catalogue_image_rows(None, None, None, ids.len() as i64, Some(ids))
-            .await?;
-        let mut images: HashMap<i64, CatalogueImage> = rows
+        let mut images: HashMap<i64, CatalogueImage> = self
+            .catalogue_images(ids)
+            .await?
             .into_iter()
-            .map(|row| (row.id, image_from_row(row)))
+            .map(|image| (image.id, image))
             .collect();
         Ok(ids.iter().filter_map(|id| images.remove(id)).collect())
     }
 
+    /// Up to 100 visible Images by id, each with both Renditions. An id that
+    /// is unknown, Hidden or short of a Rendition is simply absent.
+    pub async fn catalogue_images(&self, ids: &[i64]) -> Result<Vec<CatalogueImage>> {
+        let rows = self
+            .catalogue_image_rows(None, Some(ids), None, ids.len() as i64)
+            .await?;
+        Ok(rows.into_iter().map(image_from_row).collect())
+    }
+
     /// The Image rows both reads share: the Image Collection filter selects a
-    /// list, the Image filter one Image, `after` pages a list, and `ids` names
-    /// the Images a feed page holds.
+    /// list, the Image filter one or more Images, and `after` pages a list.
+    /// The Image rows both reads share: the Image Collection filter selects a
+    /// list, the Image filter one or more Images, and `after` pages a list.
     async fn catalogue_image_rows(
         &self,
         image_collection: Option<i64>,
-        image: Option<i64>,
+        images: Option<&[i64]>,
         after: Option<&ImagePosition>,
         limit: i64,
-        ids: Option<&[i64]>,
     ) -> Result<Vec<ImageRow>> {
         sqlx::query_as!(
             ImageRow,
@@ -1173,8 +1183,7 @@ impl Storage {
                     ON rf.image_id = i.id AND rf.kind = 'full'::rendition_kind
                   JOIN stored_object sf ON sf.sha256 = rf.sha256
                  WHERE ($1::bigint IS NULL OR ic.id = $1::bigint)
-                   AND ($5::bigint IS NULL OR i.id = $5::bigint)
-                   AND ($6::bigint[] IS NULL OR i.id = ANY($6))
+                   AND ($5::bigint[] IS NULL OR i.id = ANY($5))
                    AND image_visible(i.id)
                    AND ($2::integer IS NULL
                         OR (i.position, i.id) > ($2::integer, $3::bigint))
@@ -1242,8 +1251,7 @@ impl Storage {
             after.map(|position| position.position),
             after.map(|position| position.id),
             limit,
-            image,
-            ids
+            images
         )
         .fetch_all(&self.pool)
         .await

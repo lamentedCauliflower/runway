@@ -41,6 +41,7 @@ pub fn router(storage: Storage, openapi: OpenApi, cors: CorsLayer, public_url: S
             get(routes::image_collection_images),
         )
         .route("/v1/images", get(routes::images))
+        .route("/v1/images/batch", get(routes::images_batch))
         .route("/v1/images/{id}", get(routes::image))
         .route("/v1/cities", get(routes::cities))
         .route_layer(middleware::from_fn_with_state(
