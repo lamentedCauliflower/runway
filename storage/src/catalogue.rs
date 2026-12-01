@@ -764,7 +764,9 @@ impl Storage {
 
     /// One page of the newest-first Image feed: the surviving Collections
     /// newest Season first, then their Image Collections by id and their Images
-    /// by position, with `filter` and after `after`.
+    /// by position, with `filter` and after `after`. The page walks the
+    /// Collection browse index and each Collection's Images, so it never sorts
+    /// the whole Image table.
     pub async fn catalogue_images_newest(
         &self,
         filter: &ImageFeedFilter,
@@ -805,29 +807,53 @@ impl Storage {
                      WHERE merged_into_id IS NULL
                 ),
                 page AS (
-                    SELECT i.id,
-                           i.position::integer AS position,
-                           ic.id AS image_collection_id,
-                           c.id AS collection_id,
+                    -- The page is driven by the surviving Collections in
+                    -- collection_newest_idx order, and each Collection's Image
+                    -- Collections and Images are read through
+                    -- image_image_collection_position_idx, so no Sort ever
+                    -- covers the whole Image table.
+                    SELECT c.id AS collection_id,
                            c.season_year::smallint AS season_year,
-                           c.season_term AS season_term
-                      FROM image i
-                      JOIN image_collection ic
-                        ON ic.source_id = i.source_id
-                       AND ic.ref = i.image_collection_ref
-                      JOIN survivors s ON s.from_id = ic.collection_id
-                      JOIN collection c ON c.id = s.id
-                     WHERE image_visible(i.id)
-                       AND EXISTS (
-                           SELECT 1 FROM rendition r
-                            WHERE r.image_id = i.id
-                              AND r.kind = 'thumbnail'::rendition_kind
-                       )
-                       AND EXISTS (
-                           SELECT 1 FROM rendition r
-                            WHERE r.image_id = i.id
-                              AND r.kind = 'full'::rendition_kind
-                       )
+                           c.season_term AS season_term,
+                           images.image_collection_id,
+                           images.position,
+                           images.id
+                      FROM collection c
+                      CROSS JOIN LATERAL (
+                          SELECT ic.id AS image_collection_id,
+                                 i.position::integer AS position,
+                                 i.id AS id
+                            FROM image_collection ic
+                            JOIN image i
+                              ON i.source_id = ic.source_id
+                             AND i.image_collection_ref = ic.ref
+                           WHERE ic.collection_id = ANY (ARRAY(
+                                     SELECT s.from_id
+                                       FROM survivors s
+                                      WHERE s.id = c.id
+                                 ))
+                             AND image_visible(i.id)
+                             AND EXISTS (
+                                 SELECT 1 FROM rendition r
+                                  WHERE r.image_id = i.id
+                                    AND r.kind = 'thumbnail'::rendition_kind
+                             )
+                             AND EXISTS (
+                                 SELECT 1 FROM rendition r
+                                  WHERE r.image_id = i.id
+                                    AND r.kind = 'full'::rendition_kind
+                             )
+                             AND ($7::text IS NULL
+                                  OR ic.kind = $7::text::image_collection_kind)
+                             AND ($8::smallint IS NULL
+                                  OR (c.season_year, c.season_term, c.id)
+                                     < ($8::smallint, $9::text::season_term, $10::bigint)
+                                  OR (ic.id, i.position, i.id)
+                                     > ($11::bigint, $12::integer, $13::bigint))
+                           ORDER BY ic.id, i.position, i.id
+                           LIMIT $14
+                      ) images
+                     WHERE c.merged_into_id IS NULL
                        AND ($1::bigint IS NULL
                             OR c.designer_id IN (SELECT id FROM designer_down))
                        AND ($2::smallint IS NULL OR c.season_year = $2)
@@ -839,16 +865,10 @@ impl Storage {
                                 WHERE cc.collection_id = c.id
                                   AND cc.city_id = $6
                            ))
-                       AND ($7::text IS NULL OR ic.kind = $7::text::image_collection_kind)
                        AND ($8::smallint IS NULL
                             OR (c.season_year, c.season_term, c.id)
-                               < ($8::smallint, $9::text::season_term, $10::bigint)
-                            OR ((c.season_year, c.season_term, c.id)
-                                = ($8::smallint, $9::text::season_term, $10::bigint)
-                                AND (ic.id, i.position, i.id)
-                                    > ($11::bigint, $12::integer, $13::bigint)))
-                     ORDER BY c.season_year DESC, c.season_term DESC, c.id DESC,
-                              ic.id, i.position, i.id
+                               <= ($8::smallint, $9::text::season_term, $10::bigint))
+                     ORDER BY c.season_year DESC, c.season_term DESC, c.id DESC
                      LIMIT $14
                 )
             SELECT id AS "id!",
