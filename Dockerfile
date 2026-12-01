@@ -1,4 +1,5 @@
-# The Worker's image: built with the offline sqlx data, so no database is needed.
+# The Worker's and runway-api's image: built with the offline sqlx data, so no
+# database is needed.
 FROM rust:1.99-slim-trixie AS build
 ENV SQLX_OFFLINE=true CARGO_INCREMENTAL=0
 # ring, through rustls, compiles C.
@@ -10,20 +11,23 @@ WORKDIR /build
 # The dependencies first, against empty crates, so a source change reuses them.
 COPY Cargo.toml Cargo.lock ./
 COPY storage/Cargo.toml storage/Cargo.toml
+COPY api/Cargo.toml api/Cargo.toml
 COPY worker/Cargo.toml worker/Cargo.toml
-RUN mkdir -p storage/src worker/src \
+RUN mkdir -p storage/src api/src worker/src \
  && touch storage/src/lib.rs \
+ && echo 'fn main() {}' > api/src/main.rs \
  && echo 'fn main() {}' > worker/src/main.rs \
  && cargo build --release --locked \
- && rm -rf storage/src worker/src
+ && rm -rf storage/src api/src worker/src
 
 COPY .sqlx .sqlx
 COPY migrations migrations
 COPY storage storage
+COPY api api
 COPY worker worker
 # COPY keeps the sources' timestamps, which may be older than the stub build,
 # so cargo would reuse the empty crates. Touch them to make it see the change.
-RUN find storage worker -name '*.rs' -exec touch {} +
+RUN find storage api worker -name '*.rs' -exec touch {} +
 RUN cargo build --release --locked
 
 FROM debian:trixie-slim
@@ -32,5 +36,6 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin runway
 COPY --from=build /build/target/release/runway-worker /usr/local/bin/runway-worker
+COPY --from=build /build/target/release/runway-api /usr/local/bin/runway-api
 USER runway
 ENTRYPOINT ["/usr/local/bin/runway-worker"]
