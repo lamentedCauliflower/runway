@@ -25,10 +25,10 @@ COPY migrations migrations
 COPY storage storage
 COPY api api
 COPY worker worker
-# COPY keeps the sources' timestamps, which may be older than the stub build,
-# so cargo would reuse the empty crates. Touch them to make it see the change.
-RUN find storage api worker -name '*.rs' -exec touch {} +
-RUN cargo build --release --locked
+# The stub build left empty crates, and COPY keeps source timestamps old enough
+# that cargo may reuse them; clear the workspace crates so the real ones build.
+RUN cargo clean -p runway-storage -p runway-worker -p runway-api \
+ && cargo build --release --locked
 
 FROM debian:trixie-slim
 RUN apt-get update \
