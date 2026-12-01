@@ -210,6 +210,37 @@ pub fn command(env: &TestEnv) -> Command {
     command
 }
 
+/// What `runway-api create-admin` printed and exited with.
+pub struct AdminCli {
+    pub status: ExitStatus,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Run `runway-api create-admin <login>` with the password on stdin.
+pub async fn create_admin(env: &TestEnv, login: &str, password: &str) -> AdminCli {
+    let mut child = command(env)
+        .arg("create-admin")
+        .arg(login)
+        .env("RUST_LOG", "warn")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the runway-api binary starts");
+    let mut stdin = child.stdin.take().expect("the create-admin stdin");
+    tokio::io::AsyncWriteExt::write_all(&mut stdin, password.as_bytes())
+        .await
+        .expect("write the password");
+    drop(stdin);
+    let output = child.wait_with_output().await.expect("create-admin exits");
+    AdminCli {
+        status: output.status,
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
 /// A free loopback port for one API.
 fn free_port() -> u16 {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a loopback port");
@@ -219,16 +250,21 @@ fn free_port() -> u16 {
 pub struct Api {
     child: Child,
     pub base_url: String,
+    pub admin_base_url: String,
 }
 
 impl Api {
-    /// Start the real binary and wait until it answers the OpenAPI document.
+    /// Start the real binary and wait until both ports answer their OpenAPI
+    /// document.
     pub async fn start(env: &TestEnv, envs: &[(&str, &str)]) -> Self {
         let port = free_port();
+        let admin_port = free_port();
         let base_url = format!("http://127.0.0.1:{port}");
+        let admin_base_url = format!("http://127.0.0.1:{admin_port}");
         let mut command = command(env);
         command
             .env("RUNWAY_API_LISTEN", format!("127.0.0.1:{port}"))
+            .env("RUNWAY_ADMIN_LISTEN", format!("127.0.0.1:{admin_port}"))
             .env("RUNWAY_API_PUBLIC_URL", &base_url)
             .env("RUNWAY_API_CORS_ORIGINS", "")
             .stdout(Stdio::null())
@@ -244,17 +280,26 @@ impl Api {
             if let Some(status) = child.try_wait().expect("the runway-api status") {
                 panic!("runway-api exited before it answered: {status}");
             }
-            if let Ok(response) = client
+            let api_ready = client
                 .get(format!("{base_url}/v1/openapi.json"))
                 .send()
                 .await
-                && response.status() == StatusCode::OK
-            {
-                return Self { child, base_url };
+                .is_ok_and(|response| response.status() == StatusCode::OK);
+            let admin_ready = client
+                .get(format!("{admin_base_url}/api/openapi.json"))
+                .send()
+                .await
+                .is_ok_and(|response| response.status() == StatusCode::OK);
+            if api_ready && admin_ready {
+                return Self {
+                    child,
+                    base_url,
+                    admin_base_url,
+                };
             }
             assert!(
                 Instant::now() < deadline,
-                "runway-api never answered on {base_url}"
+                "runway-api never answered on {base_url} and {admin_base_url}"
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -262,6 +307,10 @@ impl Api {
 
     pub fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base_url)
+    }
+
+    pub fn admin_url(&self, path: &str) -> String {
+        format!("{}{path}", self.admin_base_url)
     }
 
     /// Stop with SIGTERM, which must exit 0.

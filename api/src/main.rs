@@ -1,17 +1,22 @@
-//! `runway-api`: the Catalogue API. It reads the settings, waits for Postgres
-//! and S3 as the Worker does, applies the migrations, and serves `/v1` until
-//! SIGTERM.
+//! `runway-api`: the Catalogue API and the Admin Console. It reads the
+//! settings, waits for Postgres and S3 as the Worker does, applies the
+//! migrations, and serves both ports until SIGTERM. `create-admin` creates an
+//! Admin from the command line.
 
 use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use axum::http::{Method, header};
 use runway_storage::Storage;
+use runway_storage::admin::CreateAdminError;
 use tokio::net::TcpListener;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing_subscriber::EnvFilter;
 
+mod admin;
+mod admin_openapi;
+mod admin_routes;
 mod app;
 mod auth;
 mod cursor;
@@ -20,6 +25,7 @@ mod openapi;
 mod routes;
 mod settings;
 mod shutdown;
+mod templates;
 
 use settings::Settings;
 
@@ -34,6 +40,16 @@ async fn main() -> ExitCode {
         .json()
         .with_env_filter(filter)
         .init();
+
+    if std::env::args().nth(1).as_deref() == Some("create-admin") {
+        return match create_admin().await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("runway-api create-admin: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
@@ -70,33 +86,83 @@ async fn run() -> Result<()> {
         }
     };
 
-    let listener = TcpListener::bind(settings.listen)
+    let api_listener = TcpListener::bind(settings.listen)
         .await
         .with_context(|| format!("binding RUNWAY_API_LISTEN {}", settings.listen))?;
-    let local = listener
+    let admin_listener = TcpListener::bind(settings.admin_listen)
+        .await
+        .with_context(|| format!("binding RUNWAY_ADMIN_LISTEN {}", settings.admin_listen))?;
+    let api_address = api_listener
         .local_addr()
         .context("reading the address RUNWAY_API_LISTEN bound")?;
+    let admin_address = admin_listener
+        .local_addr()
+        .context("reading the address RUNWAY_ADMIN_LISTEN bound")?;
     tracing::info!(
         step = "ready",
-        listen = %local,
+        listen = %api_address,
+        admin_listen = %admin_address,
         public_url = settings.public_url,
         cors_origins = settings.cors_origins.len(),
-        "runway-api is serving the Catalogue API"
+        "runway-api is serving the Catalogue API and the Admin Console"
     );
 
-    let app = app::router(
-        storage,
+    let api = app::router(
+        storage.clone(),
         openapi::document(),
         cors(&settings),
         settings.public_url.clone(),
     );
-    let mut stop = shutdown.clone();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move { stop.wait().await })
-        .await
-        .context("serving the Catalogue API")?;
+    let admin = app::admin_router(
+        storage,
+        admin_openapi::document(),
+        settings.session_lifetime,
+    );
+    let mut api_stop = shutdown.clone();
+    let mut admin_stop = shutdown.clone();
+    let serving_api =
+        axum::serve(api_listener, api).with_graceful_shutdown(async move { api_stop.wait().await });
+    let serving_admin = axum::serve(admin_listener, admin)
+        .with_graceful_shutdown(async move { admin_stop.wait().await });
+    tokio::try_join!(serving_api, serving_admin)?;
 
     tracing::info!(step = "stopped", "runway-api stopped");
+    Ok(())
+}
+
+/// `runway-api create-admin <login>`: the password is read from stdin, hashed
+/// with argon2id, and stored. There is no acting Admin, so no audit entry.
+async fn create_admin() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let command = args.next();
+    let login = args.next();
+    if command.as_deref() != Some("create-admin") || args.next().is_some() {
+        bail!("usage: runway-api create-admin <login>");
+    }
+    let Some(login) = login else {
+        bail!("usage: runway-api create-admin <login>");
+    };
+
+    let mut password = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut password)
+        .context("reading the password from stdin")?;
+    let password = password.trim_end_matches(['\r', '\n']);
+    if password.is_empty() {
+        bail!("the password read from stdin is empty");
+    }
+
+    let settings = Settings::from_env()?;
+    let storage = Storage::connect(&settings.storage).await?;
+    storage.migrate().await?;
+    let hash = admin::hash_password(password)?;
+    let id = storage
+        .create_admin(&login, &hash)
+        .await
+        .map_err(|error| match error {
+            CreateAdminError::Other(error) => error,
+            error => anyhow::Error::new(error),
+        })?;
+    println!("created Admin {login} (id {id})");
     Ok(())
 }
 

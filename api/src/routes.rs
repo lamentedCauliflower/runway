@@ -13,7 +13,7 @@ use runway_storage::catalogue::{
 use std::collections::HashMap;
 use utoipa::ToSchema;
 
-use crate::app::AppState;
+use crate::app::CatalogueState;
 use crate::cursor;
 use crate::error::{ApiError, ErrorBody};
 
@@ -77,7 +77,7 @@ pub struct PageQuery {
     )
 )]
 pub async fn designers(
-    State(state): State<AppState>,
+    State(state): State<CatalogueState>,
     Query(query): Query<PageQuery>,
 ) -> Result<Json<DesignerList>, ApiError> {
     let page_size = page_size(query.page_size.as_deref())?;
@@ -137,7 +137,7 @@ pub async fn designers(
     )
 )]
 pub async fn designer(
-    State(state): State<AppState>,
+    State(state): State<CatalogueState>,
     Path(id): Path<String>,
 ) -> Result<Json<DesignerDetail>, ApiError> {
     let Ok(id) = id.parse::<i64>() else {
@@ -185,7 +185,7 @@ pub async fn designer(
     )
 )]
 pub async fn collections(
-    State(state): State<AppState>,
+    State(state): State<CatalogueState>,
     Query(query): Query<CollectionQuery>,
 ) -> Result<Json<CollectionList>, ApiError> {
     let page_size = page_size(query.page_size.as_deref())?;
@@ -237,7 +237,7 @@ pub async fn collections(
     )
 )]
 pub async fn images(
-    State(state): State<AppState>,
+    State(state): State<CatalogueState>,
     Query(query): Query<ImageFeedQuery>,
 ) -> Result<Json<ImageList>, ApiError> {
     let page_size = page_size(query.page_size.as_deref())?;
@@ -313,7 +313,7 @@ pub async fn images(
     )
 )]
 pub async fn image_collection_images(
-    State(state): State<AppState>,
+    State(state): State<CatalogueState>,
     Path(id): Path<String>,
     Query(query): Query<ImageQuery>,
 ) -> Result<Json<ImageList>, ApiError> {
@@ -360,7 +360,7 @@ pub async fn image_collection_images(
     )
 )]
 pub async fn image(
-    State(state): State<AppState>,
+    State(state): State<CatalogueState>,
     Path(id): Path<String>,
 ) -> Result<Json<ImageItem>, ApiError> {
     let Ok(id) = id.parse::<i64>() else {
@@ -391,7 +391,7 @@ pub async fn image(
     )
 )]
 pub async fn images_batch(
-    State(state): State<AppState>,
+    State(state): State<CatalogueState>,
     Query(query): Query<BatchQuery>,
 ) -> Result<Json<ImageBatch>, ApiError> {
     let ids = batch_ids(query.ids.as_deref())?;
@@ -423,7 +423,7 @@ pub async fn images_batch(
         (status = 500, body = ErrorBody),
     )
 )]
-pub async fn cities(State(state): State<AppState>) -> Result<Json<CityList>, ApiError> {
+pub async fn cities(State(state): State<CatalogueState>) -> Result<Json<CityList>, ApiError> {
     let cities = state
         .storage
         .catalogue_cities()
@@ -451,7 +451,7 @@ pub async fn cities(State(state): State<AppState>) -> Result<Json<CityList>, Api
     )
 )]
 pub async fn collection(
-    State(state): State<AppState>,
+    State(state): State<CatalogueState>,
     Path(id): Path<String>,
 ) -> Result<Json<CollectionDetail>, ApiError> {
     let Ok(id) = id.parse::<i64>() else {
@@ -1052,7 +1052,7 @@ fn value<T>(
     )
 )]
 pub async fn rendition(
-    State(state): State<AppState>,
+    State(state): State<CatalogueState>,
     Path(sha256): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
