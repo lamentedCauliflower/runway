@@ -60,6 +60,31 @@ services:
       RUNWAY_CRAWL_ORDER: ${RUNWAY_CRAWL_ORDER:-random}
       RUNWAY_CRAWL_SEED: ${RUNWAY_CRAWL_SEED:-2026}
 
+  api:
+    build: .
+    image: runway-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_started
+      rustfs:
+        condition: service_started
+    # The image's entrypoint is the Worker; this service runs the API.
+    entrypoint: ["/usr/local/bin/runway-api"]
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-runway}:${POSTGRES_PASSWORD:-runway}@postgres:5432/${POSTGRES_DB:-runway}
+      RUNWAY_S3_ENDPOINT: http://rustfs:9000
+      RUNWAY_S3_ACCESS_KEY_ID: ${RUSTFS_ACCESS_KEY:-runway}
+      RUNWAY_S3_SECRET_ACCESS_KEY: ${RUSTFS_SECRET_KEY:-runway-secret}
+      # The Console listens on every container interface so the published port
+      # reaches it; Compose publishes both ports on loopback only.
+      RUNWAY_API_LISTEN: 0.0.0.0:8080
+      RUNWAY_ADMIN_LISTEN: 0.0.0.0:8081
+      RUNWAY_API_PUBLIC_URL: http://127.0.0.1:8080
+
 volumes:
   postgres-data:
   rustfs-data:

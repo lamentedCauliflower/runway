@@ -731,3 +731,992 @@ impl Storage {
         Ok(AdminActionPage { actions, next })
     }
 }
+
+// ---- Browsing the catalogue from the Admin Console ----
+//
+// These reads differ from `catalogue.rs` in one way: they show every record,
+// Hidden and merged ones included, and each carries the Hide that applies to
+// it, itself or the record above it. The Console's own Rendition route reads
+// any stored object, without 0017's visibility check.
+
+use crate::catalogue::{
+    CatalogueCity, CollectionPosition, DesignerPosition, DesignerSearchPosition, ImagePosition,
+};
+use crate::{Category, Designer, Gender, ImageCollectionKind, Season, SeasonTerm};
+
+/// One Hide row as the helpers below read it.
+#[derive(Debug, sqlx::FromRow)]
+struct HideRow {
+    hidden_by: String,
+    reason: Option<String>,
+}
+
+/// Why a record is Hidden: the Admin who hid it, the reason when one was
+/// given, and the record it was hidden through. `hidden` is false when no
+/// Hidden row applies, in which case both strings are empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdminHide {
+    pub hidden: bool,
+    pub hidden_by: String,
+    pub reason: String,
+}
+
+/// A Designer as the Console lists it, with its Merge pointer and Hide state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminDesigner {
+    pub id: i64,
+    pub name: String,
+    pub merged_into: Option<i64>,
+    pub hide: AdminHide,
+}
+
+/// One page of Designers in normalised name order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminDesignerPage {
+    pub designers: Vec<AdminDesigner>,
+    pub next: Option<DesignerPosition>,
+}
+
+/// One page of a typo-tolerant Designer search, closest first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdminDesignerSearchPage {
+    pub designers: Vec<AdminDesigner>,
+    pub next: Option<DesignerSearchPosition>,
+}
+
+/// One Source Link's name for a Designer, and the Source that gave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminSourceLink {
+    pub source: String,
+    pub name: String,
+}
+
+/// A Collection with its direct Designer, its Merge pointer and its Hide state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminCollection {
+    pub id: i64,
+    pub designer: Designer,
+    pub season: Season,
+    pub category: Category,
+    pub gender: Gender,
+    pub city: Option<CatalogueCity>,
+    pub merged_into: Option<i64>,
+    pub hide: AdminHide,
+}
+
+/// One page of a Designer's Collections, newest Season first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminCollectionPage {
+    pub collections: Vec<AdminCollection>,
+    pub next: Option<CollectionPosition>,
+}
+
+/// An Image Collection with its Source's reference and its Hide state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminImageCollection {
+    pub id: i64,
+    pub kind: ImageCollectionKind,
+    pub source_ref: String,
+    pub collection_id: i64,
+    pub hide: AdminHide,
+}
+
+/// One page of a Collection's Image Collections, by id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminImageCollectionPage {
+    pub image_collections: Vec<AdminImageCollection>,
+    pub next: Option<i64>,
+}
+
+/// One stored size of an Image, named by the hex of its sha256.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminRendition {
+    pub sha256: String,
+    pub width: i32,
+    pub height: i32,
+    pub byte_size: i64,
+    pub content_type: String,
+}
+
+/// An Image as the Console shows it, with whatever Renditions are stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminImage {
+    pub id: i64,
+    pub position: i32,
+    pub listed: bool,
+    pub last_seen_at: chrono::DateTime<chrono::Utc>,
+    pub source_ref: String,
+    pub source_url: String,
+    pub hide: AdminHide,
+    pub thumbnail: Option<AdminRendition>,
+    pub full: Option<AdminRendition>,
+}
+
+/// One page of an Image Collection's Images, in position order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminImagePage {
+    pub images: Vec<AdminImage>,
+    pub next: Option<ImagePosition>,
+}
+
+/// An Image with the Image Collection and Collection above it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminImageDetail {
+    pub image: AdminImage,
+    pub image_collection: AdminImageCollection,
+    pub collection: AdminCollection,
+}
+
+impl Storage {
+    /// The Hide that applies to a Designer: its own or its Merge survivor's.
+    async fn designer_hide(&self, id: i64) -> Result<AdminHide> {
+        let row = sqlx::query_as!(
+            HideRow,
+            r#"
+            WITH RECURSIVE chain (id, merged_into_id) AS (
+                SELECT d.id, d.merged_into_id
+                  FROM designer d
+                 WHERE d.id = $1
+                UNION
+                SELECT d.id, d.merged_into_id
+                  FROM designer d
+                  JOIN chain ON d.id = chain.merged_into_id
+            )
+            SELECT a.login::text AS "hidden_by!",
+                   r.reason::text AS "reason"
+              FROM chain
+              JOIN designer_hidden h ON h.designer_id = chain.id
+              JOIN admin a ON a.id = h.hidden_by
+              LEFT JOIN designer_hidden_reason r ON r.designer_id = h.designer_id
+             LIMIT 1
+            "#,
+            id
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .with_context(|| format!("reading Designer {id}'s Hide state"))?;
+        Ok(hide_from(row))
+    }
+
+    /// The Hide that applies to a Collection: itself or a Collection in its
+    /// Merge chain, or the Designer of any of them.
+    async fn collection_hide(&self, id: i64) -> Result<AdminHide> {
+        let row = sqlx::query_as!(
+            HideRow,
+            r#"
+            WITH RECURSIVE chain (id, merged_into_id, designer_id) AS (
+                SELECT c.id, c.merged_into_id, c.designer_id
+                  FROM collection c
+                 WHERE c.id = $1
+                UNION
+                SELECT c.id, c.merged_into_id, c.designer_id
+                  FROM collection c
+                  JOIN chain ON c.id = chain.merged_into_id
+            ),
+            designer_chain (from_id, id, merged_into_id) AS (
+                SELECT d.id, d.id, d.merged_into_id
+                  FROM designer d
+                 WHERE d.id IN (SELECT designer_id FROM chain)
+                UNION
+                SELECT dc.from_id, d.id, d.merged_into_id
+                  FROM designer d
+                  JOIN designer_chain dc ON d.id = dc.merged_into_id
+            )
+            SELECT a.login::text AS "hidden_by!",
+                   hide.reason::text AS "reason"
+              FROM (
+                    SELECT ch.id AS hidden_id, 'collection'::text AS kind
+                      FROM chain ch
+                    UNION ALL
+                    SELECT dc.id, 'designer'::text
+                      FROM designer_chain dc
+                     WHERE dc.merged_into_id IS NULL
+                   ) targets
+              JOIN LATERAL (
+                    SELECT h.hidden_by,
+                           cr.reason
+                      FROM collection_hidden h
+                      LEFT JOIN collection_hidden_reason cr
+                        ON cr.collection_id = h.collection_id
+                     WHERE targets.kind = 'collection'
+                       AND h.collection_id = targets.hidden_id
+                    UNION ALL
+                    SELECT dh.hidden_by,
+                           dr.reason
+                      FROM designer_hidden dh
+                      LEFT JOIN designer_hidden_reason dr
+                        ON dr.designer_id = dh.designer_id
+                     WHERE targets.kind = 'designer'
+                       AND dh.designer_id = targets.hidden_id
+                   ) hide ON true
+              JOIN admin a ON a.id = hide.hidden_by
+             LIMIT 1
+            "#,
+            id
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .with_context(|| format!("reading Collection {id}'s Hide state"))?;
+        Ok(hide_from(row))
+    }
+
+    /// The Hide that applies to an Image Collection, its Collection or that
+    /// Collection's Designer.
+    async fn image_collection_hide(&self, id: i64) -> Result<AdminHide> {
+        let row = sqlx::query_as!(
+            HideRow,
+            r#"
+            WITH RECURSIVE chain (id, merged_into_id, designer_id) AS (
+                SELECT c.id, c.merged_into_id, c.designer_id
+                  FROM collection c
+                 WHERE c.id = (SELECT collection_id FROM image_collection WHERE id = $1)
+                UNION
+                SELECT c.id, c.merged_into_id, c.designer_id
+                  FROM collection c
+                  JOIN chain ON c.id = chain.merged_into_id
+            ),
+            designer_chain (from_id, id, merged_into_id) AS (
+                SELECT d.id, d.id, d.merged_into_id
+                  FROM designer d
+                 WHERE d.id IN (SELECT designer_id FROM chain)
+                UNION
+                SELECT dc.from_id, d.id, d.merged_into_id
+                  FROM designer d
+                  JOIN designer_chain dc ON d.id = dc.merged_into_id
+            )
+            SELECT a.login::text AS "hidden_by!",
+                   hide.reason::text AS "reason"
+              FROM (
+                    SELECT $1::bigint AS hidden_id,
+                           'image_collection'::text AS kind
+                    UNION ALL
+                    SELECT ch.id, 'collection'::text FROM chain ch
+                    UNION ALL
+                    SELECT dc.id, 'designer'::text
+                      FROM designer_chain dc
+                     WHERE dc.merged_into_id IS NULL
+                   ) targets
+              JOIN LATERAL (
+                    SELECT h.hidden_by, ir.reason
+                      FROM image_collection_hidden h
+                      LEFT JOIN image_collection_hidden_reason ir
+                        ON ir.image_collection_id = h.image_collection_id
+                     WHERE targets.kind = 'image_collection'
+                       AND h.image_collection_id = targets.hidden_id
+                    UNION ALL
+                    SELECT h.hidden_by, cr.reason
+                      FROM collection_hidden h
+                      LEFT JOIN collection_hidden_reason cr
+                        ON cr.collection_id = h.collection_id
+                     WHERE targets.kind = 'collection'
+                       AND h.collection_id = targets.hidden_id
+                    UNION ALL
+                    SELECT dh.hidden_by, dr.reason
+                      FROM designer_hidden dh
+                      LEFT JOIN designer_hidden_reason dr
+                        ON dr.designer_id = dh.designer_id
+                     WHERE targets.kind = 'designer'
+                       AND dh.designer_id = targets.hidden_id
+                   ) hide ON true
+              JOIN admin a ON a.id = hide.hidden_by
+             LIMIT 1
+            "#,
+            id
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .with_context(|| format!("reading Image Collection {id}'s Hide state"))?;
+        Ok(hide_from(row))
+    }
+
+    /// The Hide that applies to an Image, its Image Collection, Collection or
+    /// that Collection's Designer.
+    async fn image_hide(&self, id: i64) -> Result<AdminHide> {
+        let row = sqlx::query_as!(
+            HideRow,
+            r#"
+            WITH RECURSIVE image_row (source_id, image_collection_ref) AS (
+                SELECT i.source_id, i.image_collection_ref
+                  FROM image i
+                 WHERE i.id = $1
+            ),
+            image_collection_row (id, collection_id) AS (
+                SELECT ic.id, ic.collection_id
+                  FROM image_collection ic
+                  JOIN image_row ir
+                    ON ic.source_id = ir.source_id
+                   AND ic.ref = ir.image_collection_ref
+            ),
+            chain (id, merged_into_id, designer_id) AS (
+                SELECT c.id, c.merged_into_id, c.designer_id
+                  FROM collection c
+                 WHERE c.id = (SELECT collection_id FROM image_collection_row)
+                UNION
+                SELECT c.id, c.merged_into_id, c.designer_id
+                  FROM collection c
+                  JOIN chain ON c.id = chain.merged_into_id
+            ),
+            designer_chain (from_id, id, merged_into_id) AS (
+                SELECT d.id, d.id, d.merged_into_id
+                  FROM designer d
+                 WHERE d.id IN (SELECT designer_id FROM chain)
+                UNION
+                SELECT dc.from_id, d.id, d.merged_into_id
+                  FROM designer d
+                  JOIN designer_chain dc ON d.id = dc.merged_into_id
+            )
+            SELECT a.login::text AS "hidden_by!",
+                   hide.reason::text AS "reason"
+              FROM (
+                    SELECT $1::bigint AS hidden_id, 'image'::text AS kind
+                    UNION ALL
+                    SELECT ic.id, 'image_collection'::text
+                      FROM image_collection_row ic
+                    UNION ALL
+                    SELECT ch.id, 'collection'::text FROM chain ch
+                    UNION ALL
+                    SELECT dc.id, 'designer'::text
+                      FROM designer_chain dc
+                     WHERE dc.merged_into_id IS NULL
+                   ) targets
+              JOIN LATERAL (
+                    SELECT h.hidden_by, ir.reason
+                      FROM image_hidden h
+                      LEFT JOIN image_hidden_reason ir
+                        ON ir.image_id = h.image_id
+                     WHERE targets.kind = 'image'
+                       AND h.image_id = targets.hidden_id
+                    UNION ALL
+                    SELECT h.hidden_by, ir.reason
+                      FROM image_collection_hidden h
+                      LEFT JOIN image_collection_hidden_reason ir
+                        ON ir.image_collection_id = h.image_collection_id
+                     WHERE targets.kind = 'image_collection'
+                       AND h.image_collection_id = targets.hidden_id
+                    UNION ALL
+                    SELECT h.hidden_by, cr.reason
+                      FROM collection_hidden h
+                      LEFT JOIN collection_hidden_reason cr
+                        ON cr.collection_id = h.collection_id
+                     WHERE targets.kind = 'collection'
+                       AND h.collection_id = targets.hidden_id
+                    UNION ALL
+                    SELECT dh.hidden_by, dr.reason
+                      FROM designer_hidden dh
+                      LEFT JOIN designer_hidden_reason dr
+                        ON dr.designer_id = dh.designer_id
+                     WHERE targets.kind = 'designer'
+                       AND dh.designer_id = targets.hidden_id
+                   ) hide ON true
+              JOIN admin a ON a.id = hide.hidden_by
+             LIMIT 1
+            "#,
+            id
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .with_context(|| format!("reading Image {id}'s Hide state"))?;
+        Ok(hide_from(row))
+    }
+
+    /// Up to `limit` Designers after `after`, Hidden and merged ones included,
+    /// in normalised name order.
+    pub async fn admin_designers(
+        &self,
+        after: Option<&DesignerPosition>,
+        limit: i64,
+    ) -> Result<AdminDesignerPage> {
+        let name = after.map(|position| position.normalised_name.as_str());
+        let id = after.map_or(0, |position| position.id);
+        let mut rows = sqlx::query!(
+            r#"
+            SELECT d.id AS "id!",
+                   d.name::text AS "name!",
+                   d.merged_into_id,
+                   normalise_name(d.name) AS "normalised_name!"
+              FROM designer d
+             WHERE ($1::text IS NULL OR (normalise_name(d.name), d.id) > ($1, $2))
+             ORDER BY normalise_name(d.name), d.id
+             LIMIT $3
+            "#,
+            name,
+            id,
+            limit + 1
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("reading a page of all Designers")?;
+        let has_more = rows.len() as i64 > limit;
+        if has_more {
+            rows.truncate(limit as usize);
+        }
+        let next = if has_more {
+            rows.last().map(|row| DesignerPosition {
+                normalised_name: row.normalised_name.clone(),
+                id: row.id,
+            })
+        } else {
+            None
+        };
+        let mut designers = Vec::with_capacity(rows.len());
+        for row in rows {
+            designers.push(AdminDesigner {
+                id: row.id,
+                name: row.name,
+                merged_into: row.merged_into_id,
+                hide: self.designer_hide(row.id).await?,
+            });
+        }
+        Ok(AdminDesignerPage { designers, next })
+    }
+
+    /// Up to `limit` Designers nearest by trigram distance to `query`, Hidden
+    /// and merged ones included, after `after`, closest first.
+    pub async fn admin_designers_search(
+        &self,
+        query: &str,
+        after: Option<&DesignerSearchPosition>,
+        limit: i64,
+    ) -> Result<AdminDesignerSearchPage> {
+        let (distance, name, id) = match after {
+            Some(position) => (
+                Some(position.distance),
+                Some(position.normalised_name.as_str()),
+                Some(position.id),
+            ),
+            None => (None, None, None),
+        };
+        let mut rows = sqlx::query!(
+            r#"
+            SELECT d.id AS "id!",
+                   d.name::text AS "name!",
+                   d.merged_into_id,
+                   normalise_name(d.name) AS "normalised_name!",
+                   normalise_name(d.name) <-> normalise_name($1::text) AS "distance!"
+              FROM designer d
+             WHERE ($2::real IS NULL
+                    OR normalise_name(d.name) <-> normalise_name($1::text) > $2
+                    OR (normalise_name(d.name) <-> normalise_name($1::text) = $2
+                        AND (normalise_name(d.name), d.id) > ($3::text, $4::bigint)))
+             ORDER BY normalise_name(d.name) <-> normalise_name($1::text),
+                      normalise_name(d.name),
+                      d.id
+             LIMIT $5
+            "#,
+            query,
+            distance,
+            name,
+            id,
+            limit + 1
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("searching all Designers")?;
+        let has_more = rows.len() as i64 > limit;
+        if has_more {
+            rows.truncate(limit as usize);
+        }
+        let next = if has_more {
+            rows.last().map(|row| DesignerSearchPosition {
+                distance: row.distance,
+                normalised_name: row.normalised_name.clone(),
+                id: row.id,
+            })
+        } else {
+            None
+        };
+        let mut designers = Vec::with_capacity(rows.len());
+        for row in rows {
+            designers.push(AdminDesigner {
+                id: row.id,
+                name: row.name,
+                merged_into: row.merged_into_id,
+                hide: self.designer_hide(row.id).await?,
+            });
+        }
+        Ok(AdminDesignerSearchPage { designers, next })
+    }
+
+    /// One Designer, Hidden or merged, or `None` when the id names none.
+    pub async fn admin_designer(&self, id: i64) -> Result<Option<AdminDesigner>> {
+        let row = sqlx::query!(
+            r#"
+            SELECT id AS "id!", name::text AS "name!", merged_into_id
+              FROM designer
+             WHERE id = $1
+            "#,
+            id
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .with_context(|| format!("reading Designer {id} for the Console"))?;
+        match row {
+            Some(row) => Ok(Some(AdminDesigner {
+                id: row.id,
+                name: row.name,
+                merged_into: row.merged_into_id,
+                hide: self.designer_hide(id).await?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    /// Every Source Link's name for a Designer, in Source order.
+    pub async fn admin_designer_source_links(&self, id: i64) -> Result<Vec<AdminSourceLink>> {
+        let rows = sqlx::query!(
+            r#"
+            SELECT s.name::text AS "source!", l.name::text AS "name!"
+              FROM designer_source_link l
+              JOIN source s ON s.id = l.source_id
+             WHERE l.designer_id = $1
+             ORDER BY s.name, l.name
+            "#,
+            id
+        )
+        .fetch_all(&self.pool)
+        .await
+        .with_context(|| format!("reading Designer {id}'s Source Links"))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| AdminSourceLink {
+                source: row.source,
+                name: row.name,
+            })
+            .collect())
+    }
+
+    /// Up to `limit` Collections of a Designer, newest Season first, Hidden and
+    /// merged ones included.
+    pub async fn admin_designer_collections(
+        &self,
+        designer: i64,
+        after: Option<&CollectionPosition>,
+        limit: i64,
+    ) -> Result<AdminCollectionPage> {
+        let mut rows = sqlx::query!(
+            r#"
+            SELECT c.id AS "id!",
+                   c.merged_into_id,
+                   c.season_year::smallint AS "season_year!",
+                   c.season_term AS "season_term!: SeasonTerm",
+                   c.category AS "category!: Category",
+                   c.gender AS "gender!: Gender",
+                   d.id AS "designer_id!",
+                   d.name AS "designer_name!",
+                   ct.id AS "city_id?",
+                   ct.name::text AS "city_name",
+                   ct.country::text AS "city_country"
+              FROM collection c
+              JOIN designer d ON d.id = c.designer_id
+              LEFT JOIN collection_city cc ON cc.collection_id = c.id
+              LEFT JOIN city ct ON ct.id = cc.city_id
+             WHERE c.designer_id = $1
+               AND ($2::smallint IS NULL
+                    OR (c.season_year, c.season_term, c.id)
+                       < ($2::smallint, $3::text::season_term, $4::bigint))
+             ORDER BY c.season_year DESC, c.season_term DESC, c.id DESC
+             LIMIT $5
+            "#,
+            designer,
+            after.map(|position| position.season_year),
+            after.map(|position| position.season_term.as_str()),
+            after.map(|position| position.id),
+            limit + 1
+        )
+        .fetch_all(&self.pool)
+        .await
+        .with_context(|| format!("reading Designer {designer}'s Collections for the Console"))?;
+        let has_more = rows.len() as i64 > limit;
+        if has_more {
+            rows.truncate(limit as usize);
+        }
+        let next = if has_more {
+            rows.last().map(|row| CollectionPosition {
+                season_year: row.season_year,
+                season_term: row.season_term,
+                id: row.id,
+            })
+        } else {
+            None
+        };
+        let mut collections = Vec::with_capacity(rows.len());
+        for row in rows {
+            collections.push(AdminCollection {
+                id: row.id,
+                designer: Designer {
+                    id: row.designer_id,
+                    name: row.designer_name,
+                },
+                season: Season {
+                    year: row.season_year,
+                    term: row.season_term,
+                },
+                category: row.category,
+                gender: row.gender,
+                city: admin_city(row.city_id, row.city_name, row.city_country),
+                merged_into: row.merged_into_id,
+                hide: self.collection_hide(row.id).await?,
+            });
+        }
+        Ok(AdminCollectionPage { collections, next })
+    }
+
+    /// One Collection, Hidden or merged, or `None` when the id names none.
+    pub async fn admin_collection(&self, id: i64) -> Result<Option<AdminCollection>> {
+        let row = sqlx::query!(
+            r#"
+            SELECT c.id AS "id!",
+                   c.merged_into_id,
+                   c.season_year::smallint AS "season_year!",
+                   c.season_term AS "season_term!: SeasonTerm",
+                   c.category AS "category!: Category",
+                   c.gender AS "gender!: Gender",
+                   d.id AS "designer_id!",
+                   d.name AS "designer_name!",
+                   ct.id AS "city_id?",
+                   ct.name::text AS "city_name",
+                   ct.country::text AS "city_country"
+              FROM collection c
+              JOIN designer d ON d.id = c.designer_id
+              LEFT JOIN collection_city cc ON cc.collection_id = c.id
+              LEFT JOIN city ct ON ct.id = cc.city_id
+             WHERE c.id = $1
+            "#,
+            id
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .with_context(|| format!("reading Collection {id} for the Console"))?;
+        match row {
+            Some(row) => Ok(Some(AdminCollection {
+                id: row.id,
+                designer: Designer {
+                    id: row.designer_id,
+                    name: row.designer_name,
+                },
+                season: Season {
+                    year: row.season_year,
+                    term: row.season_term,
+                },
+                category: row.category,
+                gender: row.gender,
+                city: admin_city(row.city_id, row.city_name, row.city_country),
+                merged_into: row.merged_into_id,
+                hide: self.collection_hide(id).await?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    /// Up to `limit` Image Collections of a Collection, by id, Hidden ones
+    /// included.
+    pub async fn admin_collection_image_collections(
+        &self,
+        collection: i64,
+        after: Option<i64>,
+        limit: i64,
+    ) -> Result<AdminImageCollectionPage> {
+        let mut rows = sqlx::query!(
+            r#"
+            SELECT id AS "id!",
+                   kind AS "kind!: ImageCollectionKind",
+                   ref::text AS "source_ref!",
+                   collection_id AS "collection_id!"
+              FROM image_collection
+             WHERE collection_id = $1
+               AND ($2::bigint IS NULL OR id > $2)
+             ORDER BY id
+             LIMIT $3
+            "#,
+            collection,
+            after,
+            limit + 1
+        )
+        .fetch_all(&self.pool)
+        .await
+        .with_context(|| {
+            format!("reading Collection {collection}'s Image Collections for the Console")
+        })?;
+        let has_more = rows.len() as i64 > limit;
+        if has_more {
+            rows.truncate(limit as usize);
+        }
+        let next = has_more.then(|| rows.last().expect("a full page").id);
+        let mut image_collections = Vec::with_capacity(rows.len());
+        for row in rows {
+            image_collections.push(AdminImageCollection {
+                id: row.id,
+                kind: row.kind,
+                source_ref: row.source_ref,
+                collection_id: row.collection_id,
+                hide: self.image_collection_hide(row.id).await?,
+            });
+        }
+        Ok(AdminImageCollectionPage {
+            image_collections,
+            next,
+        })
+    }
+
+    /// One Image Collection, Hidden or not, or `None` when the id names none.
+    pub async fn admin_image_collection(&self, id: i64) -> Result<Option<AdminImageCollection>> {
+        let row = sqlx::query!(
+            r#"
+            SELECT id AS "id!",
+                   kind AS "kind!: ImageCollectionKind",
+                   ref::text AS "source_ref!",
+                   collection_id AS "collection_id!"
+              FROM image_collection
+             WHERE id = $1
+            "#,
+            id
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .with_context(|| format!("reading Image Collection {id} for the Console"))?;
+        match row {
+            Some(row) => Ok(Some(AdminImageCollection {
+                id: row.id,
+                kind: row.kind,
+                source_ref: row.source_ref,
+                collection_id: row.collection_id,
+                hide: self.image_collection_hide(id).await?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    /// Up to `limit` Images of an Image Collection, in position order, Hidden
+    /// and unlisted ones included, after `after`.
+    pub async fn admin_image_collection_images(
+        &self,
+        image_collection: i64,
+        after: Option<&ImagePosition>,
+        limit: i64,
+    ) -> Result<AdminImagePage> {
+        let mut rows = sqlx::query!(
+            r#"
+            SELECT i.id AS "id!",
+                   i.position::integer AS "position!",
+                   i.listed AS "listed!",
+                   i.last_seen_at AS "last_seen_at!",
+                   i.ref::text AS "source_ref!",
+                   i.url::text AS "source_url!",
+                   rt.sha256 AS "thumbnail_sha256?",
+                   st.width::integer AS "thumbnail_width?",
+                   st.height::integer AS "thumbnail_height?",
+                   st.byte_size::bigint AS "thumbnail_byte_size?",
+                   st.content_type::text AS "thumbnail_content_type?",
+                   rf.sha256 AS "full_sha256?",
+                   sf.width::integer AS "full_width?",
+                   sf.height::integer AS "full_height?",
+                   sf.byte_size::bigint AS "full_byte_size?",
+                   sf.content_type::text AS "full_content_type"
+              FROM image i
+              JOIN image_collection ic
+                ON ic.source_id = i.source_id
+               AND ic.ref = i.image_collection_ref
+              LEFT JOIN rendition rt
+                ON rt.image_id = i.id AND rt.kind = 'thumbnail'::rendition_kind
+              LEFT JOIN stored_object st ON st.sha256 = rt.sha256
+              LEFT JOIN rendition rf
+                ON rf.image_id = i.id AND rf.kind = 'full'::rendition_kind
+              LEFT JOIN stored_object sf ON sf.sha256 = rf.sha256
+             WHERE ic.id = $1
+               AND ($2::integer IS NULL
+                    OR (i.position, i.id) > ($2::integer, $3::bigint))
+             ORDER BY i.position, i.id
+             LIMIT $4
+            "#,
+            image_collection,
+            after.map(|position| position.position),
+            after.map(|position| position.id),
+            limit + 1
+        )
+        .fetch_all(&self.pool)
+        .await
+        .with_context(|| {
+            format!("reading Image Collection {image_collection}'s Images for the Console")
+        })?;
+        let has_more = rows.len() as i64 > limit;
+        if has_more {
+            rows.truncate(limit as usize);
+        }
+        let next = if has_more {
+            rows.last().map(|row| ImagePosition {
+                position: row.position,
+                id: row.id,
+            })
+        } else {
+            None
+        };
+        let mut images = Vec::with_capacity(rows.len());
+        for row in rows {
+            images.push(AdminImage {
+                id: row.id,
+                position: row.position,
+                listed: row.listed,
+                last_seen_at: row.last_seen_at,
+                source_ref: row.source_ref,
+                source_url: row.source_url,
+                hide: self.image_hide(row.id).await?,
+                thumbnail: admin_rendition(
+                    row.thumbnail_sha256,
+                    row.thumbnail_width,
+                    row.thumbnail_height,
+                    row.thumbnail_byte_size,
+                    row.thumbnail_content_type,
+                ),
+                full: admin_rendition(
+                    row.full_sha256,
+                    row.full_width,
+                    row.full_height,
+                    row.full_byte_size,
+                    row.full_content_type,
+                ),
+            });
+        }
+        Ok(AdminImagePage { images, next })
+    }
+
+    /// One Image with the records above it, or `None` when the id names none.
+    pub async fn admin_image(&self, id: i64) -> Result<Option<AdminImageDetail>> {
+        let row = sqlx::query!(
+            r#"
+            SELECT i.id AS "id!",
+                   i.position::integer AS "position!",
+                   i.listed AS "listed!",
+                   i.last_seen_at AS "last_seen_at!",
+                   i.ref::text AS "source_ref!",
+                   i.url::text AS "source_url!",
+                   ic.id AS "image_collection_id!",
+                   ic.kind AS "image_collection_kind!: ImageCollectionKind",
+                   ic.ref::text AS "image_collection_source_ref!",
+                   ic.collection_id AS "collection_id!",
+                   rt.sha256 AS "thumbnail_sha256?",
+                   st.width::integer AS "thumbnail_width?",
+                   st.height::integer AS "thumbnail_height?",
+                   st.byte_size::bigint AS "thumbnail_byte_size?",
+                   st.content_type::text AS "thumbnail_content_type?",
+                   rf.sha256 AS "full_sha256?",
+                   sf.width::integer AS "full_width?",
+                   sf.height::integer AS "full_height?",
+                   sf.byte_size::bigint AS "full_byte_size?",
+                   sf.content_type::text AS "full_content_type"
+              FROM image i
+              JOIN image_collection ic
+                ON ic.source_id = i.source_id
+               AND ic.ref = i.image_collection_ref
+              LEFT JOIN rendition rt
+                ON rt.image_id = i.id AND rt.kind = 'thumbnail'::rendition_kind
+              LEFT JOIN stored_object st ON st.sha256 = rt.sha256
+              LEFT JOIN rendition rf
+                ON rf.image_id = i.id AND rf.kind = 'full'::rendition_kind
+              LEFT JOIN stored_object sf ON sf.sha256 = rf.sha256
+             WHERE i.id = $1
+            "#,
+            id
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .with_context(|| format!("reading Image {id} for the Console"))?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let Some(collection) = self.admin_collection(row.collection_id).await? else {
+            return Ok(None);
+        };
+        Ok(Some(AdminImageDetail {
+            image: AdminImage {
+                id: row.id,
+                position: row.position,
+                listed: row.listed,
+                last_seen_at: row.last_seen_at,
+                source_ref: row.source_ref,
+                source_url: row.source_url,
+                hide: self.image_hide(row.id).await?,
+                thumbnail: admin_rendition(
+                    row.thumbnail_sha256,
+                    row.thumbnail_width,
+                    row.thumbnail_height,
+                    row.thumbnail_byte_size,
+                    row.thumbnail_content_type,
+                ),
+                full: admin_rendition(
+                    row.full_sha256,
+                    row.full_width,
+                    row.full_height,
+                    row.full_byte_size,
+                    row.full_content_type,
+                ),
+            },
+            image_collection: AdminImageCollection {
+                id: row.image_collection_id,
+                kind: row.image_collection_kind,
+                source_ref: row.image_collection_source_ref,
+                collection_id: row.collection_id,
+                hide: self.image_collection_hide(row.image_collection_id).await?,
+            },
+            collection,
+        }))
+    }
+
+    /// A stored object's Content-Type, Hidden or not, or `None` when no object
+    /// has that sha256. The Console serves its bytes without 0017's check.
+    pub async fn admin_stored_object(&self, sha256: &[u8]) -> Result<Option<String>> {
+        sqlx::query_scalar!(
+            r#"
+            SELECT content_type::text AS "content_type!"
+              FROM stored_object
+             WHERE sha256 = $1::bytea::sha256_digest
+            "#,
+            sha256
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .context("reading a stored object for the Console")
+    }
+}
+
+fn hide_from(row: Option<HideRow>) -> AdminHide {
+    match row {
+        Some(row) => AdminHide {
+            hidden: true,
+            hidden_by: row.hidden_by.to_string(),
+            reason: row.reason.unwrap_or_default(),
+        },
+        None => AdminHide::default(),
+    }
+}
+
+fn admin_city(
+    id: Option<i32>,
+    name: Option<String>,
+    country: Option<String>,
+) -> Option<CatalogueCity> {
+    match (id, name, country) {
+        (Some(id), Some(name), Some(country)) => Some(CatalogueCity { id, name, country }),
+        _ => None,
+    }
+}
+
+fn admin_rendition(
+    sha256: Option<Vec<u8>>,
+    width: Option<i32>,
+    height: Option<i32>,
+    byte_size: Option<i64>,
+    content_type: Option<String>,
+) -> Option<AdminRendition> {
+    match (sha256, width, height, byte_size, content_type) {
+        (Some(sha256), Some(width), Some(height), Some(byte_size), Some(content_type)) => {
+            Some(AdminRendition {
+                sha256: sha256.iter().map(|byte| format!("{byte:02x}")).collect(),
+                width,
+                height,
+                byte_size,
+                content_type,
+            })
+        }
+        _ => None,
+    }
+}

@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+
+{% block content %}
+<p><a href="/designers/{{ collection.designer_id }}">{{ collection.designer_name }}</a></p>
+<h1>{{ collection.season }}, {{ collection.category }}, {{ collection.gender }}</h1>
+{% if collection.merged_into.is_some() %}
+<p class="merged">Merged into Collection {{ collection.merged_into.as_ref().unwrap() }}.</p>
+{% endif %}
+{% if collection.hidden.hidden %}
+<p class="hidden">Hidden by {{ collection.hidden.hidden_by }}{% if !collection.hidden.reason.is_empty() %} — reason: {{ collection.hidden.reason }}{% endif %}</p>
+{% endif %}
+<h2>Image Collections</h2>
+{% if image_collections.is_empty() %}
+<p>No Image Collections.</p>
+{% else %}
+<ul>
+{% for image_collection in image_collections %}
+  <li>
+    <a href="/image-collections/{{ image_collection.id }}">{{ image_collection.kind }}</a>
+    <span class="source-ref">{{ image_collection.source_ref }}</span>
+    {% if image_collection.hidden.hidden %}
+      <span class="hidden">Hidden by {{ image_collection.hidden.hidden_by }}{% if !image_collection.hidden.reason.is_empty() %} — reason: {{ image_collection.hidden.reason }}{% endif %}</span>
+    {% endif %}
+  </li>
+{% endfor %}
+</ul>
+{% endif %}
+{% if !next_url.is_empty() %}
+<p><a href="{{ next_url }}">Next page</a></p>
+{% endif %}
+{% endblock %}

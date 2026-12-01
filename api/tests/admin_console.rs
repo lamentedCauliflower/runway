@@ -530,8 +530,8 @@ async fn the_audit_log_renders_every_kind_including_later_tickets_own() {
     )
     .await;
     let image = harness::seed_image(&env, "Dior", "look-1", "image-1").await;
-    let api_key = harness::seed_client(&env, "a client", "abcdef0123").await;
-    let client_id: i64 = sqlx::query_scalar("SELECT id FROM client WHERE name = 'a client'")
+    let api_key = harness::seed_client(&env, "a-client", "abcdef0123").await;
+    let client_id: i64 = sqlx::query_scalar("SELECT id FROM client WHERE name = 'a-client'")
         .fetch_one(&env.pool)
         .await
         .expect("the seeded Client");

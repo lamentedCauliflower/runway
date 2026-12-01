@@ -203,6 +203,24 @@ pub fn decode_designer_search(cursor: &str) -> Result<DesignerSearchPosition, Ap
     })
 }
 
+/// The payload of a list ordered by a record's own id.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdPayload {
+    id: i64,
+}
+
+pub fn encode_id(id: i64) -> String {
+    let bytes = serde_json::to_vec(&IdPayload { id }).expect("a cursor payload serialises");
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+pub fn decode_id(cursor: &str) -> Result<i64, ApiError> {
+    let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| malformed())?;
+    let payload: IdPayload = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
+    Ok(payload.id)
+}
+
 /// The payload of an audit log cursor: the id of the last action a page held.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
