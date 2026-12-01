@@ -1,0 +1,64 @@
+<div id="workers" hx-get="/workers" hx-trigger="every 5s" hx-swap="outerHTML">
+<h2>Workers</h2>
+<table>
+  <thead>
+    <tr>
+      <th>Source</th>
+      <th>State</th>
+      <th>Started</th>
+      <th>Last seen</th>
+      <th>Status</th>
+      <th>Concurrency</th>
+      <th>Images stored</th>
+      <th>Bytes stored</th>
+      <th>Storage Budget</th>
+      <th>listing pages (queued / failed)</th>
+      <th>Image Collection Fetches (queued / failed)</th>
+      <th>Image downloads (queued / failed)</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for worker in dashboard.workers %}
+    <tr data-instance="{{ worker.instance_id }}"{% if worker.down %} class="down"{% endif %}>
+      <td>{{ worker.source }}</td>
+      <td>{{ worker.state }}</td>
+      <td>{{ worker.started_at }}</td>
+      <td>{{ worker.last_seen_at }}</td>
+      <td>{% if worker.down %}down{% else %}up{% endif %}</td>
+      <td>{{ worker.concurrency }}</td>
+      <td>{{ worker.images_stored }}</td>
+      <td>{{ worker.stored_bytes }}</td>
+      <td>{% match worker.storage_budget %}{% when Some with (budget) %}{{ budget }}{% when None %}no limit{% endmatch %}</td>
+      <td>{{ worker.queues.listing_pages.queued }} / {{ worker.queues.listing_pages.failed }}</td>
+      <td>{{ worker.queues.image_collection_fetches.queued }} / {{ worker.queues.image_collection_fetches.failed }}</td>
+      <td>{{ worker.queues.image_downloads.queued }} / {{ worker.queues.image_downloads.failed }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+
+<h2>Sources</h2>
+<p>Storage Budget override: {% match dashboard.storage_budget_override %}{% when Some with (budget) %}{{ budget }}{% when None %}none{% endmatch %}</p>
+<table>
+  <thead>
+    <tr>
+      <th>Source</th>
+      <th>Paused</th>
+      <th>listing pages (queued / running / failed)</th>
+      <th>Image Collection Fetches (queued / running / failed)</th>
+      <th>Image downloads (queued / running / failed)</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for source in dashboard.sources %}
+    <tr data-source="{{ source.source }}">
+      <td>{{ source.source }}</td>
+      <td>{% if source.paused %}paused{% else %}running{% endif %}</td>
+      <td>{{ source.queues.listing_pages.queued }} / {{ source.queues.listing_pages.running }} / {{ source.queues.listing_pages.failed }}</td>
+      <td>{{ source.queues.image_collection_fetches.queued }} / {{ source.queues.image_collection_fetches.running }} / {{ source.queues.image_collection_fetches.failed }}</td>
+      <td>{{ source.queues.image_downloads.queued }} / {{ source.queues.image_downloads.running }} / {{ source.queues.image_downloads.failed }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+</div>

@@ -2,12 +2,22 @@
 
 use askama::Template;
 
+use crate::workers::Dashboard;
+
 /// The signed-in home page.
 #[derive(Template)]
 #[template(path = "home.html")]
 pub struct HomeTemplate<'a> {
     pub login: &'a str,
     pub csrf_token: &'a str,
+    pub dashboard: &'a Dashboard,
+}
+
+/// The refreshing Workers table, rendered alone for htmx.
+#[derive(Template)]
+#[template(path = "workers.html")]
+pub struct WorkersTemplate<'a> {
+    pub dashboard: &'a Dashboard,
 }
 
 /// One row of the Admins page.

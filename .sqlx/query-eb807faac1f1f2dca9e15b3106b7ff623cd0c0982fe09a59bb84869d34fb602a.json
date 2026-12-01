@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM worker_heartbeat\n              WHERE reported_at < now() - interval '24 hours'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "eb807faac1f1f2dca9e15b3106b7ff623cd0c0982fe09a59bb84869d34fb602a"
+}

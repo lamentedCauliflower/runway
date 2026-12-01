@@ -8,6 +8,9 @@ use crate::admin_routes::{
     SessionToken, SignInRequest,
 };
 use crate::error::{ErrorBody, ErrorDetail};
+use crate::workers::{
+    Dashboard, HeartbeatQueue, HeartbeatQueues, SourceQueues, SourceView, WorkQueue, WorkerView,
+};
 
 #[derive(OpenApi)]
 #[openapi(
@@ -24,6 +27,7 @@ use crate::error::{ErrorBody, ErrorDetail};
         crate::admin_routes::post_admin,
         crate::admin_routes::post_disable_admin,
         crate::admin_routes::get_audit,
+        crate::workers::json,
     ),
     components(schemas(
         SignInRequest,
@@ -37,6 +41,13 @@ use crate::error::{ErrorBody, ErrorDetail};
         AuditPage,
         ErrorBody,
         ErrorDetail,
+        Dashboard,
+        WorkerView,
+        HeartbeatQueues,
+        HeartbeatQueue,
+        SourceView,
+        SourceQueues,
+        WorkQueue,
     ))
 )]
 struct AdminDoc;

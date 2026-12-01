@@ -1,0 +1,91 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT s.name::text AS \"source!\",\n                   EXISTS (SELECT 1 FROM source_pause p WHERE p.source_id = s.id)\n                       AS \"paused!\",\n                   (SELECT count(*) FROM listing_page_work w\n                     WHERE w.source_id = s.id AND w.state = 'queued')\n                       AS \"listing_pages_queued!\",\n                   (SELECT count(*) FROM listing_page_work w\n                     WHERE w.source_id = s.id AND w.state = 'running')\n                       AS \"listing_pages_running!\",\n                   (SELECT count(*) FROM listing_page_work w\n                     WHERE w.source_id = s.id AND w.state = 'failed')\n                       AS \"listing_pages_failed!\",\n                   (SELECT count(*) FROM image_collection_fetch_work w\n                     WHERE w.source_id = s.id AND w.state = 'queued')\n                       AS \"image_collection_fetches_queued!\",\n                   (SELECT count(*) FROM image_collection_fetch_work w\n                     WHERE w.source_id = s.id AND w.state = 'running')\n                       AS \"image_collection_fetches_running!\",\n                   (SELECT count(*) FROM image_collection_fetch_work w\n                     WHERE w.source_id = s.id AND w.state = 'failed')\n                       AS \"image_collection_fetches_failed!\",\n                   (SELECT count(*) FROM image_download_work w\n                     WHERE w.source_id = s.id AND w.state = 'queued')\n                       AS \"image_downloads_queued!\",\n                   (SELECT count(*) FROM image_download_work w\n                     WHERE w.source_id = s.id AND w.state = 'running')\n                       AS \"image_downloads_running!\",\n                   (SELECT count(*) FROM image_download_work w\n                     WHERE w.source_id = s.id AND w.state = 'failed')\n                       AS \"image_downloads_failed!\"\n              FROM source s\n             ORDER BY s.name\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "source!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "paused!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "listing_pages_queued!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "listing_pages_running!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "listing_pages_failed!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "image_collection_fetches_queued!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "image_collection_fetches_running!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "image_collection_fetches_failed!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "image_downloads_queued!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "image_downloads_running!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "image_downloads_failed!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "4d05389732fe211a526ac1917c4e87b3545652b3a3f607048670fe52eca9842f"
+}

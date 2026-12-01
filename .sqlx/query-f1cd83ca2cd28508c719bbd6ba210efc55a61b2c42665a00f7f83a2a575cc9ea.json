@@ -1,0 +1,174 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT w.instance_id::text AS \"instance_id!\",\n                   s.name::text AS \"source!\",\n                   w.state::text AS \"state!\",\n                   w.started_at AS \"started_at!\",\n                   w.reported_at AS \"last_seen_at!\",\n                   w.concurrency AS \"concurrency!\",\n                   w.images_stored AS \"images_stored!\",\n                   w.stored_bytes AS \"stored_bytes!\",\n                   b.budget::bigint AS \"storage_budget?\",\n                   w.listing_pages_queued AS \"listing_pages_queued!\",\n                   w.listing_pages_failed AS \"listing_pages_failed!\",\n                   w.image_collection_fetches_queued AS \"image_collection_fetches_queued!\",\n                   w.image_collection_fetches_failed AS \"image_collection_fetches_failed!\",\n                   w.image_downloads_queued AS \"image_downloads_queued!\",\n                   w.image_downloads_failed AS \"image_downloads_failed!\"\n              FROM worker_heartbeat w\n              JOIN source s ON s.id = w.source_id\n              LEFT JOIN worker_heartbeat_budget b ON b.instance_id = w.instance_id\n             ORDER BY s.name, w.started_at, w.instance_id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "instance_id!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "source!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "state!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "started_at!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "worker_heartbeat",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "last_seen_at!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "worker_heartbeat",
+            "name": "reported_at"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "concurrency!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "worker_heartbeat",
+            "name": "concurrency"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "images_stored!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "worker_heartbeat",
+            "name": "images_stored"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "stored_bytes!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "worker_heartbeat",
+            "name": "stored_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "storage_budget?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "listing_pages_queued!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "worker_heartbeat",
+            "name": "listing_pages_queued"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "listing_pages_failed!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "worker_heartbeat",
+            "name": "listing_pages_failed"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "image_collection_fetches_queued!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "worker_heartbeat",
+            "name": "image_collection_fetches_queued"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "image_collection_fetches_failed!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "worker_heartbeat",
+            "name": "image_collection_fetches_failed"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "image_downloads_queued!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "worker_heartbeat",
+            "name": "image_downloads_queued"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "image_downloads_failed!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "worker_heartbeat",
+            "name": "image_downloads_failed"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "f1cd83ca2cd28508c719bbd6ba210efc55a61b2c42665a00f7f83a2a575cc9ea"
+}
