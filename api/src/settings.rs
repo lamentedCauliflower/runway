@@ -22,6 +22,9 @@ pub struct Settings {
     pub admin_listen: SocketAddr,
     /// `RUNWAY_ADMIN_SESSION_LIFETIME`, how long a session stays live.
     pub session_lifetime: Duration,
+    /// `RUNWAY_WORKER_DOWN_AFTER`, how old the last Heartbeat may be
+    /// before the dashboard marks that Worker down.
+    pub worker_down_after: Duration,
 }
 
 impl Settings {
@@ -40,6 +43,7 @@ impl Settings {
             cors_origins: origins("RUNWAY_API_CORS_ORIGINS")?,
             admin_listen: address("RUNWAY_ADMIN_LISTEN", "127.0.0.1:8081")?,
             session_lifetime: lifetime("RUNWAY_ADMIN_SESSION_LIFETIME", "12h")?,
+            worker_down_after: lifetime("RUNWAY_WORKER_DOWN_AFTER", "30s")?,
         })
     }
 }

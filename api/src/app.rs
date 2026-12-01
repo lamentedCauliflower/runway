@@ -17,6 +17,7 @@ use crate::admin_routes;
 use crate::auth;
 use crate::openapi;
 use crate::routes;
+use crate::workers;
 
 /// The Catalogue API's state; nothing in it is for the Console.
 #[derive(Clone)]
@@ -33,6 +34,8 @@ pub struct AdminState {
     pub storage: Storage,
     pub openapi: Arc<OpenApi>,
     pub session_lifetime: Duration,
+    /// `RUNWAY_WORKER_DOWN_AFTER`, how old a Heartbeat may be before its Worker is down.
+    pub worker_down_after: Duration,
 }
 
 /// The whole Catalogue API. `/v1` endpoints other than the document, its docs
@@ -71,14 +74,22 @@ pub fn router(storage: Storage, openapi: OpenApi, cors: CorsLayer, public_url: S
 /// The Admin Console. Sign-in, its document and the vendored htmx are public;
 /// every other request goes through the session and, when it changes state
 /// with the cookie, the CSRF token.
-pub fn admin_router(storage: Storage, openapi: OpenApi, session_lifetime: Duration) -> Router {
+pub fn admin_router(
+    storage: Storage,
+    openapi: OpenApi,
+    session_lifetime: Duration,
+    worker_down_after: Duration,
+) -> Router {
     let state = AdminState {
         storage,
         openapi: Arc::new(openapi),
         session_lifetime,
+        worker_down_after,
     };
     let protected = Router::new()
         .route("/", get(admin_routes::home))
+        .route("/workers", get(workers::partial))
+        .route("/api/workers", get(workers::json))
         .route("/sign-out", post(admin_routes::sign_out))
         .route("/api/session", get(admin_routes::get_session))
         .route(
