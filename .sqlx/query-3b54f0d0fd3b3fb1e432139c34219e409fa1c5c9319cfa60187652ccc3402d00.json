@@ -1,0 +1,44 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT t.action_id AS \"action_id!\",\n                   t.kind AS \"kind!\",\n                   t.record_id AS \"id!\",\n                   t.label\n              FROM (\n                SELECT t.action_id, 'admin'::text AS kind, t.admin_id AS record_id,\n                       a.login::text AS label\n                  FROM admin_action_admin t JOIN admin a ON a.id = t.admin_id\n                UNION ALL\n                SELECT t.action_id, 'client', t.client_id, c.name::text\n                  FROM admin_action_client t JOIN client c ON c.id = t.client_id\n                UNION ALL\n                SELECT t.action_id, 'api_key', t.api_key_id, k.prefix::text\n                  FROM admin_action_api_key t JOIN api_key k ON k.id = t.api_key_id\n                UNION ALL\n                SELECT t.action_id, 'source', t.source_id::bigint, s.name::text\n                  FROM admin_action_source t JOIN source s ON s.id = t.source_id\n                UNION ALL\n                SELECT t.action_id, 'designer', t.designer_id,\n                       d.name::text || ' (' || t.role::text || ')'\n                  FROM admin_action_designer t\n                  JOIN designer d ON d.id = t.designer_id\n                UNION ALL\n                SELECT t.action_id, 'collection', t.collection_id,\n                       d.name::text || ' ' || c.season_year::text\n                         || ' (' || t.role::text || ')'\n                  FROM admin_action_collection t\n                  JOIN collection c ON c.id = t.collection_id\n                  JOIN designer d ON d.id = c.designer_id\n                UNION ALL\n                SELECT t.action_id, 'image_collection', t.image_collection_id,\n                       ic.ref::text\n                  FROM admin_action_image_collection t\n                  JOIN image_collection ic ON ic.id = t.image_collection_id\n                UNION ALL\n                SELECT t.action_id, 'image', t.image_id, i.ref::text\n                  FROM admin_action_image t JOIN image i ON i.id = t.image_id\n                UNION ALL\n                SELECT t.action_id, 'listing_page_work', t.work_id, NULL::text\n                  FROM admin_action_listing_page_work t\n                UNION ALL\n                SELECT t.action_id, 'image_collection_fetch_work', t.work_id,\n                       NULL::text\n                  FROM admin_action_image_collection_fetch_work t\n                UNION ALL\n                SELECT t.action_id, 'image_download_work', t.work_id, NULL::text\n                  FROM admin_action_image_download_work t\n              ) t\n             WHERE t.action_id = ANY($1)\n             ORDER BY t.action_id DESC, t.kind, t.record_id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "action_id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "kind!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "label",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "3b54f0d0fd3b3fb1e432139c34219e409fa1c5c9319cfa60187652ccc3402d00"
+}

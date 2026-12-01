@@ -3,7 +3,10 @@
 use utoipa::OpenApi;
 use utoipa::openapi::OpenApi as Document;
 
-use crate::admin_routes::{SessionInfo, SessionToken, SignInRequest};
+use crate::admin_routes::{
+    AdminList, AdminSummary, AuditEntry, AuditPage, AuditTarget, CreateAdminRequest, SessionInfo,
+    SessionToken, SignInRequest,
+};
 use crate::error::{ErrorBody, ErrorDetail};
 
 #[derive(OpenApi)]
@@ -17,8 +20,24 @@ use crate::error::{ErrorBody, ErrorDetail};
         crate::admin_routes::post_session,
         crate::admin_routes::get_session,
         crate::admin_routes::delete_session,
+        crate::admin_routes::get_admins,
+        crate::admin_routes::post_admin,
+        crate::admin_routes::post_disable_admin,
+        crate::admin_routes::get_audit,
     ),
-    components(schemas(SignInRequest, SessionToken, SessionInfo, ErrorBody, ErrorDetail,))
+    components(schemas(
+        SignInRequest,
+        SessionToken,
+        SessionInfo,
+        CreateAdminRequest,
+        AdminSummary,
+        AdminList,
+        AuditEntry,
+        AuditTarget,
+        AuditPage,
+        ErrorBody,
+        ErrorDetail,
+    ))
 )]
 struct AdminDoc;
 

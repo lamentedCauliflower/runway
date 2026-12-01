@@ -202,3 +202,22 @@ pub fn decode_designer_search(cursor: &str) -> Result<DesignerSearchPosition, Ap
         id: payload.id,
     })
 }
+
+/// The payload of an audit log cursor: the id of the last action a page held.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditPayload {
+    id: i64,
+}
+
+pub fn encode_audit(id: i64) -> String {
+    let payload = AuditPayload { id };
+    let bytes = serde_json::to_vec(&payload).expect("a cursor payload serialises");
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+pub fn decode_audit(cursor: &str) -> Result<i64, ApiError> {
+    let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| malformed())?;
+    let payload: AuditPayload = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
+    Ok(payload.id)
+}

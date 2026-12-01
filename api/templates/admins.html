@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+
+{% block content %}
+<nav><a href="/">Home</a> <a href="/audit">Audit log</a></nav>
+<h1>Admins</h1>
+{% if !error.is_empty() %}
+<p class="error">{{ error }}</p>
+{% endif %}
+<table>
+<thead><tr><th>Login</th><th>Created</th><th>Status</th><th></th></tr></thead>
+<tbody>
+{% for admin in admins %}
+<tr>
+<td>{{ admin.login }}{% if admin.is_self %} (you){% endif %}</td>
+<td>{{ admin.created_at }}</td>
+<td>{% if admin.disabled %}disabled{% else %}enabled{% endif %}</td>
+<td>
+{% if !admin.disabled && !admin.is_self %}
+<form method="post" action="/admins/{{ admin.id }}/disable">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit">Disable</button>
+</form>
+{% endif %}
+</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+
+<h2>Create an Admin</h2>
+<form method="post" action="/admins">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label for="login">Login</label>
+<input id="login" name="login" required>
+<label for="password">Initial password</label>
+<input id="password" name="password" type="password" required>
+<button type="submit">Create</button>
+</form>
+{% endblock %}

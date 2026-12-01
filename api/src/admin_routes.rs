@@ -3,7 +3,7 @@
 
 use askama::Template;
 use axum::Json;
-use axum::extract::{Extension, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::response::{Html, IntoResponse, Response};
@@ -12,8 +12,12 @@ use utoipa::ToSchema;
 
 use crate::admin::{self, AdminSession};
 use crate::app::AdminState;
+use crate::cursor;
 use crate::error::{ApiError, ErrorBody};
-use crate::templates::{HTMX, HomeTemplate, SignInTemplate};
+use crate::templates::{
+    AdminRowView, AdminsTemplate, AuditEntryView, AuditTemplate, HTMX, HomeTemplate, SignInTemplate,
+};
+use runway_storage::admin::{AdminAction, AdminRow, CreateAdminError, DisableAdminError};
 
 /// The one message a wrong password, an unknown login and a disabled Admin
 /// all answer, so sign-in says nothing about which.
@@ -246,4 +250,400 @@ pub async fn htmx() -> Response {
         HTMX,
     )
         .into_response()
+}
+
+/// Where an HTML action sends the browser after it succeeds.
+fn see_other(to: &'static str) -> Response {
+    (StatusCode::SEE_OTHER, [(header::LOCATION, to)]).into_response()
+}
+
+fn time_text(acted_at: chrono::DateTime<chrono::Utc>) -> String {
+    acted_at.format("%Y-%m-%d %H:%M:%S UTC").to_string()
+}
+
+/// A new Admin's login and initial password, from the HTML form or the JSON
+/// API.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateAdminRequest {
+    pub login: String,
+    pub password: String,
+}
+
+/// One Admin in the JSON API's list.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AdminSummary {
+    pub id: i64,
+    pub login: String,
+    pub created_at: String,
+    pub disabled: bool,
+}
+
+/// The Admins the JSON API lists, enabled and disabled.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AdminList {
+    pub items: Vec<AdminSummary>,
+}
+
+/// One record an audit entry names.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AuditTarget {
+    /// The kind of record, such as `admin` or `designer`.
+    pub kind: String,
+    /// The record's id.
+    pub id: i64,
+    /// What a reader knows the record by, when it has a name.
+    pub label: Option<String>,
+}
+
+/// One entry of the audit log.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AuditEntry {
+    pub id: i64,
+    /// The login of the Admin who acted.
+    pub admin: String,
+    /// When the action was recorded, in RFC 3339.
+    pub acted_at: String,
+    /// The action's kind, such as `admin_created`.
+    pub kind: String,
+    /// The records the action named.
+    pub targets: Vec<AuditTarget>,
+    /// The action's parameters, when its kind records any.
+    pub parameters: Vec<String>,
+}
+
+/// A page of the audit log, newest first.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AuditPage {
+    pub items: Vec<AuditEntry>,
+    /// The opaque cursor of the next page, or `null` on the last page.
+    pub next_cursor: Option<String>,
+}
+
+fn summary(admin: AdminRow) -> AdminSummary {
+    AdminSummary {
+        id: admin.id,
+        login: admin.login,
+        created_at: time_text(admin.created_at),
+        disabled: admin.disabled,
+    }
+}
+
+fn admin_views(admins: Vec<AdminRow>, session: &AdminSession) -> Vec<AdminRowView> {
+    admins
+        .into_iter()
+        .map(|admin| AdminRowView {
+            id: admin.id,
+            login: admin.login,
+            created_at: time_text(admin.created_at),
+            disabled: admin.disabled,
+            is_self: admin.id == session.id,
+        })
+        .collect()
+}
+
+fn audit_views(actions: Vec<AdminAction>) -> Vec<AuditEntryView> {
+    actions
+        .into_iter()
+        .map(|action| AuditEntryView {
+            acted_at: time_text(action.acted_at),
+            admin: action.admin_login,
+            kind: action.kind,
+            targets: action
+                .targets
+                .iter()
+                .map(|target| match &target.label {
+                    Some(label) => format!("{} {} ({})", target.kind, target.id, label),
+                    None => format!("{} {}", target.kind, target.id),
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+            parameters: action.parameters.join(", "),
+        })
+        .collect()
+}
+
+async fn render_admins(
+    state: &AdminState,
+    session: &AdminSession,
+    error: &str,
+    status: StatusCode,
+) -> Response {
+    let admins = match state.storage.admins().await {
+        Ok(admins) => admins,
+        Err(err) => return ApiError::internal(err).into_response(),
+    };
+    let views = admin_views(admins, session);
+    let csrf = admin::csrf_token(&session.token);
+    render(
+        &AdminsTemplate {
+            csrf_token: &csrf,
+            admins: &views,
+            error,
+        },
+        status,
+    )
+}
+
+/// The Admins page: every Admin and the form that creates one.
+pub async fn admins_page(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+) -> Response {
+    render_admins(&state, &session, "", StatusCode::OK).await
+}
+
+/// Create an Admin from the HTML form, with its `admin_created` audit entry.
+pub async fn create_admin_form(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    axum::Form(request): axum::Form<CreateAdminRequest>,
+) -> Response {
+    if request.password.is_empty() {
+        return render_admins(
+            &state,
+            &session,
+            "The initial password cannot be empty.",
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    let hash = match admin::hash_password(&request.password) {
+        Ok(hash) => hash,
+        Err(err) => return ApiError::internal(err).into_response(),
+    };
+    match state
+        .storage
+        .create_admin_by(session.id, &request.login, &hash)
+        .await
+    {
+        Ok(_) => see_other("/admins"),
+        Err(error) => {
+            if let CreateAdminError::Other(ref err) = error {
+                tracing::error!(error = format!("{err:#}"), "creating an Admin failed");
+            }
+            render_admins(
+                &state,
+                &session,
+                &error.to_string(),
+                StatusCode::BAD_REQUEST,
+            )
+            .await
+        }
+    }
+}
+
+/// Disable an Admin from the HTML form, with its `admin_disabled` audit entry.
+pub async fn disable_admin_form(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Path(id): Path<i64>,
+) -> Response {
+    match state.storage.disable_admin(session.id, id).await {
+        Ok(()) => see_other("/admins"),
+        Err(error) => {
+            if let DisableAdminError::Other(ref err) = error {
+                tracing::error!(error = format!("{err:#}"), "disabling an Admin failed");
+            }
+            let status = match error {
+                DisableAdminError::NotFound => StatusCode::NOT_FOUND,
+                _ => StatusCode::CONFLICT,
+            };
+            render_admins(&state, &session, &error.to_string(), status).await
+        }
+    }
+}
+
+/// The audit log page, newest first, paged by an opaque cursor.
+pub async fn audit_page(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Query(query): Query<AuditQuery>,
+) -> Response {
+    let (actions, next_cursor) = match read_audit(&state, &query).await {
+        Ok(page) => page,
+        Err(err) => return err.into_response(),
+    };
+    let entries = audit_views(actions);
+    let csrf = admin::csrf_token(&session.token);
+    render(
+        &AuditTemplate {
+            csrf_token: &csrf,
+            entries: &entries,
+            next_cursor: next_cursor.as_deref().unwrap_or(""),
+        },
+        StatusCode::OK,
+    )
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AuditQuery {
+    pub page_size: Option<String>,
+    pub cursor: Option<String>,
+}
+
+/// Read one page of the audit log for either the HTML page or the JSON API.
+async fn read_audit(
+    state: &AdminState,
+    query: &AuditQuery,
+) -> Result<(Vec<AdminAction>, Option<String>), ApiError> {
+    let page_size = crate::routes::page_size(query.page_size.as_deref())?;
+    let before = query
+        .cursor
+        .as_deref()
+        .map(cursor::decode_audit)
+        .transpose()?;
+    let page = state
+        .storage
+        .admin_actions(before, page_size)
+        .await
+        .map_err(ApiError::internal)?;
+    let next_cursor = page.next.map(cursor::encode_audit);
+    Ok((page.actions, next_cursor))
+}
+
+fn create_admin_error(error: CreateAdminError) -> ApiError {
+    match error {
+        CreateAdminError::InvalidLogin(_) | CreateAdminError::TakenLogin(_) => {
+            ApiError::bad_request("invalid_login", error.to_string())
+        }
+        CreateAdminError::Other(err) => ApiError::internal(err),
+    }
+}
+
+fn disable_admin_error(error: DisableAdminError) -> ApiError {
+    match error {
+        DisableAdminError::SelfDisable => ApiError::new(
+            StatusCode::CONFLICT,
+            "cannot_disable_self",
+            error.to_string(),
+        ),
+        DisableAdminError::NotFound => ApiError::not_found(),
+        DisableAdminError::AlreadyDisabled => {
+            ApiError::new(StatusCode::CONFLICT, "already_disabled", error.to_string())
+        }
+        DisableAdminError::Other(err) => ApiError::internal(err),
+    }
+}
+
+/// `GET /api/admins`: every Admin, enabled and disabled.
+#[utoipa::path(
+    get,
+    path = "/api/admins",
+    responses(
+        (status = 200, body = AdminList),
+        (status = 401, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn get_admins(State(state): State<AdminState>) -> Result<Json<AdminList>, ApiError> {
+    let admins = state.storage.admins().await.map_err(ApiError::internal)?;
+    Ok(Json(AdminList {
+        items: admins.into_iter().map(summary).collect(),
+    }))
+}
+
+/// `POST /api/admins`: create an Admin, with its `admin_created` audit entry.
+#[utoipa::path(
+    post,
+    path = "/api/admins",
+    request_body = CreateAdminRequest,
+    responses(
+        (status = 201, body = AdminSummary),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn post_admin(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Json(request): Json<CreateAdminRequest>,
+) -> Response {
+    if request.password.is_empty() {
+        return ApiError::bad_request("invalid_password", "the initial password cannot be empty")
+            .into_response();
+    }
+    let hash = match admin::hash_password(&request.password) {
+        Ok(hash) => hash,
+        Err(err) => return ApiError::internal(err).into_response(),
+    };
+    match state
+        .storage
+        .create_admin_by(session.id, &request.login, &hash)
+        .await
+    {
+        Ok(admin) => (StatusCode::CREATED, Json(summary(admin))).into_response(),
+        Err(error) => create_admin_error(error).into_response(),
+    }
+}
+
+/// `POST /api/admins/{id}/disable`: disable an Admin, with its
+/// `admin_disabled` audit entry. Disabling is final.
+#[utoipa::path(
+    post,
+    path = "/api/admins/{id}/disable",
+    params(("id" = i64, Path, description = "The Admin's id.")),
+    responses(
+        (status = 204, description = "the Admin is disabled"),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn post_disable_admin(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Path(id): Path<i64>,
+) -> Response {
+    match state.storage.disable_admin(session.id, id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => disable_admin_error(error).into_response(),
+    }
+}
+
+/// `GET /api/audit`: the audit log, newest first, paged by cursor.
+#[utoipa::path(
+    get,
+    path = "/api/audit",
+    params(
+        ("page_size" = Option<i64>, Query, description = "The most entries to return, 1 to 100; 25 when absent."),
+        ("cursor" = Option<String>, Query, description = "The opaque cursor of the previous page's next_cursor; absent for the first page."),
+    ),
+    responses(
+        (status = 200, body = AuditPage),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn get_audit(
+    State(state): State<AdminState>,
+    Query(query): Query<AuditQuery>,
+) -> Result<Json<AuditPage>, ApiError> {
+    let (actions, next_cursor) = read_audit(&state, &query).await?;
+    Ok(Json(AuditPage {
+        items: actions
+            .into_iter()
+            .map(|action| AuditEntry {
+                id: action.id,
+                admin: action.admin_login,
+                acted_at: action.acted_at.to_rfc3339(),
+                kind: action.kind,
+                targets: action
+                    .targets
+                    .into_iter()
+                    .map(|target| AuditTarget {
+                        kind: target.kind,
+                        id: target.id,
+                        label: target.label,
+                    })
+                    .collect(),
+                parameters: action.parameters,
+            })
+            .collect(),
+        next_cursor,
+    }))
 }

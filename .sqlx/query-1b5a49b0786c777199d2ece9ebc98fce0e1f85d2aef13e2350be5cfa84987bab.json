@@ -1,0 +1,67 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT a.id AS \"id!\",\n                   a.admin_id AS \"admin_id!\",\n                   adm.login::text AS \"admin_login!\",\n                   a.acted_at AS \"acted_at!\",\n                   a.kind::text AS \"kind!\"\n              FROM admin_action a\n              JOIN admin adm ON adm.id = a.admin_id\n             WHERE ($1::bigint IS NULL OR a.id < $1)\n             ORDER BY a.id DESC\n             LIMIT $2\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "admin_action",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "admin_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "admin_action",
+            "name": "admin_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "admin_login!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "acted_at!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "admin_action",
+            "name": "acted_at"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "kind!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      false,
+      null
+    ]
+  },
+  "hash": "1b5a49b0786c777199d2ece9ebc98fce0e1f85d2aef13e2350be5cfa84987bab"
+}

@@ -79,6 +79,24 @@ pub fn admin_router(storage: Storage, openapi: OpenApi, session_lifetime: Durati
     };
     let protected = Router::new()
         .route("/", get(admin_routes::home))
+        .route(
+            "/admins",
+            get(admin_routes::admins_page).post(admin_routes::create_admin_form),
+        )
+        .route(
+            "/admins/{id}/disable",
+            post(admin_routes::disable_admin_form),
+        )
+        .route("/audit", get(admin_routes::audit_page))
+        .route(
+            "/api/admins",
+            get(admin_routes::get_admins).post(admin_routes::post_admin),
+        )
+        .route(
+            "/api/admins/{id}/disable",
+            post(admin_routes::post_disable_admin),
+        )
+        .route("/api/audit", get(admin_routes::get_audit))
         .route("/sign-out", post(admin_routes::sign_out))
         .route("/api/session", get(admin_routes::get_session))
         .route(
