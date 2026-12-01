@@ -10,6 +10,9 @@ use crate::admin_catalogue::{
 };
 use crate::admin_routes::{SessionInfo, SessionToken, SignInRequest};
 use crate::error::{ErrorBody, ErrorDetail};
+use crate::workers::{
+    Dashboard, HeartbeatQueue, HeartbeatQueues, SourceQueues, SourceView, WorkQueue, WorkerView,
+};
 
 #[derive(OpenApi)]
 #[openapi(
@@ -27,6 +30,7 @@ use crate::error::{ErrorBody, ErrorDetail};
         crate::admin_catalogue::collection_json,
         crate::admin_catalogue::image_collection_json,
         crate::admin_catalogue::image_json,
+        crate::workers::json,
     ),
     components(schemas(
         SignInRequest,
@@ -47,6 +51,13 @@ use crate::error::{ErrorBody, ErrorDetail};
         ImageItem,
         ImageCollectionDetail,
         ImageDetail,
+        Dashboard,
+        WorkerView,
+        HeartbeatQueues,
+        HeartbeatQueue,
+        SourceView,
+        SourceQueues,
+        WorkQueue,
     ))
 )]
 struct AdminDoc;

@@ -10,7 +10,7 @@ use axum::http::header::{self, HeaderValue};
 use axum::response::{Html, IntoResponse, Response};
 use runway_storage::admin::{AdminCollection, AdminDesigner, AdminImage, AdminImageCollection};
 use runway_storage::catalogue::CatalogueCity;
-use runway_storage::{ImageCollectionKind, Season, SeasonTerm};
+use runway_storage::{Season, SeasonTerm};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -208,7 +208,7 @@ fn city_item(city: CatalogueCity) -> CityItem {
 fn image_collection_item(image_collection: AdminImageCollection) -> ImageCollectionItem {
     ImageCollectionItem {
         id: image_collection.id,
-        kind: kind_label(image_collection.kind).to_string(),
+        kind: image_collection.kind.as_str().to_string(),
         source_ref: image_collection.source_ref,
         hidden: image_collection.hide.into(),
     }
@@ -245,16 +245,6 @@ fn season_label(season: Season) -> String {
         SeasonTerm::SpringSummer => format!("Spring / Summer {}", season.year),
         SeasonTerm::Prefall => format!("Prefall {}", season.year),
         SeasonTerm::FallWinter => format!("Fall / Winter {}", season.year),
-    }
-}
-
-fn kind_label(kind: ImageCollectionKind) -> &'static str {
-    match kind {
-        ImageCollectionKind::Runway => "runway",
-        ImageCollectionKind::Details => "details",
-        ImageCollectionKind::Atmosphere => "atmosphere",
-        ImageCollectionKind::Backstage => "backstage",
-        ImageCollectionKind::Lookbook => "lookbook",
     }
 }
 

@@ -49,6 +49,56 @@ impl std::error::Error for CreateAdminError {
     }
 }
 
+/// One Worker Heartbeat row as the dashboard shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerHeartbeat {
+    pub instance_id: String,
+    pub source: String,
+    pub state: String,
+    pub started_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+    pub concurrency: i64,
+    pub images_stored: i64,
+    pub stored_bytes: i64,
+    pub storage_budget: Option<i64>,
+    pub listing_pages: HeartbeatQueueCounts,
+    pub image_collection_fetches: HeartbeatQueueCounts,
+    pub image_downloads: HeartbeatQueueCounts,
+}
+
+/// The queued and failed units a Heartbeat reports for one queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeartbeatQueueCounts {
+    pub queued: i64,
+    pub failed: i64,
+}
+
+/// A queue's current units, counted from the work rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkQueueCounts {
+    pub queued: i64,
+    pub running: i64,
+    pub failed: i64,
+}
+
+/// One Source's read-only state and the current work in its queues.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceWork {
+    pub source: String,
+    pub paused: bool,
+    pub listing_pages: WorkQueueCounts,
+    pub image_collection_fetches: WorkQueueCounts,
+    pub image_downloads: WorkQueueCounts,
+}
+
+/// Everything the Workers dashboard shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkersDashboard {
+    pub storage_budget_override: Option<i64>,
+    pub workers: Vec<WorkerHeartbeat>,
+    pub sources: Vec<SourceWork>,
+}
+
 impl Storage {
     /// Create an Admin with an already hashed password. `admin_login_key` and
     /// `login_name_format` (0008) name the two refusals the CLI reports.
@@ -170,6 +220,141 @@ impl Storage {
         .await
         .context("ending a session")?;
         Ok(())
+    }
+
+    /// Every Worker Heartbeat, every Source's current queues and the Storage
+    /// Budget override. Heartbeats not reported for 24 hours are pruned first;
+    /// their budgets go with them (`ON DELETE CASCADE`).
+    pub async fn workers_dashboard(&self) -> Result<WorkersDashboard> {
+        sqlx::query!(
+            "DELETE FROM worker_heartbeat
+              WHERE reported_at < now() - interval '24 hours'"
+        )
+        .execute(&self.pool)
+        .await
+        .context("pruning the stale Heartbeats")?;
+
+        let workers = sqlx::query!(
+            r#"
+            SELECT w.instance_id::text AS "instance_id!",
+                   s.name::text AS "source!",
+                   w.state::text AS "state!",
+                   w.started_at AS "started_at!",
+                   w.reported_at AS "last_seen_at!",
+                   w.concurrency AS "concurrency!",
+                   w.images_stored AS "images_stored!",
+                   w.stored_bytes AS "stored_bytes!",
+                   b.budget::bigint AS "storage_budget?",
+                   w.listing_pages_queued AS "listing_pages_queued!",
+                   w.listing_pages_failed AS "listing_pages_failed!",
+                   w.image_collection_fetches_queued AS "image_collection_fetches_queued!",
+                   w.image_collection_fetches_failed AS "image_collection_fetches_failed!",
+                   w.image_downloads_queued AS "image_downloads_queued!",
+                   w.image_downloads_failed AS "image_downloads_failed!"
+              FROM worker_heartbeat w
+              JOIN source s ON s.id = w.source_id
+              LEFT JOIN worker_heartbeat_budget b ON b.instance_id = w.instance_id
+             ORDER BY s.name, w.started_at, w.instance_id
+            "#
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("reading the Heartbeats")?
+        .into_iter()
+        .map(|row| WorkerHeartbeat {
+            instance_id: row.instance_id,
+            source: row.source,
+            state: row.state,
+            started_at: row.started_at,
+            last_seen_at: row.last_seen_at,
+            concurrency: row.concurrency,
+            images_stored: row.images_stored,
+            stored_bytes: row.stored_bytes,
+            storage_budget: row.storage_budget,
+            listing_pages: HeartbeatQueueCounts {
+                queued: row.listing_pages_queued,
+                failed: row.listing_pages_failed,
+            },
+            image_collection_fetches: HeartbeatQueueCounts {
+                queued: row.image_collection_fetches_queued,
+                failed: row.image_collection_fetches_failed,
+            },
+            image_downloads: HeartbeatQueueCounts {
+                queued: row.image_downloads_queued,
+                failed: row.image_downloads_failed,
+            },
+        })
+        .collect();
+
+        // Each count is an index-only read of 0018's or 0019/0020's partial
+        // index: equality on source_id and state matches their predicate, so no
+        // done row is visited.
+        let sources = sqlx::query!(
+            r#"
+            SELECT s.name::text AS "source!",
+                   EXISTS (SELECT 1 FROM source_pause p WHERE p.source_id = s.id)
+                       AS "paused!",
+                   (SELECT count(*) FROM listing_page_work w
+                     WHERE w.source_id = s.id AND w.state = 'queued')
+                       AS "listing_pages_queued!",
+                   (SELECT count(*) FROM listing_page_work w
+                     WHERE w.source_id = s.id AND w.state = 'running')
+                       AS "listing_pages_running!",
+                   (SELECT count(*) FROM listing_page_work w
+                     WHERE w.source_id = s.id AND w.state = 'failed')
+                       AS "listing_pages_failed!",
+                   (SELECT count(*) FROM image_collection_fetch_work w
+                     WHERE w.source_id = s.id AND w.state = 'queued')
+                       AS "image_collection_fetches_queued!",
+                   (SELECT count(*) FROM image_collection_fetch_work w
+                     WHERE w.source_id = s.id AND w.state = 'running')
+                       AS "image_collection_fetches_running!",
+                   (SELECT count(*) FROM image_collection_fetch_work w
+                     WHERE w.source_id = s.id AND w.state = 'failed')
+                       AS "image_collection_fetches_failed!",
+                   (SELECT count(*) FROM image_download_work w
+                     WHERE w.source_id = s.id AND w.state = 'queued')
+                       AS "image_downloads_queued!",
+                   (SELECT count(*) FROM image_download_work w
+                     WHERE w.source_id = s.id AND w.state = 'running')
+                       AS "image_downloads_running!",
+                   (SELECT count(*) FROM image_download_work w
+                     WHERE w.source_id = s.id AND w.state = 'failed')
+                       AS "image_downloads_failed!"
+              FROM source s
+             ORDER BY s.name
+            "#
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("reading the Sources and their queues")?
+        .into_iter()
+        .map(|row| SourceWork {
+            source: row.source,
+            paused: row.paused,
+            listing_pages: WorkQueueCounts {
+                queued: row.listing_pages_queued,
+                running: row.listing_pages_running,
+                failed: row.listing_pages_failed,
+            },
+            image_collection_fetches: WorkQueueCounts {
+                queued: row.image_collection_fetches_queued,
+                running: row.image_collection_fetches_running,
+                failed: row.image_collection_fetches_failed,
+            },
+            image_downloads: WorkQueueCounts {
+                queued: row.image_downloads_queued,
+                running: row.image_downloads_running,
+                failed: row.image_downloads_failed,
+            },
+        })
+        .collect();
+
+        Ok(WorkersDashboard {
+            storage_budget_override: self.storage_budget_override().await?,
+            workers,
+            sources,
+        })
     }
 }
 
