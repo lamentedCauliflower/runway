@@ -23,17 +23,17 @@ struct Inner {
     started_at: DateTime<Utc>,
     state: Mutex<WorkerState>,
     progress: Progress,
-    budget: Option<i64>,
 }
 
 impl Heartbeat {
-    /// Write the first Heartbeat now, then once per interval. A failed write is
+    /// Write the first Heartbeat now, then once per interval. Each write also
+    /// reads the Source's pause and the Storage Budget override, so an Admin's
+    /// change applies within one interval (ADR 0009). A failed read or write is
     /// logged and the crawl goes on.
     pub async fn start(
         storage: Storage,
         source_id: i16,
         progress: Progress,
-        budget: Option<i64>,
         interval: Duration,
     ) -> (Self, Reporter) {
         let heartbeat = Self {
@@ -44,7 +44,6 @@ impl Heartbeat {
                 started_at: Utc::now(),
                 state: Mutex::new(WorkerState::Starting),
                 progress,
-                budget,
             }),
         };
         heartbeat.report().await;
@@ -67,13 +66,42 @@ impl Heartbeat {
     }
 
     async fn report(&self) {
+        let paused = match self.inner.storage.source_paused(self.inner.source_id).await {
+            Ok(paused) => paused,
+            Err(err) => {
+                tracing::warn!(
+                    error = format!("{err:#}"),
+                    "reading the Source's pause failed"
+                );
+                self.inner.progress.paused()
+            }
+        };
+        match self.inner.storage.storage_budget_override().await {
+            Ok(budget) => self.inner.progress.set_budget_override(budget),
+            Err(err) => tracing::warn!(
+                error = format!("{err:#}"),
+                "reading the Storage Budget override failed"
+            ),
+        };
+        self.inner.progress.set_paused(paused);
+
+        let mut state = *self.inner.state.lock().expect("the Heartbeat's state");
+        // A stop is final: the State an Admin's change would name no longer
+        // describes what the instance is doing.
+        if state != WorkerState::Stopping {
+            if paused {
+                state = WorkerState::Paused;
+            } else if self.inner.progress.budget_blocked() {
+                state = WorkerState::AtStorageBudget;
+            }
+        }
         let figures = self.inner.progress.figures();
         let report = Report {
             instance_id: self.inner.instance_id,
             source_id: self.inner.source_id,
             started_at: self.inner.started_at,
             reported_at: Utc::now(),
-            state: *self.inner.state.lock().expect("the Heartbeat's state"),
+            state,
             concurrency: figures.concurrency,
             image_collections_discovered: figures.image_collections_discovered,
             image_collections_fetched: figures.image_collections_fetched,
@@ -89,7 +117,7 @@ impl Heartbeat {
         if let Err(err) = self
             .inner
             .storage
-            .report_heartbeat(&report, self.inner.budget)
+            .report_heartbeat(&report, self.inner.progress.budget())
             .await
         {
             tracing::warn!(error = format!("{err:#}"), "writing the Heartbeat failed");

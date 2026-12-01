@@ -6,7 +6,9 @@ use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityRequirement, Secur
 
 use crate::error::{ErrorBody, ErrorDetail};
 use crate::routes::{
-    CityItem, CollectionItem, DesignerDetail, DesignerItem, DesignerList, SeasonItem,
+    Category, CityItem, CityList, CollectionDetail, CollectionItem, CollectionList, DesignerDetail,
+    DesignerItem, DesignerList, Gender, ImageBatch, ImageCollectionItem, ImageCollectionKind,
+    ImageItem, ImageList, ImageRendition, ImageRenditions, SeasonItem, SeasonTerm,
 };
 
 #[derive(OpenApi)]
@@ -16,16 +18,40 @@ use crate::routes::{
         version = "0.1.0",
         description = "The catalogue's Designers, Collections and Images, for Clients holding an API key."
     ),
-    paths(crate::routes::designers, crate::routes::designer),
+    paths(
+        crate::routes::designers,
+        crate::routes::designer,
+        crate::routes::collections,
+        crate::routes::collection,
+        crate::routes::image_collection_images,
+        crate::routes::images,
+        crate::routes::images_batch,
+        crate::routes::image,
+        crate::routes::cities,
+        crate::routes::rendition
+    ),
     components(schemas(
         DesignerItem,
         DesignerList,
         DesignerDetail,
         CollectionItem,
+        CollectionList,
+        CollectionDetail,
         SeasonItem,
+        SeasonTerm,
+        Category,
+        Gender,
         CityItem,
+        CityList,
+        ImageCollectionItem,
+        ImageCollectionKind,
+        ImageItem,
+        ImageList,
+        ImageBatch,
+        ImageRendition,
+        ImageRenditions,
         ErrorBody,
-        ErrorDetail,
+        ErrorDetail
     ))
 )]
 struct ApiDoc;

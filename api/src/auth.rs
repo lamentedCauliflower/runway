@@ -11,12 +11,12 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use sha2::{Digest, Sha256};
 
-use crate::app::AppState;
+use crate::app::CatalogueState;
 use crate::error::ApiError;
 
 /// The middleware on `/v1`: check the bearer key, then continue.
 pub async fn require_api_key(
-    State(state): State<AppState>,
+    State(state): State<CatalogueState>,
     request: Request,
     next: Next,
 ) -> Response {

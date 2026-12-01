@@ -1,11 +1,19 @@
 //! The Catalogue API's routes.
 
 use axum::Json;
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::header::{self, HeaderValue};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use runway_storage::catalogue::{
+    CatalogueCity, CatalogueCollection, CatalogueCollectionDetail, CatalogueImage,
+    CatalogueRendition, CollectionFilter, CollectionImageCollection, ImageFeedFilter,
+};
+use std::collections::HashMap;
 use utoipa::ToSchema;
 
-use crate::app::AppState;
+use crate::app::CatalogueState;
 use crate::cursor;
 use crate::error::{ApiError, ErrorBody};
 
@@ -13,6 +21,8 @@ use crate::error::{ApiError, ErrorBody};
 const DEFAULT_PAGE_SIZE: i64 = 25;
 /// The largest page a Client may ask for.
 const MAX_PAGE_SIZE: i64 = 100;
+/// The bytes behind a sha256 never change, so a Client may cache them for a year.
+const CACHE_IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
 /// One Designer in a list.
 #[derive(Debug, serde::Serialize, ToSchema)]
@@ -38,30 +48,6 @@ pub struct DesignerDetail {
     pub id: i64,
     pub name: String,
     pub collections: Vec<CollectionItem>,
-}
-
-/// One Collection of a Designer.
-#[derive(Debug, serde::Serialize, ToSchema)]
-pub struct CollectionItem {
-    pub id: i64,
-    pub season: SeasonItem,
-    pub category: String,
-    pub gender: String,
-    /// `null` when the Source gave no City.
-    pub city: Option<CityItem>,
-}
-
-#[derive(Debug, serde::Serialize, ToSchema)]
-pub struct SeasonItem {
-    pub year: i16,
-    /// One of `year_only`, `cruise`, `spring_summer`, `prefall`, `fall_winter`.
-    pub term: String,
-}
-
-#[derive(Debug, serde::Serialize, ToSchema)]
-pub struct CityItem {
-    pub country: String,
-    pub name: String,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -91,7 +77,7 @@ pub struct PageQuery {
     )
 )]
 pub async fn designers(
-    State(state): State<AppState>,
+    State(state): State<CatalogueState>,
     Query(query): Query<PageQuery>,
 ) -> Result<Json<DesignerList>, ApiError> {
     let page_size = page_size(query.page_size.as_deref())?;
@@ -151,11 +137,11 @@ pub async fn designers(
     )
 )]
 pub async fn designer(
-    State(state): State<AppState>,
+    State(state): State<CatalogueState>,
     Path(id): Path<String>,
 ) -> Result<Json<DesignerDetail>, ApiError> {
     let Ok(id) = id.parse::<i64>() else {
-        return Err(not_found());
+        return Err(ApiError::not_found());
     };
     let Some(found) = state
         .storage
@@ -163,13 +149,442 @@ pub async fn designer(
         .await
         .map_err(ApiError::internal)?
     else {
-        return Err(not_found());
+        return Err(ApiError::not_found());
     };
     Ok(Json(DesignerDetail {
         id: found.designer.id,
         name: found.designer.name,
-        collections: found.collections.into_iter().map(collection_item).collect(),
+        collections: found
+            .collections
+            .into_iter()
+            .map(CollectionItem::from)
+            .collect(),
     }))
+}
+
+/// List the surviving, visible Collections, newest Season first (year, then
+/// term, then id, descending), paged by an opaque keyset cursor.
+#[utoipa::path(
+    get,
+    path = "/v1/collections",
+    params(
+        ("page_size" = Option<i64>, Query, description = "The most items to return, 1 to 100; 25 when absent."),
+        ("cursor" = Option<String>, Query, description = "The opaque cursor of the previous page's next_cursor; absent for the first page."),
+        ("designer" = Option<i64>, Query, description = "A Designer's id; the Collections of Designers merged into it count too."),
+        ("season_year" = Option<i16>, Query, description = "The Season's year."),
+        ("season_term" = Option<String>, Query, description = "The Season's term, such as `spring_summer`."),
+        ("category" = Option<String>, Query, description = "The Category, such as `ready_to_wear`."),
+        ("gender" = Option<String>, Query, description = "The Gender: `women` or `men`."),
+        ("city" = Option<i32>, Query, description = "A City's id, as `/v1/cities` lists it."),
+    ),
+    responses(
+        (status = 200, body = CollectionList),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn collections(
+    State(state): State<CatalogueState>,
+    Query(query): Query<CollectionQuery>,
+) -> Result<Json<CollectionList>, ApiError> {
+    let page_size = page_size(query.page_size.as_deref())?;
+    let filter = query.filter()?;
+    let after = match query.cursor.as_deref() {
+        Some(cursor) => Some(cursor::decode_collection(cursor)?),
+        None => None,
+    };
+    let page = state
+        .storage
+        .catalogue_collections(&filter, after.as_ref(), page_size)
+        .await
+        .map_err(ApiError::internal)?;
+    let next_cursor = page.next.as_ref().map(cursor::encode_collection);
+    Ok(Json(CollectionList {
+        items: page
+            .collections
+            .into_iter()
+            .map(CollectionItem::from)
+            .collect(),
+        next_cursor,
+    }))
+}
+
+/// List the Image feed: newest Season first by default, or 0014's fixed order
+/// walked from the seed's start key. Filters and the Image Collection kind
+/// narrow it; Hidden and incomplete Images are absent.
+#[utoipa::path(
+    get,
+    path = "/v1/images",
+    params(
+        ("order" = Option<String>, Query, description = "`newest` (the default) or `shuffle`."),
+        ("seed" = Option<String>, Query, description = "The shuffle seed, a whole number from 0 to 2^64 - 1; required with `order=shuffle`."),
+        ("page_size" = Option<i64>, Query, description = "The most items to return, 1 to 100; 25 when absent."),
+        ("cursor" = Option<String>, Query, description = "The opaque cursor of the previous page's next_cursor; absent for the first page."),
+        ("designer" = Option<i64>, Query, description = "A Designer's id; the Images of Designers merged into it count too."),
+        ("season_year" = Option<i16>, Query, description = "The Season's year."),
+        ("season_term" = Option<String>, Query, description = "The Season's term, such as `spring_summer`."),
+        ("category" = Option<String>, Query, description = "The Category, such as `ready_to_wear`."),
+        ("gender" = Option<String>, Query, description = "The Gender: `women` or `men`."),
+        ("city" = Option<i32>, Query, description = "A City's id, as `/v1/cities` lists it."),
+        ("kind" = Option<String>, Query, description = "The Image Collection's kind, such as `runway`."),
+    ),
+    responses(
+        (status = 200, body = ImageList),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn images(
+    State(state): State<CatalogueState>,
+    Query(query): Query<ImageFeedQuery>,
+) -> Result<Json<ImageList>, ApiError> {
+    let page_size = page_size(query.page_size.as_deref())?;
+    let filter = query.filter()?;
+    let (items, next_cursor) = match query.order.as_deref().unwrap_or("newest") {
+        "newest" => {
+            let after = query
+                .cursor
+                .as_deref()
+                .map(cursor::decode_newest_image)
+                .transpose()?;
+            let page = state
+                .storage
+                .catalogue_images_newest(&filter, after.as_ref(), page_size)
+                .await
+                .map_err(ApiError::internal)?;
+            let next_cursor = page.next.as_ref().map(cursor::encode_newest_image);
+            let items = page
+                .images
+                .into_iter()
+                .map(|image| image_item(image, &state.public_url))
+                .collect();
+            (items, next_cursor)
+        }
+        "shuffle" => {
+            let seed = shuffle_seed(query.seed.as_deref())?;
+            let after = query
+                .cursor
+                .as_deref()
+                .map(cursor::decode_shuffle_image)
+                .transpose()?;
+            let page = state
+                .storage
+                .catalogue_images_shuffled(&filter, seed, after.as_ref(), page_size)
+                .await
+                .map_err(ApiError::internal)?;
+            let next_cursor = page.next.as_ref().map(cursor::encode_shuffle_image);
+            let items = page
+                .images
+                .into_iter()
+                .map(|image| image_item(image, &state.public_url))
+                .collect();
+            (items, next_cursor)
+        }
+        other => {
+            return Err(ApiError::bad_request(
+                "invalid_order",
+                format!("order must be newest or shuffle: {other:?}"),
+            ));
+        }
+    };
+    Ok(Json(ImageList { items, next_cursor }))
+}
+
+/// List a visible Image Collection's visible Images that have both Renditions,
+/// in position order, paged by an opaque keyset cursor. An Image its Source no
+/// longer lists is still returned; an unknown or Hidden Image Collection is
+/// 404.
+#[utoipa::path(
+    get,
+    path = "/v1/image-collections/{id}/images",
+    params(
+        ("id" = i64, Path, description = "The Image Collection's id."),
+        ("page_size" = Option<i64>, Query, description = "The most items to return, 1 to 100; 25 when absent."),
+        ("cursor" = Option<String>, Query, description = "The opaque cursor of the previous page's next_cursor; absent for the first page."),
+    ),
+    responses(
+        (status = 200, body = ImageList),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn image_collection_images(
+    State(state): State<CatalogueState>,
+    Path(id): Path<String>,
+    Query(query): Query<ImageQuery>,
+) -> Result<Json<ImageList>, ApiError> {
+    let Ok(id) = id.parse::<i64>() else {
+        return Err(ApiError::not_found());
+    };
+    let page_size = page_size(query.page_size.as_deref())?;
+    let after = query
+        .cursor
+        .as_deref()
+        .map(cursor::decode_image)
+        .transpose()?;
+    let Some(page) = state
+        .storage
+        .catalogue_image_collection_images(id, after.as_ref(), page_size)
+        .await
+        .map_err(ApiError::internal)?
+    else {
+        return Err(ApiError::not_found());
+    };
+    Ok(Json(ImageList {
+        items: page
+            .images
+            .into_iter()
+            .map(|image| image_item(image, &state.public_url))
+            .collect(),
+        next_cursor: page.next.as_ref().map(cursor::encode_image),
+    }))
+}
+
+/// One visible Image with both Renditions. An unknown, Hidden or incomplete
+/// Image is 404.
+#[utoipa::path(
+    get,
+    path = "/v1/images/{id}",
+    params(
+        ("id" = i64, Path, description = "The Image's id."),
+    ),
+    responses(
+        (status = 200, body = ImageItem),
+        (status = 401, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn image(
+    State(state): State<CatalogueState>,
+    Path(id): Path<String>,
+) -> Result<Json<ImageItem>, ApiError> {
+    let Ok(id) = id.parse::<i64>() else {
+        return Err(ApiError::not_found());
+    };
+    let found = state
+        .storage
+        .catalogue_image(id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(ApiError::not_found)?;
+    Ok(Json(image_item(found, &state.public_url)))
+}
+
+/// Up to 100 visible Images by id, in the order asked, with the requested ids
+/// that came back empty in `missing`.
+#[utoipa::path(
+    get,
+    path = "/v1/images/batch",
+    params(
+        ("ids" = String, Query, description = "1 to 100 Image ids, comma separated."),
+    ),
+    responses(
+        (status = 200, body = ImageBatch),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn images_batch(
+    State(state): State<CatalogueState>,
+    Query(query): Query<BatchQuery>,
+) -> Result<Json<ImageBatch>, ApiError> {
+    let ids = batch_ids(query.ids.as_deref())?;
+    let found = state
+        .storage
+        .catalogue_images(&ids)
+        .await
+        .map_err(ApiError::internal)?;
+    let mut found: HashMap<i64, CatalogueImage> =
+        found.into_iter().map(|image| (image.id, image)).collect();
+    let mut items = Vec::with_capacity(ids.len());
+    let mut missing = Vec::new();
+    for id in ids {
+        match found.remove(&id) {
+            Some(image) => items.push(image_item(image, &state.public_url)),
+            None => missing.push(id),
+        }
+    }
+    Ok(Json(ImageBatch { items, missing }))
+}
+
+/// Every City, in name order, so a UI can offer the filter.
+#[utoipa::path(
+    get,
+    path = "/v1/cities",
+    responses(
+        (status = 200, body = CityList),
+        (status = 401, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn cities(State(state): State<CatalogueState>) -> Result<Json<CityList>, ApiError> {
+    let cities = state
+        .storage
+        .catalogue_cities()
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(CityList {
+        items: cities.into_iter().map(CityItem::from).collect(),
+        next_cursor: None,
+    }))
+}
+
+/// One Collection with its visible Image Collections. A merged id answers
+/// with the survivor; an unknown or Hidden id answers 404.
+#[utoipa::path(
+    get,
+    path = "/v1/collections/{id}",
+    params(
+        ("id" = i64, Path, description = "The Collection's id, or the id of one merged into it."),
+    ),
+    responses(
+        (status = 200, body = CollectionDetail),
+        (status = 401, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn collection(
+    State(state): State<CatalogueState>,
+    Path(id): Path<String>,
+) -> Result<Json<CollectionDetail>, ApiError> {
+    let Ok(id) = id.parse::<i64>() else {
+        return Err(ApiError::not_found());
+    };
+    let detail = state
+        .storage
+        .catalogue_collection(id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(ApiError::not_found)?;
+    Ok(Json(CollectionDetail::from(detail)))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ImageQuery {
+    pub page_size: Option<String>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ImageFeedQuery {
+    pub order: Option<String>,
+    pub seed: Option<String>,
+    pub page_size: Option<String>,
+    pub cursor: Option<String>,
+    pub designer: Option<String>,
+    pub season_year: Option<String>,
+    pub season_term: Option<String>,
+    pub category: Option<String>,
+    pub gender: Option<String>,
+    pub city: Option<String>,
+    pub kind: Option<String>,
+}
+
+impl ImageFeedQuery {
+    fn filter(&self) -> Result<ImageFeedFilter, ApiError> {
+        Ok(ImageFeedFilter {
+            collection: CollectionFilter {
+                designer: number("designer", self.designer.as_deref())?,
+                season_year: number("season_year", self.season_year.as_deref())?,
+                season_term: value(
+                    "season_term",
+                    self.season_term.as_deref(),
+                    SeasonTerm::parse,
+                )?
+                .map(Into::into),
+                category: value("category", self.category.as_deref(), Category::parse)?
+                    .map(Into::into),
+                gender: value("gender", self.gender.as_deref(), Gender::parse)?.map(Into::into),
+                city: number("city", self.city.as_deref())?,
+            },
+            kind: value("kind", self.kind.as_deref(), ImageCollectionKind::parse)?.map(Into::into),
+        })
+    }
+}
+
+fn shuffle_seed(value: Option<&str>) -> Result<i64, ApiError> {
+    let Some(value) = value else {
+        return Err(ApiError::bad_request(
+            "invalid_seed",
+            "order=shuffle needs a seed from 0 to 18446744073709551615",
+        ));
+    };
+    value.parse::<u64>().map(|seed| seed as i64).map_err(|_| {
+        ApiError::bad_request(
+            "invalid_seed",
+            format!("seed must be a whole number from 0 to 18446744073709551615: {value:?}"),
+        )
+    })
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct BatchQuery {
+    pub ids: Option<String>,
+}
+
+/// The ids `GET /v1/images/batch` asked for: 1 to 100 whole numbers, each once
+/// and in the order asked.
+fn batch_ids(value: Option<&str>) -> Result<Vec<i64>, ApiError> {
+    let Some(value) = value else {
+        return Err(invalid_ids("ids is required"));
+    };
+    let mut asked = Vec::new();
+    for part in value.split(',') {
+        let Ok(id) = part.trim().parse::<i64>() else {
+            return Err(invalid_ids(format!("ids must be whole numbers: {part:?}")));
+        };
+        asked.push(id);
+        if asked.len() > MAX_PAGE_SIZE as usize {
+            return Err(invalid_ids(format!(
+                "ids must name 1 to {MAX_PAGE_SIZE} Images"
+            )));
+        }
+    }
+    let mut ids = Vec::with_capacity(asked.len());
+    for id in asked {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+fn invalid_ids(message: impl Into<String>) -> ApiError {
+    ApiError::bad_request("invalid_ids", message)
+}
+
+fn image_item(image: CatalogueImage, public_url: &str) -> ImageItem {
+    ImageItem {
+        id: image.id,
+        position: image.position,
+        image_collection: ImageCollectionItem::from(image.image_collection),
+        collection: CollectionItem::from(image.collection),
+        renditions: ImageRenditions {
+            thumbnail: rendition_item(image.thumbnail, public_url),
+            full: rendition_item(image.full, public_url),
+        },
+    }
+}
+
+fn rendition_item(rendition: CatalogueRendition, public_url: &str) -> ImageRendition {
+    ImageRendition {
+        url: format!(
+            "{}/v1/renditions/{}",
+            public_url.trim_end_matches('/'),
+            hex(&rendition.sha256)
+        ),
+        width: rendition.width,
+        height: rendition.height,
+        byte_size: rendition.byte_size,
+        content_type: rendition.content_type,
+    }
 }
 
 fn designer_item(designer: runway_storage::Designer) -> DesignerItem {
@@ -177,26 +592,6 @@ fn designer_item(designer: runway_storage::Designer) -> DesignerItem {
         id: designer.id,
         name: designer.name,
     }
-}
-
-fn collection_item(collection: runway_storage::Collection) -> CollectionItem {
-    CollectionItem {
-        id: collection.id,
-        season: SeasonItem {
-            year: collection.season.year,
-            term: collection.season.term.as_str().to_string(),
-        },
-        category: collection.category.as_str().to_string(),
-        gender: collection.gender.as_str().to_string(),
-        city: collection.city.map(|city| CityItem {
-            country: city.country,
-            name: city.name,
-        }),
-    }
-}
-
-fn not_found() -> ApiError {
-    ApiError::new(StatusCode::NOT_FOUND, "not_found", "no such Designer")
 }
 
 fn page_size(value: Option<&str>) -> Result<i64, ApiError> {
@@ -217,4 +612,546 @@ fn invalid_page_size(value: &str) -> ApiError {
         "invalid_page_size",
         format!("page_size must be a whole number from 1 to {MAX_PAGE_SIZE}: {value:?}"),
     )
+}
+
+/// A Season's term, as 0003's `season_term` declares it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SeasonTerm {
+    YearOnly,
+    Cruise,
+    SpringSummer,
+    Prefall,
+    FallWinter,
+}
+
+impl SeasonTerm {
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "year_only" => Self::YearOnly,
+            "cruise" => Self::Cruise,
+            "spring_summer" => Self::SpringSummer,
+            "prefall" => Self::Prefall,
+            "fall_winter" => Self::FallWinter,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::YearOnly => "year_only",
+            Self::Cruise => "cruise",
+            Self::SpringSummer => "spring_summer",
+            Self::Prefall => "prefall",
+            Self::FallWinter => "fall_winter",
+        }
+    }
+}
+
+impl From<runway_storage::SeasonTerm> for SeasonTerm {
+    fn from(term: runway_storage::SeasonTerm) -> Self {
+        match term {
+            runway_storage::SeasonTerm::YearOnly => Self::YearOnly,
+            runway_storage::SeasonTerm::Cruise => Self::Cruise,
+            runway_storage::SeasonTerm::SpringSummer => Self::SpringSummer,
+            runway_storage::SeasonTerm::Prefall => Self::Prefall,
+            runway_storage::SeasonTerm::FallWinter => Self::FallWinter,
+        }
+    }
+}
+
+impl From<SeasonTerm> for runway_storage::SeasonTerm {
+    fn from(term: SeasonTerm) -> Self {
+        match term {
+            SeasonTerm::YearOnly => Self::YearOnly,
+            SeasonTerm::Cruise => Self::Cruise,
+            SeasonTerm::SpringSummer => Self::SpringSummer,
+            SeasonTerm::Prefall => Self::Prefall,
+            SeasonTerm::FallWinter => Self::FallWinter,
+        }
+    }
+}
+
+/// A Collection's category, as 0003's `category` declares it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Category {
+    ReadyToWear,
+    HauteCouture,
+    Swim,
+    Bridal,
+}
+
+impl Category {
+    fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "ready_to_wear" => Self::ReadyToWear,
+            "haute_couture" => Self::HauteCouture,
+            "swim" => Self::Swim,
+            "bridal" => Self::Bridal,
+            _ => return None,
+        })
+    }
+}
+
+impl From<runway_storage::Category> for Category {
+    fn from(category: runway_storage::Category) -> Self {
+        match category {
+            runway_storage::Category::ReadyToWear => Self::ReadyToWear,
+            runway_storage::Category::HauteCouture => Self::HauteCouture,
+            runway_storage::Category::Swim => Self::Swim,
+            runway_storage::Category::Bridal => Self::Bridal,
+        }
+    }
+}
+
+impl From<Category> for runway_storage::Category {
+    fn from(category: Category) -> Self {
+        match category {
+            Category::ReadyToWear => Self::ReadyToWear,
+            Category::HauteCouture => Self::HauteCouture,
+            Category::Swim => Self::Swim,
+            Category::Bridal => Self::Bridal,
+        }
+    }
+}
+
+/// A Collection's gender, as 0003's `gender` declares it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Gender {
+    Women,
+    Men,
+}
+
+impl Gender {
+    fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "women" => Self::Women,
+            "men" => Self::Men,
+            _ => return None,
+        })
+    }
+}
+
+impl From<runway_storage::Gender> for Gender {
+    fn from(gender: runway_storage::Gender) -> Self {
+        match gender {
+            runway_storage::Gender::Women => Self::Women,
+            runway_storage::Gender::Men => Self::Men,
+        }
+    }
+}
+
+impl From<Gender> for runway_storage::Gender {
+    fn from(gender: Gender) -> Self {
+        match gender {
+            Gender::Women => Self::Women,
+            Gender::Men => Self::Men,
+        }
+    }
+}
+
+/// An Image Collection's kind, as 0004's `image_collection_kind` declares it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageCollectionKind {
+    Runway,
+    Details,
+    Atmosphere,
+    Backstage,
+    Lookbook,
+}
+
+impl ImageCollectionKind {
+    fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "runway" => Self::Runway,
+            "details" => Self::Details,
+            "atmosphere" => Self::Atmosphere,
+            "backstage" => Self::Backstage,
+            "lookbook" => Self::Lookbook,
+            _ => return None,
+        })
+    }
+}
+
+impl From<ImageCollectionKind> for runway_storage::ImageCollectionKind {
+    fn from(kind: ImageCollectionKind) -> Self {
+        match kind {
+            ImageCollectionKind::Runway => Self::Runway,
+            ImageCollectionKind::Details => Self::Details,
+            ImageCollectionKind::Atmosphere => Self::Atmosphere,
+            ImageCollectionKind::Backstage => Self::Backstage,
+            ImageCollectionKind::Lookbook => Self::Lookbook,
+        }
+    }
+}
+
+impl From<runway_storage::ImageCollectionKind> for ImageCollectionKind {
+    fn from(kind: runway_storage::ImageCollectionKind) -> Self {
+        match kind {
+            runway_storage::ImageCollectionKind::Runway => Self::Runway,
+            runway_storage::ImageCollectionKind::Details => Self::Details,
+            runway_storage::ImageCollectionKind::Atmosphere => Self::Atmosphere,
+            runway_storage::ImageCollectionKind::Backstage => Self::Backstage,
+            runway_storage::ImageCollectionKind::Lookbook => Self::Lookbook,
+        }
+    }
+}
+
+/// A Collection's Season: the year and its term.
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct SeasonItem {
+    /// The year, from 1900 to 2100.
+    pub year: i16,
+    /// The term, as 0003's `season_term` declares it.
+    pub term: SeasonTerm,
+}
+
+/// A City a Collection was shown in.
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct CityItem {
+    pub id: i32,
+    pub name: String,
+    pub country: String,
+}
+
+/// One Collection in a list.
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct CollectionItem {
+    /// The database id, which a merged Collection's id resolves to.
+    pub id: i64,
+    pub designer: DesignerItem,
+    pub season: SeasonItem,
+    pub category: Category,
+    pub gender: Gender,
+    /// The City it was shown in, or `null` when the catalogue does not know.
+    pub city: Option<CityItem>,
+}
+
+/// A page of Collections, newest Season first, and where to continue.
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct CollectionList {
+    pub items: Vec<CollectionItem>,
+    /// The opaque cursor of the next page, or `null` on the last page.
+    pub next_cursor: Option<String>,
+}
+
+/// One of a Collection's Image Collections.
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct ImageCollectionItem {
+    pub id: i64,
+    pub kind: ImageCollectionKind,
+}
+
+/// One Collection with its visible Image Collections.
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct CollectionDetail {
+    /// The survivor's id, which a merged id resolves to.
+    pub id: i64,
+    pub designer: DesignerItem,
+    pub season: SeasonItem,
+    pub category: Category,
+    pub gender: Gender,
+    pub city: Option<CityItem>,
+    /// The Image Collections of it and of the Collections merged into it.
+    pub image_collections: Vec<ImageCollectionItem>,
+}
+
+/// The Cities, so a UI can offer the filter.
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct CityList {
+    pub items: Vec<CityItem>,
+    /// Always `null`: the Cities are never paged.
+    pub next_cursor: Option<String>,
+}
+
+/// One stored size of an Image.
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct ImageRendition {
+    /// `RUNWAY_API_PUBLIC_URL` and the sha256 of the stored bytes.
+    pub url: String,
+    pub width: i32,
+    pub height: i32,
+    pub byte_size: i64,
+    pub content_type: String,
+}
+
+/// An Image's two Renditions, which a masonry layout needs before it loads.
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct ImageRenditions {
+    pub thumbnail: ImageRendition,
+    pub full: ImageRendition,
+}
+
+/// One Image, with its position, its Image Collection and its Collection.
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct ImageItem {
+    pub id: i64,
+    /// The 0-based position in the Image Collection.
+    pub position: i32,
+    pub image_collection: ImageCollectionItem,
+    pub collection: CollectionItem,
+    pub renditions: ImageRenditions,
+}
+
+/// A page of an Image Collection's Images, in position order.
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct ImageList {
+    pub items: Vec<ImageItem>,
+    /// The opaque cursor of the next page, or `null` on the last page.
+    pub next_cursor: Option<String>,
+}
+
+/// Images by id, in the order asked, and the requested ids that came back
+/// empty.
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct ImageBatch {
+    pub items: Vec<ImageItem>,
+    /// The requested ids that are unknown, Hidden or short of a Rendition, in
+    /// the order asked.
+    pub missing: Vec<i64>,
+}
+
+impl From<CatalogueCollection> for CollectionItem {
+    fn from(collection: CatalogueCollection) -> Self {
+        Self {
+            id: collection.id,
+            designer: DesignerItem {
+                id: collection.designer.id,
+                name: collection.designer.name,
+            },
+            season: SeasonItem {
+                year: collection.season.year,
+                term: collection.season.term.into(),
+            },
+            category: collection.category.into(),
+            gender: collection.gender.into(),
+            city: collection.city.map(CityItem::from),
+        }
+    }
+}
+
+impl From<CatalogueCity> for CityItem {
+    fn from(city: CatalogueCity) -> Self {
+        Self {
+            id: city.id,
+            name: city.name,
+            country: city.country,
+        }
+    }
+}
+
+impl From<CollectionImageCollection> for ImageCollectionItem {
+    fn from(image_collection: CollectionImageCollection) -> Self {
+        Self {
+            id: image_collection.id,
+            kind: image_collection.kind.into(),
+        }
+    }
+}
+
+impl From<CatalogueCollectionDetail> for CollectionDetail {
+    fn from(detail: CatalogueCollectionDetail) -> Self {
+        let item = CollectionItem::from(detail.collection);
+        Self {
+            id: item.id,
+            designer: item.designer,
+            season: item.season,
+            category: item.category,
+            gender: item.gender,
+            city: item.city,
+            image_collections: detail
+                .image_collections
+                .into_iter()
+                .map(ImageCollectionItem::from)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct CollectionQuery {
+    pub page_size: Option<String>,
+    pub cursor: Option<String>,
+    pub designer: Option<String>,
+    pub season_year: Option<String>,
+    pub season_term: Option<String>,
+    pub category: Option<String>,
+    pub gender: Option<String>,
+    pub city: Option<String>,
+}
+
+impl CollectionQuery {
+    fn filter(&self) -> Result<CollectionFilter, ApiError> {
+        Ok(CollectionFilter {
+            designer: number("designer", self.designer.as_deref())?,
+            season_year: number("season_year", self.season_year.as_deref())?,
+            season_term: value(
+                "season_term",
+                self.season_term.as_deref(),
+                SeasonTerm::parse,
+            )?
+            .map(Into::into),
+            category: value("category", self.category.as_deref(), Category::parse)?.map(Into::into),
+            gender: value("gender", self.gender.as_deref(), Gender::parse)?.map(Into::into),
+            city: number("city", self.city.as_deref())?,
+        })
+    }
+}
+
+/// One filter's whole number, or `None` when absent.
+fn number<T: std::str::FromStr>(
+    name: &'static str,
+    value: Option<&str>,
+) -> Result<Option<T>, ApiError> {
+    match value {
+        None => Ok(None),
+        Some(value) => value.parse().map(Some).map_err(|_| {
+            ApiError::bad_request(
+                "invalid_filter",
+                format!("{name} must be a whole number: {value:?}"),
+            )
+        }),
+    }
+}
+
+/// One filter's value, parsed as the schema declares it, or `None` when
+/// absent.
+fn value<T>(
+    name: &'static str,
+    value: Option<&str>,
+    parse: impl FnOnce(&str) -> Option<T>,
+) -> Result<Option<T>, ApiError> {
+    match value {
+        None => Ok(None),
+        Some(value) => parse(value).map(Some).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid_filter",
+                format!("{name} is not a value the schema declares: {value:?}"),
+            )
+        }),
+    }
+}
+
+/// Serve one stored object's bytes at the URL derived from its sha256, with no
+/// API key. A digest no visible Image uses, and a malformed one, are alike 404.
+#[utoipa::path(
+    get,
+    path = "/v1/renditions/{sha256}",
+    params(
+        ("sha256" = String, Path, description = "The stored object's sha256, as 64 hex characters."),
+    ),
+    security(()),
+    responses(
+        (status = 200, description = "The stored bytes, with their Content-Type, a year of immutable caching and a strong ETag."),
+        (status = 304, description = "The request's If-None-Match matches the ETag."),
+        (status = 404, body = ErrorBody, description = "No visible Image uses the object, or the sha256 is malformed."),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn rendition(
+    State(state): State<CatalogueState>,
+    Path(sha256): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    // A malformed digest cannot name an object, so it is the same 404.
+    let Some(digest) = parse_sha256(&sha256) else {
+        return Ok(rendition_not_found());
+    };
+    let Some(content_type) = state
+        .storage
+        .catalogue_rendition(&digest)
+        .await
+        .map_err(ApiError::internal)?
+    else {
+        return Ok(rendition_not_found());
+    };
+
+    let etag = format!("\"{}\"", hex(&digest));
+    if if_none_match(&headers, &etag) {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        set_caching(response.headers_mut(), &etag)?;
+        return Ok(response);
+    }
+
+    let bytes = state
+        .storage
+        .rendition_bytes(&digest)
+        .await
+        .map_err(ApiError::internal)?;
+    let mut response = Response::new(Body::from(bytes));
+    set_caching(response.headers_mut(), &etag)?;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&content_type)
+            .map_err(|err| ApiError::internal(anyhow::Error::new(err)))?,
+    );
+    Ok(response)
+}
+
+fn set_caching(headers: &mut HeaderMap, etag: &str) -> Result<(), ApiError> {
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(CACHE_IMMUTABLE),
+    );
+    headers.insert(
+        header::ETAG,
+        HeaderValue::from_str(etag).map_err(|err| ApiError::internal(anyhow::Error::new(err)))?,
+    );
+    Ok(())
+}
+
+fn if_none_match(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| {
+            value.split(',').any(|candidate| {
+                let candidate = candidate.trim();
+                // If-None-Match uses the weak comparison.
+                candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag
+            })
+        })
+}
+
+fn rendition_not_found() -> Response {
+    let mut response = ApiError::new(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "no visible Rendition has that sha256",
+    )
+    .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// Exactly 64 hex characters, as 32 bytes.
+fn parse_sha256(text: &str) -> Option<Vec<u8>> {
+    if text.len() != 64 {
+        return None;
+    }
+    text.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| Some(hex_digit(pair[0])? << 4 | hex_digit(pair[1])?))
+        .collect()
+}
+
+fn hex_digit(digit: u8) -> Option<u8> {
+    match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        b'A'..=b'F' => Some(digit - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

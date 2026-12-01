@@ -172,6 +172,57 @@ async fn a_wrong_password_and_an_unknown_login_answer_the_same_and_a_page_redire
 }
 
 #[tokio::test]
+async fn a_cross_site_sign_in_is_refused_on_both_paths() {
+    let env = fresh_env().await;
+    assert!(
+        create_admin(&env, "heidi", "a password")
+            .await
+            .status
+            .success()
+    );
+    let api = Api::start(&env, &[]).await;
+
+    let form = sign_in(
+        &api,
+        "heidi",
+        "a password",
+        &[("Sec-Fetch-Site", "cross-site")],
+    )
+    .await;
+    assert_eq!(
+        form.status(),
+        StatusCode::FORBIDDEN,
+        "a cross-site form sign-in is refused"
+    );
+
+    let json = client()
+        .post(api.admin_url("/api/sessions"))
+        .header("Sec-Fetch-Site", "cross-site")
+        .json(&serde_json::json!({"login": "heidi", "password": "a password"}))
+        .send()
+        .await
+        .expect("POST /api/sessions cross-site");
+    assert_eq!(
+        json.status(),
+        StatusCode::FORBIDDEN,
+        "a cross-site JSON sign-in is refused"
+    );
+
+    let same_origin = sign_in(
+        &api,
+        "heidi",
+        "a password",
+        &[("Sec-Fetch-Site", "same-origin")],
+    )
+    .await;
+    assert_eq!(
+        same_origin.status(),
+        StatusCode::SEE_OTHER,
+        "a same-origin sign-in still works"
+    );
+}
+
+#[tokio::test]
 async fn the_cookie_is_secure_only_behind_https_and_a_session_expires() {
     let env = fresh_env().await;
     assert!(

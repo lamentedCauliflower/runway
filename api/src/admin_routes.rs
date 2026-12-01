@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::admin::{self, AdminSession};
-use crate::app::AppState;
+use crate::app::AdminState;
 use crate::error::{ApiError, ErrorBody};
 use crate::templates::{HTMX, HomeTemplate, SignInTemplate};
 
@@ -53,7 +53,7 @@ pub async fn sign_in_page() -> Response {
 /// Sign in from the form: refuse a cross-site request, verify the password,
 /// open a session and set the cookie.
 pub async fn sign_in(
-    State(state): State<AppState>,
+    State(state): State<AdminState>,
     headers: HeaderMap,
     axum::Form(request): axum::Form<SignInRequest>,
 ) -> Response {
@@ -110,7 +110,7 @@ pub async fn home(Extension(session): Extension<AdminSession>) -> Response {
 
 /// Sign out: end the session and clear the cookie.
 pub async fn sign_out(
-    State(state): State<AppState>,
+    State(state): State<AdminState>,
     Extension(session): Extension<AdminSession>,
     headers: HeaderMap,
 ) -> Response {
@@ -142,7 +142,7 @@ pub async fn sign_out(
     )
 )]
 pub async fn post_session(
-    State(state): State<AppState>,
+    State(state): State<AdminState>,
     headers: HeaderMap,
     Json(request): Json<SignInRequest>,
 ) -> Response {
@@ -207,7 +207,7 @@ pub async fn get_session(Extension(session): Extension<AdminSession>) -> Json<Se
     )
 )]
 pub async fn delete_session(
-    State(state): State<AppState>,
+    State(state): State<AdminState>,
     Extension(session): Extension<AdminSession>,
     headers: HeaderMap,
 ) -> Response {

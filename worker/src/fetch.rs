@@ -100,6 +100,11 @@ async fn fetch_collections<S: Source>(
         if shutdown.requested() || Instant::now() >= deadline {
             break;
         }
+        // A pause lets the Fetch in flight finish and claims no new one.
+        if progress.paused() {
+            shutdown.pause(POLL).await;
+            continue;
+        }
         let Some(work) = storage
             .claim_image_collection_fetch(source_id, lease_seconds)
             .await?

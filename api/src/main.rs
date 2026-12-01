@@ -107,7 +107,12 @@ async fn run() -> Result<()> {
         "runway-api is serving the Catalogue API and the Admin Console"
     );
 
-    let api = app::router(storage.clone(), openapi::document(), cors(&settings));
+    let api = app::router(
+        storage.clone(),
+        openapi::document(),
+        cors(&settings),
+        settings.public_url.clone(),
+    );
     let admin = app::admin_router(
         storage,
         admin_openapi::document(),

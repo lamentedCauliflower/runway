@@ -121,7 +121,6 @@ async fn run() -> Result<()> {
         storage.clone(),
         source_id,
         progress.clone(),
-        budget,
         heartbeat_interval,
     )
     .await;
@@ -134,6 +133,17 @@ async fn run() -> Result<()> {
         .collect::<Vec<_>>();
     let mut first = true;
     loop {
+        // A paused Source starts no walk and claims no page; deleting the pause
+        // resumes it where it stopped.
+        while progress.paused() {
+            if shutdown.requested() {
+                break;
+            }
+            shutdown.pause(shutdown::POLL).await;
+        }
+        if shutdown.requested() {
+            break;
+        }
         if first {
             tracing::info!(
                 step = "discovery",
@@ -171,55 +181,78 @@ async fn run() -> Result<()> {
         }
 
         let deadline = Instant::now() + refresh_interval;
-        heartbeat.set_state(WorkerState::Fetching);
-        let fetching = Arc::new(AtomicBool::new(true));
-        let fetch_done = fetching.clone();
-        let (fetched, downloaded) = tokio::try_join!(
-            async {
-                let result = fetch::fetch(
+        let mut fetching_again = true;
+        while fetching_again {
+            heartbeat.set_state(WorkerState::Fetching);
+            // Taken before the phase, because the Fetch can outlive a budget
+            // change and sampling it after try_join would miss that change.
+            let changes = progress.budget_changes();
+            let fetching = Arc::new(AtomicBool::new(true));
+            let fetch_done = fetching.clone();
+            let (fetched, downloaded) = tokio::try_join!(
+                async {
+                    let result = fetch::fetch(
+                        source.clone(),
+                        storage.clone(),
+                        source_id,
+                        order,
+                        lease_seconds,
+                        retry.clone(),
+                        recheck_age,
+                        deadline,
+                        shutdown.clone(),
+                        concurrency,
+                        progress.clone(),
+                    )
+                    .await;
+                    fetch_done.store(false, Ordering::SeqCst);
+                    result
+                },
+                download::download(
                     source.clone(),
                     storage.clone(),
                     source_id,
-                    order,
                     lease_seconds,
                     retry.clone(),
-                    recheck_age,
                     deadline,
+                    fetching,
                     shutdown.clone(),
-                    concurrency,
                     progress.clone(),
+                    concurrency,
                 )
-                .await;
-                fetch_done.store(false, Ordering::SeqCst);
-                result
-            },
-            download::download(
-                source.clone(),
-                storage.clone(),
-                source_id,
-                lease_seconds,
-                retry.clone(),
-                deadline,
-                fetching,
-                shutdown.clone(),
-                progress.clone(),
-                concurrency,
-            )
-        )?;
-        tracing::info!(
-            step = "fetch",
-            fetched,
-            downloaded,
-            "fetched the Image Collections and stored their Images' Renditions"
-        );
-
-        heartbeat.set_state(WorkerState::WaitingForRefresh);
-        if first {
-            tracing::info!(step = "ready", "waiting for the next Refresh or a stop");
-            first = false;
+            )?;
+            tracing::info!(
+                step = "fetch",
+                fetched,
+                downloaded,
+                "fetched the Image Collections and stored their Images' Renditions"
+            );
+            heartbeat.set_state(WorkerState::WaitingForRefresh);
+            if first {
+                tracing::info!(step = "ready", "waiting for the next Refresh or a stop");
+                first = false;
+            }
+            fetching_again = false;
+            if shutdown.requested() {
+                break;
+            }
+            // Fetch and downloads stop at the Refresh deadline, so the next walk
+            // starts on schedule. An Admin raising or clearing the Storage Budget
+            // within the interval resumes the queued downloads at once.
+            while Instant::now() < deadline && !shutdown.requested() {
+                if progress.budget_changes() != changes && !progress.budget_blocked() {
+                    fetching_again = true;
+                    break;
+                }
+                shutdown.pause(shutdown::POLL).await;
+            }
         }
-        // Fetch and downloads stop at the Refresh deadline, so the next walk
-        // starts on schedule; a queue that drained first waits for its due.
+        if shutdown.requested() {
+            break;
+        }
+
+        // A queue that drained first waits for its due; a stale listing walks
+        // again now.
         if storage
             .stale_listings(source_id, &listing_keys, refresh_interval.as_secs_f64())
             .await?

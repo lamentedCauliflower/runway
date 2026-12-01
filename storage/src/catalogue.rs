@@ -7,7 +7,153 @@
 
 use anyhow::{Context, Result};
 
-use crate::{Category, City, Collection, Designer, Gender, Season, SeasonTerm, Storage};
+use std::collections::HashMap;
+
+use crate::{Category, Designer, Gender, ImageCollectionKind, Season, SeasonTerm, Storage};
+
+/// A City as the filter offers it: its id joins a Collection to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogueCity {
+    pub id: i32,
+    pub name: String,
+    pub country: String,
+}
+
+/// One surviving, visible Collection, with its Designer resolved through the
+/// Merge chain and its City when it has one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogueCollection {
+    pub id: i64,
+    pub designer: Designer,
+    pub season: Season,
+    pub category: Category,
+    pub gender: Gender,
+    pub city: Option<CatalogueCity>,
+}
+
+/// One of a Collection's visible Image Collections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionImageCollection {
+    pub id: i64,
+    pub kind: ImageCollectionKind,
+}
+
+/// One Collection with its visible Image Collections, those of the Collections
+/// merged into it included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogueCollectionDetail {
+    pub collection: CatalogueCollection,
+    pub image_collections: Vec<CollectionImageCollection>,
+}
+
+/// One stored size of an Image, with the facts about its stored bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogueRendition {
+    pub sha256: Vec<u8>,
+    pub width: i32,
+    pub height: i32,
+    pub byte_size: i64,
+    pub content_type: String,
+}
+
+/// One visible Image with both Renditions, its Image Collection and its
+/// Collection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogueImage {
+    pub id: i64,
+    pub position: i32,
+    pub image_collection: CollectionImageCollection,
+    pub collection: CatalogueCollection,
+    pub thumbnail: CatalogueRendition,
+    pub full: CatalogueRendition,
+}
+
+/// Where an Images page stopped: the keyset position `(position, id)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImagePosition {
+    pub position: i32,
+    pub id: i64,
+}
+
+/// One page of an Image Collection's Images, in position order, and the
+/// position to continue after when there are more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImagePage {
+    pub images: Vec<CatalogueImage>,
+    pub next: Option<ImagePosition>,
+}
+
+/// The filters `GET /v1/collections` accepts; each is optional.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CollectionFilter {
+    pub designer: Option<i64>,
+    pub season_year: Option<i16>,
+    pub season_term: Option<SeasonTerm>,
+    pub category: Option<Category>,
+    pub gender: Option<Gender>,
+    pub city: Option<i32>,
+}
+
+/// The filters `GET /v1/images` accepts: the Collection filters and an Image
+/// Collection's kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImageFeedFilter {
+    pub collection: CollectionFilter,
+    pub kind: Option<ImageCollectionKind>,
+}
+
+/// Where a newest-first Image feed page stopped: the survivor Collection's
+/// Season and id, then the Image Collection, the position and the Image id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewestImagePosition {
+    pub season_year: i16,
+    pub season_term: SeasonTerm,
+    pub collection_id: i64,
+    pub image_collection_id: i64,
+    pub position: i32,
+    pub id: i64,
+}
+
+/// One page of the newest-first Image feed and where to continue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewestImagePage {
+    pub images: Vec<CatalogueImage>,
+    pub next: Option<NewestImagePosition>,
+}
+
+/// Where a shuffled Image feed stopped: the Image's shuffle key and id, the
+/// seed's start key, and whether the walk has wrapped to the start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShuffleImagePosition {
+    pub key: i64,
+    pub id: i64,
+    pub start_key: i64,
+    pub wrapped: bool,
+}
+
+/// One page of the shuffled Image feed and where to continue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShuffleImagePage {
+    pub images: Vec<CatalogueImage>,
+    pub next: Option<ShuffleImagePosition>,
+}
+
+/// Where a Collections page stopped: the keyset position
+/// `(season_year, season_term, id)` in newest-first order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollectionPosition {
+    pub season_year: i16,
+    pub season_term: SeasonTerm,
+    pub id: i64,
+}
+
+/// One page of Collections, newest Season first, and the position to continue
+/// after when there are more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionPage {
+    pub collections: Vec<CatalogueCollection>,
+    pub next: Option<CollectionPosition>,
+}
 
 /// Where a Designer page stopped: the keyset position `(normalise_name, id)`.
 ///
@@ -19,6 +165,14 @@ pub struct DesignerPosition {
     pub id: i64,
 }
 
+/// One page of surviving, visible Designers, in normalised name order, and
+/// the position to continue after when there are more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesignerPage {
+    pub designers: Vec<Designer>,
+    pub next: Option<DesignerPosition>,
+}
+
 /// Where a ranked Designer search stopped: the trigram distance, then the
 /// normalised name and id that break its ties.
 #[derive(Debug, Clone, PartialEq)]
@@ -26,14 +180,6 @@ pub struct DesignerSearchPosition {
     pub distance: f32,
     pub normalised_name: String,
     pub id: i64,
-}
-
-/// One page of surviving, visible Designers, in normalised name order, and
-/// the position to continue after when there are more.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DesignerPage {
-    pub designers: Vec<Designer>,
-    pub next: Option<DesignerPosition>,
 }
 
 /// One page of a ranked search, closest first, and where to continue.
@@ -48,7 +194,7 @@ pub struct DesignerSearchPage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesignerWithCollections {
     pub designer: Designer,
-    pub collections: Vec<Collection>,
+    pub collections: Vec<CatalogueCollection>,
 }
 
 impl Storage {
@@ -63,6 +209,23 @@ impl Storage {
         .fetch_one(&self.pool)
         .await
         .context("reading the Client of an API key")
+    }
+
+    /// The stored object a sha256 names, when some visible Image uses it.
+    /// `None` covers both an unknown object and one every Image using it hides.
+    pub async fn catalogue_rendition(&self, sha256: &[u8]) -> Result<Option<String>> {
+        sqlx::query_scalar!(
+            r#"
+            SELECT content_type::text AS "content_type!"
+              FROM stored_object
+             WHERE sha256 = $1::bytea::sha256_digest
+               AND stored_object_visible($1::bytea::sha256_digest)
+            "#,
+            sha256
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .context("reading a visible stored object")
     }
 
     /// Up to `limit` surviving, visible Designers after `after`, in normalised
@@ -243,12 +406,13 @@ impl Storage {
                    c.season_term AS "season_term!: SeasonTerm",
                    c.category AS "category!: Category",
                    c.gender AS "gender!: Gender",
-                   city.country::text AS "country",
-                   city.name::text AS "city_name"
+                   ct.id AS "city_id?",
+                   ct.name::text AS "city_name",
+                   ct.country::text AS "city_country"
               FROM collections ch
               JOIN collection c ON c.id = ch.id AND c.merged_into_id IS NULL
               LEFT JOIN collection_city cc ON cc.collection_id = c.id
-              LEFT JOIN city ON city.id = cc.city_id
+              LEFT JOIN city ct ON ct.id = cc.city_id
              WHERE collection_visible(c.id)
              ORDER BY c.season_year DESC, c.season_term DESC, c.id DESC
             "#,
@@ -258,28 +422,916 @@ impl Storage {
         .await
         .with_context(|| format!("reading Designer {}'s Collections", designer.id))?;
 
+        let designer = Designer {
+            id: designer.id,
+            name: designer.name,
+        };
         let collections = rows
             .into_iter()
-            .map(|row| Collection {
+            .map(|row| CatalogueCollection {
                 id: row.id,
+                designer: designer.clone(),
                 season: Season {
                     year: row.season_year,
                     term: row.season_term,
                 },
                 category: row.category,
                 gender: row.gender,
-                city: match (row.country, row.city_name) {
-                    (Some(country), Some(name)) => Some(City { country, name }),
-                    _ => None,
-                },
+                city: city(row.city_id, row.city_name, row.city_country),
             })
             .collect();
         Ok(Some(DesignerWithCollections {
-            designer: Designer {
-                id: designer.id,
-                name: designer.name,
-            },
+            designer,
             collections,
         }))
+    }
+
+    /// Up to `limit` surviving, visible Collections matching `filter`, newest
+    /// Season first (year, then term, then id, descending), after `after`.
+    /// When more follow, the page's `next` is where to resume.
+    pub async fn catalogue_collections(
+        &self,
+        filter: &CollectionFilter,
+        after: Option<&CollectionPosition>,
+        limit: i64,
+    ) -> Result<CollectionPage> {
+        let mut rows = sqlx::query!(
+            r#"
+            WITH RECURSIVE
+                designer_up (id, merged_into_id) AS (
+                    SELECT d.id, d.merged_into_id
+                      FROM designer d
+                     WHERE d.id = $1::bigint
+                    UNION ALL
+                    SELECT d.id, d.merged_into_id
+                      FROM designer d
+                      JOIN designer_up s ON d.id = s.merged_into_id
+                ),
+                designer_down (id) AS (
+                    SELECT id FROM designer_up WHERE merged_into_id IS NULL
+                    UNION ALL
+                    SELECT d.id
+                      FROM designer d
+                      JOIN designer_down s ON d.merged_into_id = s.id
+                ),
+                page (id, designer_id, season_year, season_term, category, gender) AS (
+                    SELECT c.id, c.designer_id, c.season_year, c.season_term,
+                           c.category, c.gender
+                      FROM collection c
+                     WHERE c.merged_into_id IS NULL
+                       AND NOT EXISTS (
+                           SELECT 1 FROM collection_hidden h
+                            WHERE h.collection_id = c.id
+                       )
+                       AND designer_visible(c.designer_id)
+                       AND ($1::bigint IS NULL
+                            OR c.designer_id IN (SELECT id FROM designer_down))
+                       AND ($2::smallint IS NULL OR c.season_year = $2)
+                       AND ($3::text IS NULL OR c.season_term = $3::text::season_term)
+                       AND ($4::text IS NULL OR c.category = $4::text::category)
+                       AND ($5::text IS NULL OR c.gender = $5::text::gender)
+                       AND ($6::integer IS NULL OR EXISTS (
+                               SELECT 1 FROM collection_city cc
+                                WHERE cc.collection_id = c.id
+                                  AND cc.city_id = $6
+                           ))
+                       AND ($7::smallint IS NULL
+                            OR (c.season_year, c.season_term, c.id)
+                               < ($7::smallint, $8::text::season_term, $9::bigint))
+                     ORDER BY c.season_year DESC, c.season_term DESC, c.id DESC
+                     LIMIT $10
+                ),
+                designer_chain (from_id, id, name, merged_into_id) AS (
+                    SELECT d.id, d.id, d.name::text, d.merged_into_id
+                      FROM designer d
+                      JOIN (SELECT DISTINCT designer_id FROM page) p
+                        ON p.designer_id = d.id
+                    UNION ALL
+                    SELECT ch.from_id, d.id, d.name::text, d.merged_into_id
+                      FROM designer d
+                      JOIN designer_chain ch ON d.id = ch.merged_into_id
+                )
+            SELECT p.id AS "id!",
+                   p.season_year::smallint AS "season_year!",
+                   p.season_term AS "season_term!: SeasonTerm",
+                   p.category AS "category!: Category",
+                   p.gender AS "gender!: Gender",
+                   ch.id AS "designer_id!",
+                   ch.name AS "designer_name!",
+                   ct.id AS "city_id?",
+                   ct.name::text AS "city_name",
+                   ct.country::text AS "city_country"
+              FROM page p
+              JOIN designer_chain ch
+                ON ch.from_id = p.designer_id AND ch.merged_into_id IS NULL
+              LEFT JOIN collection_city cc ON cc.collection_id = p.id
+              LEFT JOIN city ct ON ct.id = cc.city_id
+             ORDER BY p.season_year DESC, p.season_term DESC, p.id DESC
+            "#,
+            filter.designer,
+            filter.season_year,
+            filter.season_term.map(SeasonTerm::as_str),
+            filter.category.map(Category::as_str),
+            filter.gender.map(Gender::as_str),
+            filter.city,
+            after.map(|position| position.season_year),
+            after.map(|position| position.season_term.as_str()),
+            after.map(|position| position.id),
+            limit + 1
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("reading a page of the Collections")?;
+
+        let mut collections = Vec::with_capacity(rows.len().min(limit as usize));
+        let has_more = rows.len() as i64 > limit;
+        if has_more {
+            rows.truncate(limit as usize);
+        }
+        let next = if has_more {
+            rows.last().map(|row| CollectionPosition {
+                season_year: row.season_year,
+                season_term: row.season_term,
+                id: row.id,
+            })
+        } else {
+            None
+        };
+        for row in rows {
+            collections.push(CatalogueCollection {
+                id: row.id,
+                designer: Designer {
+                    id: row.designer_id,
+                    name: row.designer_name,
+                },
+                season: Season {
+                    year: row.season_year,
+                    term: row.season_term,
+                },
+                category: row.category,
+                gender: row.gender,
+                city: city(row.city_id, row.city_name, row.city_country),
+            });
+        }
+        Ok(CollectionPage { collections, next })
+    }
+
+    /// Every City, in name order, so a UI can offer the filter.
+    pub async fn catalogue_cities(&self) -> Result<Vec<CatalogueCity>> {
+        let rows = sqlx::query!(
+            r#"
+            SELECT id AS "id!",
+                   name::text AS "name!",
+                   country::text AS "country!"
+              FROM city
+             ORDER BY name, country, id
+            "#
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("reading the Cities")?;
+        Ok(rows
+            .into_iter()
+            .map(|row| CatalogueCity {
+                id: row.id,
+                name: row.name,
+                country: row.country,
+            })
+            .collect())
+    }
+
+    /// One Collection, its id resolved through the Merge chain, with its
+    /// visible Image Collections. `None` when the id names no visible
+    /// Collection, merging a Hidden one included.
+    pub async fn catalogue_collection(&self, id: i64) -> Result<Option<CatalogueCollectionDetail>> {
+        let survivor = sqlx::query_scalar!(
+            r#"
+            WITH RECURSIVE up (id, merged_into_id) AS (
+                SELECT c.id, c.merged_into_id
+                  FROM collection c
+                 WHERE c.id = $1
+                UNION ALL
+                SELECT c.id, c.merged_into_id
+                  FROM collection c
+                  JOIN up ON c.id = up.merged_into_id
+            )
+            SELECT up.id AS "id!"
+              FROM up
+             WHERE up.merged_into_id IS NULL AND collection_visible(up.id)
+            "#,
+            id
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .with_context(|| format!("resolving Collection {id} through its Merge chain"))?;
+        let Some(survivor) = survivor else {
+            return Ok(None);
+        };
+
+        let row = sqlx::query!(
+            r#"
+            WITH RECURSIVE designer_chain (from_id, id, name, merged_into_id) AS (
+                SELECT d.id, d.id, d.name::text, d.merged_into_id
+                  FROM designer d
+                 WHERE d.id = (SELECT c.designer_id FROM collection c WHERE c.id = $1)
+                UNION ALL
+                SELECT ch.from_id, d.id, d.name::text, d.merged_into_id
+                  FROM designer d
+                  JOIN designer_chain ch ON d.id = ch.merged_into_id
+            )
+            SELECT c.id AS "id!",
+                   c.season_year::smallint AS "season_year!",
+                   c.season_term AS "season_term!: SeasonTerm",
+                   c.category AS "category!: Category",
+                   c.gender AS "gender!: Gender",
+                   ch.id AS "designer_id!",
+                   ch.name AS "designer_name!",
+                   ct.id AS "city_id?",
+                   ct.name::text AS "city_name",
+                   ct.country::text AS "city_country"
+              FROM collection c
+              JOIN designer_chain ch
+                ON ch.from_id = c.designer_id AND ch.merged_into_id IS NULL
+              LEFT JOIN collection_city cc ON cc.collection_id = c.id
+              LEFT JOIN city ct ON ct.id = cc.city_id
+             WHERE c.id = $1
+            "#,
+            survivor
+        )
+        .fetch_one(&self.pool)
+        .await
+        .with_context(|| format!("reading Collection {survivor}"))?;
+
+        let image_collections = sqlx::query!(
+            r#"
+            WITH RECURSIVE chain (id) AS (
+                SELECT c.id
+                  FROM collection c
+                 WHERE c.id = $1
+                UNION ALL
+                SELECT c.id
+                  FROM collection c
+                  JOIN chain ON c.merged_into_id = chain.id
+            )
+            SELECT ic.id AS "id!",
+                   ic.kind AS "kind!: ImageCollectionKind"
+              FROM image_collection ic
+             WHERE ic.collection_id IN (SELECT id FROM chain)
+               AND image_collection_visible(ic.id)
+             ORDER BY ic.id
+            "#,
+            survivor
+        )
+        .fetch_all(&self.pool)
+        .await
+        .with_context(|| format!("reading Collection {survivor}'s Image Collections"))?;
+
+        Ok(Some(CatalogueCollectionDetail {
+            collection: CatalogueCollection {
+                id: row.id,
+                designer: Designer {
+                    id: row.designer_id,
+                    name: row.designer_name,
+                },
+                season: Season {
+                    year: row.season_year,
+                    term: row.season_term,
+                },
+                category: row.category,
+                gender: row.gender,
+                city: city(row.city_id, row.city_name, row.city_country),
+            },
+            image_collections: image_collections
+                .into_iter()
+                .map(|row| CollectionImageCollection {
+                    id: row.id,
+                    kind: row.kind,
+                })
+                .collect(),
+        }))
+    }
+
+    /// One page of a visible Image Collection's visible Images that have both
+    /// Renditions, in position order, after `after`. `None` when the Image
+    /// Collection is unknown or Hidden, so its list answers 404. An Image its
+    /// Source no longer lists is still returned.
+    pub async fn catalogue_image_collection_images(
+        &self,
+        image_collection: i64,
+        after: Option<&ImagePosition>,
+        limit: i64,
+    ) -> Result<Option<ImagePage>> {
+        let visible = sqlx::query_scalar!(
+            r#"SELECT image_collection_visible($1) AS "visible!""#,
+            image_collection
+        )
+        .fetch_one(&self.pool)
+        .await
+        .with_context(|| format!("reading Image Collection {image_collection}'s visibility"))?;
+        if !visible {
+            return Ok(None);
+        }
+
+        let mut rows = self
+            .catalogue_image_rows(Some(image_collection), None, after, limit + 1)
+            .await?;
+        let has_more = rows.len() as i64 > limit;
+        if has_more {
+            rows.truncate(limit as usize);
+        }
+        let next = if has_more {
+            rows.last().map(|row| ImagePosition {
+                position: row.position,
+                id: row.id,
+            })
+        } else {
+            None
+        };
+        Ok(Some(ImagePage {
+            images: rows.into_iter().map(image_from_row).collect(),
+            next,
+        }))
+    }
+
+    /// One visible Image with both Renditions. `None` when the id is unknown,
+    /// Hidden or short of a Rendition, so its detail answers 404.
+    pub async fn catalogue_image(&self, id: i64) -> Result<Option<CatalogueImage>> {
+        let mut rows = self
+            .catalogue_image_rows(None, Some(std::slice::from_ref(&id)), None, 1)
+            .await?;
+        Ok(rows.pop().map(image_from_row))
+    }
+
+    /// One page of the newest-first Image feed: the surviving Collections
+    /// newest Season first, then their Image Collections by id and their Images
+    /// by position, with `filter` and after `after`. The page walks the
+    /// Collection browse index and each Collection's Images, so it never sorts
+    /// the whole Image table.
+    pub async fn catalogue_images_newest(
+        &self,
+        filter: &ImageFeedFilter,
+        after: Option<&NewestImagePosition>,
+        limit: i64,
+    ) -> Result<NewestImagePage> {
+        let collection = filter.collection;
+        let mut rows = sqlx::query!(
+            r#"
+            WITH RECURSIVE
+                designer_up (id, merged_into_id) AS (
+                    SELECT d.id, d.merged_into_id
+                      FROM designer d
+                     WHERE d.id = $1::bigint
+                    UNION ALL
+                    SELECT d.id, d.merged_into_id
+                      FROM designer d
+                      JOIN designer_up s ON d.id = s.merged_into_id
+                ),
+                designer_down (id) AS (
+                    SELECT id FROM designer_up WHERE merged_into_id IS NULL
+                    UNION ALL
+                    SELECT d.id
+                      FROM designer d
+                      JOIN designer_down s ON d.merged_into_id = s.id
+                ),
+                collection_chain (from_id, id, merged_into_id) AS (
+                    SELECT c.id, c.id, c.merged_into_id
+                      FROM collection c
+                    UNION ALL
+                    SELECT ch.from_id, c.id, c.merged_into_id
+                      FROM collection c
+                      JOIN collection_chain ch ON c.id = ch.merged_into_id
+                ),
+                survivors (from_id, id) AS (
+                    SELECT from_id, id
+                      FROM collection_chain
+                     WHERE merged_into_id IS NULL
+                ),
+                page AS (
+                    -- The page is driven by the surviving Collections in
+                    -- collection_newest_idx order, and each Collection's Image
+                    -- Collections and Images are read through
+                    -- image_image_collection_position_idx, so no Sort ever
+                    -- covers the whole Image table.
+                    SELECT c.id AS collection_id,
+                           c.season_year::smallint AS season_year,
+                           c.season_term AS season_term,
+                           images.image_collection_id,
+                           images.position,
+                           images.id
+                      FROM collection c
+                      CROSS JOIN LATERAL (
+                          SELECT ic.id AS image_collection_id,
+                                 i.position::integer AS position,
+                                 i.id AS id
+                            FROM image_collection ic
+                            JOIN image i
+                              ON i.source_id = ic.source_id
+                             AND i.image_collection_ref = ic.ref
+                           WHERE ic.collection_id = ANY (ARRAY(
+                                     SELECT s.from_id
+                                       FROM survivors s
+                                      WHERE s.id = c.id
+                                 ))
+                             AND image_visible(i.id)
+                             AND EXISTS (
+                                 SELECT 1 FROM rendition r
+                                  WHERE r.image_id = i.id
+                                    AND r.kind = 'thumbnail'::rendition_kind
+                             )
+                             AND EXISTS (
+                                 SELECT 1 FROM rendition r
+                                  WHERE r.image_id = i.id
+                                    AND r.kind = 'full'::rendition_kind
+                             )
+                             AND ($7::text IS NULL
+                                  OR ic.kind = $7::text::image_collection_kind)
+                             AND ($8::smallint IS NULL
+                                  OR (c.season_year, c.season_term, c.id)
+                                     < ($8::smallint, $9::text::season_term, $10::bigint)
+                                  OR (ic.id, i.position, i.id)
+                                     > ($11::bigint, $12::integer, $13::bigint))
+                           ORDER BY ic.id, i.position, i.id
+                           LIMIT $14
+                      ) images
+                     WHERE c.merged_into_id IS NULL
+                       AND ($1::bigint IS NULL
+                            OR c.designer_id IN (SELECT id FROM designer_down))
+                       AND ($2::smallint IS NULL OR c.season_year = $2)
+                       AND ($3::text IS NULL OR c.season_term = $3::text::season_term)
+                       AND ($4::text IS NULL OR c.category = $4::text::category)
+                       AND ($5::text IS NULL OR c.gender = $5::text::gender)
+                       AND ($6::integer IS NULL OR EXISTS (
+                               SELECT 1 FROM collection_city cc
+                                WHERE cc.collection_id = c.id
+                                  AND cc.city_id = $6
+                           ))
+                       AND ($8::smallint IS NULL
+                            OR (c.season_year, c.season_term, c.id)
+                               <= ($8::smallint, $9::text::season_term, $10::bigint))
+                     ORDER BY c.season_year DESC, c.season_term DESC, c.id DESC
+                     LIMIT $14
+                )
+            SELECT id AS "id!",
+                   position AS "position!",
+                   image_collection_id AS "image_collection_id!",
+                   collection_id AS "collection_id!",
+                   season_year AS "season_year!",
+                   season_term AS "season_term!: SeasonTerm"
+              FROM page
+             ORDER BY season_year DESC, season_term DESC, collection_id DESC,
+                      image_collection_id, position, id
+            "#,
+            collection.designer,
+            collection.season_year,
+            collection.season_term.map(SeasonTerm::as_str),
+            collection.category.map(Category::as_str),
+            collection.gender.map(Gender::as_str),
+            collection.city,
+            filter.kind.map(ImageCollectionKind::as_str),
+            after.map(|position| position.season_year),
+            after.map(|position| position.season_term.as_str()),
+            after.map(|position| position.collection_id),
+            after.map(|position| position.image_collection_id),
+            after.map(|position| position.position),
+            after.map(|position| position.id),
+            limit + 1
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("reading a page of the newest Image feed")?;
+
+        let has_more = rows.len() as i64 > limit;
+        if has_more {
+            rows.truncate(limit as usize);
+        }
+        let next = if has_more {
+            rows.last().map(|row| NewestImagePosition {
+                season_year: row.season_year,
+                season_term: row.season_term,
+                collection_id: row.collection_id,
+                image_collection_id: row.image_collection_id,
+                position: row.position,
+                id: row.id,
+            })
+        } else {
+            None
+        };
+        let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+        Ok(NewestImagePage {
+            images: self.catalogue_images_by_ids(&ids).await?,
+            next,
+        })
+    }
+
+    /// One page of the shuffled Image feed: 0014's fixed order from the seed's
+    /// start key, wrapping once, with `filter` and after `after`.
+    pub async fn catalogue_images_shuffled(
+        &self,
+        filter: &ImageFeedFilter,
+        seed: i64,
+        after: Option<&ShuffleImagePosition>,
+        limit: i64,
+    ) -> Result<ShuffleImagePage> {
+        let start_key = match after {
+            Some(position) => position.start_key,
+            None => {
+                sqlx::query_scalar!(r#"SELECT image_shuffle_key($1::bigint) AS "start!""#, seed)
+                    .fetch_one(&self.pool)
+                    .await
+                    .context("reading the shuffle start key")?
+            }
+        };
+        // Where the page resumes: the previous page's cursor, or the seed's
+        // start key at the bottom of the walk. `wrapped` says whether the
+        // cursor is in the region below the start key, which the walk reaches
+        // after one wrap of the fixed order.
+        let (mut cursor_key, mut cursor_id, wrapped) = match after {
+            Some(position) => (position.key, position.id, position.wrapped),
+            None => (start_key, i64::MIN, false),
+        };
+
+        let mut rows: Vec<(i64, i64)> = Vec::new();
+        let mut next = None;
+        if !wrapped {
+            // The region from the cursor up to the top of the fixed order.
+            let above = self
+                .shuffle_rows(filter, Some((cursor_key, cursor_id)), None, limit + 1)
+                .await?;
+            if above.len() as i64 > limit {
+                // The region above the start key fills the page, so the next
+                // page carries on from the last row returned.
+                rows = above;
+                rows.truncate(limit as usize);
+                next = rows.last().map(|&(key, id)| ShuffleImagePosition {
+                    key,
+                    id,
+                    start_key,
+                    wrapped: false,
+                });
+            } else {
+                // The region above the start key ends on this page; the walk
+                // continues at the bottom of the order, below the start key.
+                rows = above;
+                cursor_key = i64::MIN;
+                cursor_id = i64::MIN;
+            }
+        }
+
+        if next.is_none() {
+            // The wrapped region: from the cursor up to just below the start
+            // key. A fetch short of what was asked for exhausts the walk.
+            let full_page_at_boundary = rows.len() as i64 == limit;
+            let remaining = limit + 1 - rows.len() as i64;
+            let rest = self
+                .shuffle_rows(
+                    filter,
+                    Some((cursor_key, cursor_id)),
+                    Some((start_key, i64::MIN)),
+                    remaining,
+                )
+                .await?;
+            if rest.len() as i64 == remaining {
+                rows.extend(rest);
+                rows.truncate(limit as usize);
+                next = Some(if full_page_at_boundary {
+                    // The page ends where the walk wraps, so the next page
+                    // starts at the first row of the wrapped region.
+                    ShuffleImagePosition {
+                        key: i64::MIN,
+                        id: i64::MIN,
+                        start_key,
+                        wrapped: true,
+                    }
+                } else {
+                    let &(key, id) = rows.last().expect("a full page");
+                    ShuffleImagePosition {
+                        key,
+                        id,
+                        start_key,
+                        wrapped: true,
+                    }
+                });
+            } else {
+                rows.extend(rest);
+            }
+        }
+        let ids: Vec<i64> = rows.iter().map(|(_, id)| *id).collect();
+        Ok(ShuffleImagePage {
+            images: self.catalogue_images_by_ids(&ids).await?,
+            next,
+        })
+    }
+
+    /// One page of the shuffled walk: `(key, id)` pairs in the fixed order,
+    /// after `after` and before `before`, both keyset bounds being `(key, id)`.
+    async fn shuffle_rows(
+        &self,
+        filter: &ImageFeedFilter,
+        after: Option<(i64, i64)>,
+        before: Option<(i64, i64)>,
+        limit: i64,
+    ) -> Result<Vec<(i64, i64)>> {
+        let collection = filter.collection;
+        let rows = sqlx::query!(
+            r#"
+            WITH RECURSIVE
+                designer_up (id, merged_into_id) AS (
+                    SELECT d.id, d.merged_into_id
+                      FROM designer d
+                     WHERE d.id = $1::bigint
+                    UNION ALL
+                    SELECT d.id, d.merged_into_id
+                      FROM designer d
+                      JOIN designer_up s ON d.id = s.merged_into_id
+                ),
+                designer_down (id) AS (
+                    SELECT id FROM designer_up WHERE merged_into_id IS NULL
+                    UNION ALL
+                    SELECT d.id
+                      FROM designer d
+                      JOIN designer_down s ON d.merged_into_id = s.id
+                ),
+                collection_chain (from_id, id, merged_into_id) AS (
+                    SELECT c.id, c.id, c.merged_into_id
+                      FROM collection c
+                    UNION ALL
+                    SELECT ch.from_id, c.id, c.merged_into_id
+                      FROM collection c
+                      JOIN collection_chain ch ON c.id = ch.merged_into_id
+                ),
+                survivors (from_id, id) AS (
+                    SELECT from_id, id
+                      FROM collection_chain
+                     WHERE merged_into_id IS NULL
+                )
+            SELECT i.id AS "id!",
+                   image_shuffle_key(i.id) AS "key!"
+              FROM image i
+              JOIN image_collection ic
+                ON ic.source_id = i.source_id
+               AND ic.ref = i.image_collection_ref
+              JOIN survivors s ON s.from_id = ic.collection_id
+              JOIN collection c ON c.id = s.id
+             WHERE image_visible(i.id)
+               AND EXISTS (
+                   SELECT 1 FROM rendition r
+                    WHERE r.image_id = i.id
+                      AND r.kind = 'thumbnail'::rendition_kind
+               )
+               AND EXISTS (
+                   SELECT 1 FROM rendition r
+                    WHERE r.image_id = i.id
+                      AND r.kind = 'full'::rendition_kind
+               )
+               AND ($1::bigint IS NULL
+                    OR c.designer_id IN (SELECT id FROM designer_down))
+               AND ($2::smallint IS NULL OR c.season_year = $2)
+               AND ($3::text IS NULL OR c.season_term = $3::text::season_term)
+               AND ($4::text IS NULL OR c.category = $4::text::category)
+               AND ($5::text IS NULL OR c.gender = $5::text::gender)
+               AND ($6::integer IS NULL OR EXISTS (
+                       SELECT 1 FROM collection_city cc
+                        WHERE cc.collection_id = c.id
+                          AND cc.city_id = $6
+                   ))
+               AND ($7::text IS NULL OR ic.kind = $7::text::image_collection_kind)
+               AND ($8::bigint IS NULL
+                    OR (image_shuffle_key(i.id), i.id)
+                       > ($8::bigint, $9::bigint))
+               AND ($10::bigint IS NULL
+                    OR (image_shuffle_key(i.id), i.id)
+                       < ($10::bigint, $11::bigint))
+             ORDER BY image_shuffle_key(i.id), i.id
+             LIMIT $12
+            "#,
+            collection.designer,
+            collection.season_year,
+            collection.season_term.map(SeasonTerm::as_str),
+            collection.category.map(Category::as_str),
+            collection.gender.map(Gender::as_str),
+            collection.city,
+            filter.kind.map(ImageCollectionKind::as_str),
+            after.map(|(key, _)| key),
+            after.map(|(_, id)| id),
+            before.map(|(key, _)| key),
+            before.map(|(_, id)| id),
+            limit
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("reading a page of the shuffled Image feed")?;
+        Ok(rows.into_iter().map(|row| (row.key, row.id)).collect())
+    }
+
+    async fn catalogue_images_by_ids(&self, ids: &[i64]) -> Result<Vec<CatalogueImage>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut images: HashMap<i64, CatalogueImage> = self
+            .catalogue_images(ids)
+            .await?
+            .into_iter()
+            .map(|image| (image.id, image))
+            .collect();
+        Ok(ids.iter().filter_map(|id| images.remove(id)).collect())
+    }
+
+    /// Up to 100 visible Images by id, each with both Renditions. An id that
+    /// is unknown, Hidden or short of a Rendition is simply absent.
+    pub async fn catalogue_images(&self, ids: &[i64]) -> Result<Vec<CatalogueImage>> {
+        let rows = self
+            .catalogue_image_rows(None, Some(ids), None, ids.len() as i64)
+            .await?;
+        Ok(rows.into_iter().map(image_from_row).collect())
+    }
+
+    /// The Image rows both reads share: the Image Collection filter selects a
+    /// list, the Image filter one or more Images, and `after` pages a list.
+    /// The Image rows both reads share: the Image Collection filter selects a
+    /// list, the Image filter one or more Images, and `after` pages a list.
+    async fn catalogue_image_rows(
+        &self,
+        image_collection: Option<i64>,
+        images: Option<&[i64]>,
+        after: Option<&ImagePosition>,
+        limit: i64,
+    ) -> Result<Vec<ImageRow>> {
+        sqlx::query_as!(
+            ImageRow,
+            r#"
+            WITH RECURSIVE page (
+                id, position, image_collection_id, image_collection_kind,
+                collection_id,
+                thumbnail_sha256, thumbnail_width, thumbnail_height,
+                thumbnail_byte_size, thumbnail_content_type,
+                full_sha256, full_width, full_height,
+                full_byte_size, full_content_type
+            ) AS (
+                SELECT i.id, i.position::integer, ic.id, ic.kind, ic.collection_id,
+                       rt.sha256, st.width::integer, st.height::integer,
+                       st.byte_size::bigint, st.content_type::text,
+                       rf.sha256, sf.width::integer, sf.height::integer,
+                       sf.byte_size::bigint, sf.content_type::text
+                  FROM image_collection ic
+                  JOIN image i
+                    ON i.source_id = ic.source_id
+                   AND i.image_collection_ref = ic.ref
+                  JOIN rendition rt
+                    ON rt.image_id = i.id AND rt.kind = 'thumbnail'::rendition_kind
+                  JOIN stored_object st ON st.sha256 = rt.sha256
+                  JOIN rendition rf
+                    ON rf.image_id = i.id AND rf.kind = 'full'::rendition_kind
+                  JOIN stored_object sf ON sf.sha256 = rf.sha256
+                 WHERE ($1::bigint IS NULL OR ic.id = $1::bigint)
+                   AND ($5::bigint[] IS NULL OR i.id = ANY($5))
+                   AND image_visible(i.id)
+                   AND ($2::integer IS NULL
+                        OR (i.position, i.id) > ($2::integer, $3::bigint))
+                 ORDER BY i.position, i.id
+                 LIMIT $4
+            ),
+            collection_chain (from_id, id, merged_into_id) AS (
+                SELECT c.id, c.id, c.merged_into_id
+                  FROM collection c
+                 WHERE c.id IN (SELECT collection_id FROM page)
+                UNION ALL
+                SELECT ch.from_id, c.id, c.merged_into_id
+                  FROM collection c
+                  JOIN collection_chain ch ON c.id = ch.merged_into_id
+            ),
+            survivors (from_id, collection_id) AS (
+                SELECT from_id, id
+                  FROM collection_chain
+                 WHERE merged_into_id IS NULL
+            ),
+            designer_chain (from_id, id, name, merged_into_id) AS (
+                SELECT s.from_id, d.id, d.name::text, d.merged_into_id
+                  FROM survivors s
+                  JOIN collection c ON c.id = s.collection_id
+                  JOIN designer d ON d.id = c.designer_id
+                UNION ALL
+                SELECT ch.from_id, d.id, d.name::text, d.merged_into_id
+                  FROM designer d
+                  JOIN designer_chain ch ON d.id = ch.merged_into_id
+            )
+            SELECT p.id AS "id!",
+                   p.position AS "position!",
+                   p.image_collection_id AS "image_collection_id!",
+                   p.image_collection_kind AS "image_collection_kind!: ImageCollectionKind",
+                   c.id AS "collection_id!",
+                   dch.id AS "designer_id!",
+                   dch.name AS "designer_name!",
+                   c.season_year::smallint AS "season_year!",
+                   c.season_term AS "season_term!: SeasonTerm",
+                   c.category AS "category!: Category",
+                   c.gender AS "gender!: Gender",
+                   ct.id AS "city_id?",
+                   ct.name::text AS "city_name",
+                   ct.country::text AS "city_country",
+                   p.thumbnail_sha256 AS "thumbnail_sha256!",
+                   p.thumbnail_width AS "thumbnail_width!",
+                   p.thumbnail_height AS "thumbnail_height!",
+                   p.thumbnail_byte_size AS "thumbnail_byte_size!",
+                   p.thumbnail_content_type AS "thumbnail_content_type!",
+                   p.full_sha256 AS "full_sha256!",
+                   p.full_width AS "full_width!",
+                   p.full_height AS "full_height!",
+                   p.full_byte_size AS "full_byte_size!",
+                   p.full_content_type AS "full_content_type!"
+              FROM page p
+              JOIN survivors s ON s.from_id = p.collection_id
+              JOIN collection c ON c.id = s.collection_id
+              JOIN designer_chain dch
+                ON dch.from_id = s.from_id AND dch.merged_into_id IS NULL
+              LEFT JOIN collection_city cc ON cc.collection_id = c.id
+              LEFT JOIN city ct ON ct.id = cc.city_id
+             ORDER BY p.position, p.id
+            "#,
+            image_collection,
+            after.map(|position| position.position),
+            after.map(|position| position.id),
+            limit,
+            images
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("reading a page of Images")
+    }
+}
+
+/// One Image row with its Collection, resolved through both Merge chains,
+/// and both Renditions.
+#[derive(Debug, sqlx::FromRow)]
+struct ImageRow {
+    id: i64,
+    position: i32,
+    image_collection_id: i64,
+    image_collection_kind: ImageCollectionKind,
+    collection_id: i64,
+    designer_id: i64,
+    designer_name: String,
+    season_year: i16,
+    season_term: SeasonTerm,
+    category: Category,
+    gender: Gender,
+    city_id: Option<i32>,
+    city_name: Option<String>,
+    city_country: Option<String>,
+    thumbnail_sha256: Vec<u8>,
+    thumbnail_width: i32,
+    thumbnail_height: i32,
+    thumbnail_byte_size: i64,
+    thumbnail_content_type: String,
+    full_sha256: Vec<u8>,
+    full_width: i32,
+    full_height: i32,
+    full_byte_size: i64,
+    full_content_type: String,
+}
+
+fn image_from_row(row: ImageRow) -> CatalogueImage {
+    CatalogueImage {
+        id: row.id,
+        position: row.position,
+        image_collection: CollectionImageCollection {
+            id: row.image_collection_id,
+            kind: row.image_collection_kind,
+        },
+        collection: CatalogueCollection {
+            id: row.collection_id,
+            designer: Designer {
+                id: row.designer_id,
+                name: row.designer_name,
+            },
+            season: Season {
+                year: row.season_year,
+                term: row.season_term,
+            },
+            category: row.category,
+            gender: row.gender,
+            city: city(row.city_id, row.city_name, row.city_country),
+        },
+        thumbnail: CatalogueRendition {
+            sha256: row.thumbnail_sha256,
+            width: row.thumbnail_width,
+            height: row.thumbnail_height,
+            byte_size: row.thumbnail_byte_size,
+            content_type: row.thumbnail_content_type,
+        },
+        full: CatalogueRendition {
+            sha256: row.full_sha256,
+            width: row.full_width,
+            height: row.full_height,
+            byte_size: row.full_byte_size,
+            content_type: row.full_content_type,
+        },
+    }
+}
+
+/// A City row's three columns as one value, or `None` when there is no city.
+fn city(id: Option<i32>, name: Option<String>, country: Option<String>) -> Option<CatalogueCity> {
+    match (id, name, country) {
+        (Some(id), Some(name), Some(country)) => Some(CatalogueCity { id, name, country }),
+        _ => None,
     }
 }

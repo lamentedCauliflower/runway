@@ -18,32 +18,51 @@ use crate::auth;
 use crate::openapi;
 use crate::routes;
 
+/// The Catalogue API's state; nothing in it is for the Console.
 #[derive(Clone)]
-pub struct AppState {
+pub struct CatalogueState {
     pub storage: Storage,
     pub openapi: Arc<OpenApi>,
-    pub admin_openapi: Arc<OpenApi>,
+    /// `RUNWAY_API_PUBLIC_URL`, the base of Rendition URLs.
+    pub public_url: Arc<str>,
+}
+
+/// The Admin Console's state; nothing in it is for the Catalogue API.
+#[derive(Clone)]
+pub struct AdminState {
+    pub storage: Storage,
+    pub openapi: Arc<OpenApi>,
     pub session_lifetime: Duration,
 }
 
 /// The whole Catalogue API. `/v1` endpoints other than the document, its docs
 /// page and Rendition bytes pass through the API key check; CORS wraps both, so
 /// a preflight is answered before the check and never needs a key.
-pub fn router(storage: Storage, openapi: OpenApi, cors: CorsLayer) -> Router {
-    let state = AppState {
+pub fn router(storage: Storage, openapi: OpenApi, cors: CorsLayer, public_url: String) -> Router {
+    let state = CatalogueState {
         storage,
         openapi: Arc::new(openapi),
-        admin_openapi: Arc::new(Default::default()),
-        session_lifetime: Duration::ZERO,
+        public_url: public_url.into(),
     };
     let protected = Router::new()
         .route("/v1/designers", get(routes::designers))
         .route("/v1/designers/{id}", get(routes::designer))
+        .route("/v1/collections", get(routes::collections))
+        .route("/v1/collections/{id}", get(routes::collection))
+        .route(
+            "/v1/image-collections/{id}/images",
+            get(routes::image_collection_images),
+        )
+        .route("/v1/images", get(routes::images))
+        .route("/v1/images/batch", get(routes::images_batch))
+        .route("/v1/images/{id}", get(routes::image))
+        .route("/v1/cities", get(routes::cities))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_api_key,
         ));
     let public = Router::new()
+        .route("/v1/renditions/{sha256}", get(routes::rendition))
         .route("/v1/openapi.json", get(document))
         .route("/v1/docs", get(docs));
     protected.merge(public).layer(cors).with_state(state)
@@ -53,10 +72,9 @@ pub fn router(storage: Storage, openapi: OpenApi, cors: CorsLayer) -> Router {
 /// every other request goes through the session and, when it changes state
 /// with the cookie, the CSRF token.
 pub fn admin_router(storage: Storage, openapi: OpenApi, session_lifetime: Duration) -> Router {
-    let state = AppState {
+    let state = AdminState {
         storage,
-        openapi: Arc::new(Default::default()),
-        admin_openapi: Arc::new(openapi),
+        openapi: Arc::new(openapi),
         session_lifetime,
     };
     let protected = Router::new()
@@ -83,12 +101,12 @@ pub fn admin_router(storage: Storage, openapi: OpenApi, session_lifetime: Durati
     protected.merge(public).with_state(state)
 }
 
-async fn document(State(state): State<AppState>) -> Json<OpenApi> {
+async fn document(State(state): State<CatalogueState>) -> Json<OpenApi> {
     Json(state.openapi.as_ref().clone())
 }
 
-async fn admin_document(State(state): State<AppState>) -> Json<OpenApi> {
-    Json(state.admin_openapi.as_ref().clone())
+async fn admin_document(State(state): State<AdminState>) -> Json<OpenApi> {
+    Json(state.openapi.as_ref().clone())
 }
 
 async fn docs() -> Html<&'static str> {

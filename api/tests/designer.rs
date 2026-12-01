@@ -5,8 +5,8 @@
 mod harness;
 
 use harness::{
-    Api, designer_search_page, error_code, fresh_env, hide_collection, hide_designer, seed_client,
-    seed_collection, seed_designer, seed_hidden_designer, seed_merged_designer,
+    Api, designer_search_page, error_code, fresh_env, hide_collection, hide_designer, seed_city,
+    seed_client, seed_collection, seed_designer, seed_hidden_designer, seed_merged_designer,
 };
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -86,6 +86,7 @@ async fn a_designer_comes_with_its_visible_collections_newest_season_first() {
     let env = fresh_env().await;
     seed_client(&env, "browser", KEY).await;
     let chanel = seed_designer(&env, "Chanel").await;
+    let paris = seed_city(&env, "France", "Paris").await;
     let fall = seed_collection(
         &env,
         chanel,
@@ -93,7 +94,7 @@ async fn a_designer_comes_with_its_visible_collections_newest_season_first() {
         "fall_winter",
         "ready_to_wear",
         "women",
-        Some(("France", "Paris")),
+        Some(paris),
     )
     .await;
     let spring = seed_collection(
@@ -141,13 +142,15 @@ async fn a_designer_comes_with_its_visible_collections_newest_season_first() {
             "collections": [
                 {
                     "id": fall,
+                    "designer": {"id": chanel, "name": "Chanel"},
                     "season": {"year": 2024, "term": "fall_winter"},
                     "category": "ready_to_wear",
                     "gender": "women",
-                    "city": {"country": "France", "name": "Paris"},
+                    "city": {"id": paris, "name": "Paris", "country": "France"},
                 },
                 {
                     "id": spring,
+                    "designer": {"id": chanel, "name": "Chanel"},
                     "season": {"year": 2024, "term": "spring_summer"},
                     "category": "ready_to_wear",
                     "gender": "women",
@@ -155,6 +158,7 @@ async fn a_designer_comes_with_its_visible_collections_newest_season_first() {
                 },
                 {
                     "id": merged_collection,
+                    "designer": {"id": chanel, "name": "Chanel"},
                     "season": {"year": 2022, "term": "prefall"},
                     "category": "ready_to_wear",
                     "gender": "women",
@@ -162,6 +166,7 @@ async fn a_designer_comes_with_its_visible_collections_newest_season_first() {
                 },
                 {
                     "id": older,
+                    "designer": {"id": chanel, "name": "Chanel"},
                     "season": {"year": 1999, "term": "cruise"},
                     "category": "haute_couture",
                     "gender": "men",

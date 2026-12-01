@@ -25,7 +25,7 @@ use hmac::{Hmac, Mac};
 use runway_storage::Storage;
 use sha2::{Digest, Sha256};
 
-use crate::app::AppState;
+use crate::app::AdminState;
 use crate::error::ApiError;
 
 /// The session cookie's name.
@@ -225,7 +225,7 @@ fn unauthenticated(request: &Request) -> Response {
 /// The middleware over everything but sign-in: a cookie or bearer session, or
 /// a redirect to sign-in for a page and 401 for the JSON API.
 pub async fn require_session(
-    State(state): State<AppState>,
+    State(state): State<AdminState>,
     mut request: Request,
     next: Next,
 ) -> Response {
