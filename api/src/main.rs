@@ -26,7 +26,7 @@ mod routes;
 mod settings;
 mod shutdown;
 mod templates;
-
+mod workers;
 use settings::Settings;
 
 /// How long between attempts while Postgres or S3 is not ready.
@@ -117,6 +117,7 @@ async fn run() -> Result<()> {
         storage,
         admin_openapi::document(),
         settings.session_lifetime,
+        settings.worker_down_after,
     );
     let mut api_stop = shutdown.clone();
     let mut admin_stop = shutdown.clone();
