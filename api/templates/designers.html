@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+
+{% block content %}
+<p><a href="/">Admin home</a></p>
+<h1>Designers</h1>
+<form method="get" action="/designers">
+  <label for="q">Search by name</label>
+  <input id="q" name="q" value="{{ query }}">
+  <button type="submit">Search</button>
+</form>
+{% if designers.is_empty() %}
+<p>No Designers found.</p>
+{% else %}
+<ul>
+{% for designer in designers %}
+  <li>
+    <a href="/designers/{{ designer.id }}">{{ designer.name }}</a>
+    {% if designer.merged_into.is_some() %}
+      <span class="merged">merged into Designer {{ designer.merged_into.as_ref().unwrap() }}</span>
+    {% endif %}
+    {% if designer.hidden.hidden %}
+      <span class="hidden">Hidden by {{ designer.hidden.hidden_by }}{% if !designer.hidden.reason.is_empty() %} — reason: {{ designer.hidden.reason }}{% endif %}</span>
+    {% endif %}
+  </li>
+{% endfor %}
+</ul>
+{% endif %}
+{% if !next_url.is_empty() %}
+<p><a href="{{ next_url }}">Next page</a></p>
+{% endif %}
+{% endblock %}

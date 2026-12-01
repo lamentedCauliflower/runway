@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT content_type::text AS \"content_type!\"\n              FROM stored_object\n             WHERE sha256 = $1::bytea::sha256_digest\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "content_type!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "382d001ca64a84a2d4e55ea5cc3e1c0e90b011b1bf5367d76c20e7ad7125c8cc"
+}

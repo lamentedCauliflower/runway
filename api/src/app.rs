@@ -13,6 +13,7 @@ use tower_http::cors::CorsLayer;
 use utoipa::openapi::OpenApi;
 
 use crate::admin;
+use crate::admin_catalogue;
 use crate::admin_routes;
 use crate::auth;
 use crate::openapi;
@@ -88,6 +89,26 @@ pub fn admin_router(
     };
     let protected = Router::new()
         .route("/", get(admin_routes::home))
+        .route("/designers", get(admin_catalogue::designers))
+        .route("/designers/{id}", get(admin_catalogue::designer))
+        .route("/collections/{id}", get(admin_catalogue::collection))
+        .route(
+            "/image-collections/{id}",
+            get(admin_catalogue::image_collection),
+        )
+        .route("/images/{id}", get(admin_catalogue::image))
+        .route("/renditions/{sha256}", get(admin_catalogue::rendition))
+        .route("/api/designers", get(admin_catalogue::designers_json))
+        .route("/api/designers/{id}", get(admin_catalogue::designer_json))
+        .route(
+            "/api/collections/{id}",
+            get(admin_catalogue::collection_json),
+        )
+        .route(
+            "/api/image-collections/{id}",
+            get(admin_catalogue::image_collection_json),
+        )
+        .route("/api/images/{id}", get(admin_catalogue::image_json))
         .route("/workers", get(workers::partial))
         .route("/api/workers", get(workers::json))
         .route("/sign-out", post(admin_routes::sign_out))

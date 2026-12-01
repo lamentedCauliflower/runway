@@ -3,6 +3,11 @@
 use utoipa::OpenApi;
 use utoipa::openapi::OpenApi as Document;
 
+use crate::admin_catalogue::{
+    CityItem, CollectionDetail, CollectionItem, DesignerDetail, DesignerItem, DesignerList,
+    HideState, ImageCollectionDetail, ImageCollectionItem, ImageDetail, ImageItem, RenditionItem,
+    SourceLinkItem,
+};
 use crate::admin_routes::{SessionInfo, SessionToken, SignInRequest};
 use crate::error::{ErrorBody, ErrorDetail};
 use crate::workers::{
@@ -14,12 +19,17 @@ use crate::workers::{
     info(
         title = "runway Admin API",
         version = "0.1.0",
-        description = "The Admin Console's actions as JSON, for scripts. Sign in with POST /api/sessions and send its token as a bearer."
+        description = "The Admin Console's actions and catalogue reads as JSON, for scripts. Sign in with POST /api/sessions and send its token as a bearer."
     ),
     paths(
         crate::admin_routes::post_session,
         crate::admin_routes::get_session,
         crate::admin_routes::delete_session,
+        crate::admin_catalogue::designers_json,
+        crate::admin_catalogue::designer_json,
+        crate::admin_catalogue::collection_json,
+        crate::admin_catalogue::image_collection_json,
+        crate::admin_catalogue::image_json,
         crate::workers::json,
     ),
     components(schemas(
@@ -28,6 +38,19 @@ use crate::workers::{
         SessionInfo,
         ErrorBody,
         ErrorDetail,
+        HideState,
+        DesignerItem,
+        DesignerList,
+        SourceLinkItem,
+        CityItem,
+        CollectionItem,
+        DesignerDetail,
+        ImageCollectionItem,
+        CollectionDetail,
+        RenditionItem,
+        ImageItem,
+        ImageCollectionDetail,
+        ImageDetail,
         Dashboard,
         WorkerView,
         HeartbeatQueues,

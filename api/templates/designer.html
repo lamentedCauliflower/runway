@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+
+{% block content %}
+<p><a href="/designers">Designers</a></p>
+<h1>{{ designer.name }}</h1>
+{% if designer.merged_into.is_some() %}
+<p class="merged">Merged into <a href="/designers/{{ designer.merged_into.as_ref().unwrap() }}">Designer {{ designer.merged_into.as_ref().unwrap() }}</a>.</p>
+{% endif %}
+{% if designer.hidden.hidden %}
+<p class="hidden">Hidden by {{ designer.hidden.hidden_by }}{% if !designer.hidden.reason.is_empty() %} — reason: {{ designer.hidden.reason }}{% endif %}</p>
+{% endif %}
+<h2>Source Links</h2>
+{% if source_links.is_empty() %}
+<p>No Source Links.</p>
+{% else %}
+<ul>
+{% for link in source_links %}
+  <li>{{ link.source }}: {{ link.name }}</li>
+{% endfor %}
+</ul>
+{% endif %}
+<h2>Collections</h2>
+{% if collections.is_empty() %}
+<p>No Collections.</p>
+{% else %}
+<ul>
+{% for collection in collections %}
+  <li>
+    <a href="/collections/{{ collection.id }}">{{ collection.season }}, {{ collection.category }}, {{ collection.gender }}</a>
+    {% if collection.merged_into.is_some() %}
+      <span class="merged">merged into Collection {{ collection.merged_into.as_ref().unwrap() }}</span>
+    {% endif %}
+    {% if collection.hidden.hidden %}
+      <span class="hidden">Hidden by {{ collection.hidden.hidden_by }}{% if !collection.hidden.reason.is_empty() %} — reason: {{ collection.hidden.reason }}{% endif %}</span>
+    {% endif %}
+  </li>
+{% endfor %}
+</ul>
+{% endif %}
+{% if !next_url.is_empty() %}
+<p><a href="{{ next_url }}">Next page</a></p>
+{% endif %}
+{% endblock %}

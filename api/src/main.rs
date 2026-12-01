@@ -15,6 +15,7 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing_subscriber::EnvFilter;
 
 mod admin;
+mod admin_catalogue;
 mod admin_openapi;
 mod admin_routes;
 mod app;

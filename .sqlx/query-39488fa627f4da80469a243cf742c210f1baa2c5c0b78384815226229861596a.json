@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH RECURSIVE chain (id, merged_into_id) AS (\n                SELECT d.id, d.merged_into_id\n                  FROM designer d\n                 WHERE d.id = $1\n                UNION\n                SELECT d.id, d.merged_into_id\n                  FROM designer d\n                  JOIN chain ON d.id = chain.merged_into_id\n            )\n            SELECT a.login::text AS \"hidden_by!\",\n                   r.reason::text AS \"reason\"\n              FROM chain\n              JOIN designer_hidden h ON h.designer_id = chain.id\n              JOIN admin a ON a.id = h.hidden_by\n              LEFT JOIN designer_hidden_reason r ON r.designer_id = h.designer_id\n             LIMIT 1\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "hidden_by!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "39488fa627f4da80469a243cf742c210f1baa2c5c0b78384815226229861596a"
+}

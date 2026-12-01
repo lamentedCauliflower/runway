@@ -29,3 +29,57 @@ pub struct SignInTemplate<'a> {
 
 /// htmx 2.0.11, vendored so the Console needs no CDN and no Node build.
 pub const HTMX: &str = include_str!("../static/htmx.min.js");
+
+use crate::admin_catalogue::{
+    CollectionItem, DesignerItem, ImageCollectionItem, ImageItem, SourceLinkItem,
+};
+
+/// The Designers list, with its search box.
+#[derive(Template)]
+#[template(path = "designers.html")]
+pub struct DesignersTemplate<'a> {
+    pub csrf_token: &'a str,
+    pub query: &'a str,
+    pub designers: &'a [DesignerItem],
+    pub next_url: &'a str,
+}
+
+/// One Designer's page.
+#[derive(Template)]
+#[template(path = "designer.html")]
+pub struct DesignerTemplate<'a> {
+    pub csrf_token: &'a str,
+    pub designer: &'a DesignerItem,
+    pub source_links: &'a [SourceLinkItem],
+    pub collections: &'a [CollectionItem],
+    pub next_url: &'a str,
+}
+
+/// One Collection's page.
+#[derive(Template)]
+#[template(path = "collection.html")]
+pub struct CollectionTemplate<'a> {
+    pub csrf_token: &'a str,
+    pub collection: &'a CollectionItem,
+    pub image_collections: &'a [ImageCollectionItem],
+    pub next_url: &'a str,
+}
+
+/// One Image Collection's page.
+#[derive(Template)]
+#[template(path = "image_collection.html")]
+pub struct ImageCollectionTemplate<'a> {
+    pub csrf_token: &'a str,
+    pub image_collection: &'a ImageCollectionItem,
+    pub collection: &'a CollectionItem,
+    pub images: &'a [ImageItem],
+    pub next_url: &'a str,
+}
+
+/// One Image's page.
+#[derive(Template)]
+#[template(path = "image.html")]
+pub struct ImageTemplate<'a> {
+    pub csrf_token: &'a str,
+    pub detail: &'a crate::admin_catalogue::ImageDetail,
+}
