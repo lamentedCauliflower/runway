@@ -1,0 +1,853 @@
+//! The Admin Console's catalogue browse: HTML pages and the JSON admin API.
+//! Both read the same storage and show Hidden and merged records too.
+
+use askama::Template;
+use axum::Json;
+use axum::body::Body;
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::StatusCode;
+use axum::http::header::{self, HeaderValue};
+use axum::response::{Html, IntoResponse, Response};
+use runway_storage::admin::{AdminCollection, AdminDesigner, AdminImage, AdminImageCollection};
+use runway_storage::catalogue::CatalogueCity;
+use runway_storage::{ImageCollectionKind, Season, SeasonTerm};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use crate::admin::{self, AdminSession};
+use crate::app::AdminState;
+use crate::cursor;
+use crate::error::{ApiError, ErrorBody};
+use crate::templates::{
+    CollectionTemplate, DesignerTemplate, DesignersTemplate, ImageCollectionTemplate,
+    ImageTemplate,
+};
+
+/// The default page size when `page_size` is absent.
+const DEFAULT_PAGE_SIZE: i64 = 25;
+
+/// The Hide that applies to a record, itself or through what is above it.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct HideState {
+    pub hidden: bool,
+    pub hidden_by: String,
+    pub reason: String,
+}
+
+/// One Designer in a list, marked when merged or Hidden.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct DesignerItem {
+    pub id: i64,
+    pub name: String,
+    pub merged_into: Option<i64>,
+    pub hidden: HideState,
+}
+
+/// A page of Designers and where to continue.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DesignerList {
+    pub items: Vec<DesignerItem>,
+    pub next_cursor: Option<String>,
+}
+
+/// One Source Link's name for a Designer.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SourceLinkItem {
+    pub source: String,
+    pub name: String,
+}
+
+/// A City as the Console shows it.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct CityItem {
+    pub id: i32,
+    pub name: String,
+    pub country: String,
+}
+
+/// One Collection, marked when merged or Hidden.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct CollectionItem {
+    pub id: i64,
+    pub designer_id: i64,
+    pub designer_name: String,
+    pub season_year: i16,
+    pub season_term: String,
+    /// The Season for a reader, such as `Spring / Summer 2026`.
+    pub season: String,
+    pub category: String,
+    pub gender: String,
+    pub city: Option<CityItem>,
+    pub merged_into: Option<i64>,
+    pub hidden: HideState,
+}
+
+/// One Designer with its Source Links and its Collections.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DesignerDetail {
+    pub designer: DesignerItem,
+    pub source_links: Vec<SourceLinkItem>,
+    pub collections: Vec<CollectionItem>,
+    pub next_cursor: Option<String>,
+}
+
+/// One Image Collection in a list, marked when Hidden.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ImageCollectionItem {
+    pub id: i64,
+    pub kind: String,
+    pub source_ref: String,
+    pub hidden: HideState,
+}
+
+/// One Collection with its Image Collections.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CollectionDetail {
+    pub collection: CollectionItem,
+    pub image_collections: Vec<ImageCollectionItem>,
+    pub next_cursor: Option<String>,
+}
+
+/// One stored size of an Image.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct RenditionItem {
+    /// The sha256 as lowercase hex, as the Console's Rendition route takes it.
+    pub sha256: String,
+    pub width: i32,
+    pub height: i32,
+    pub byte_size: i64,
+    pub content_type: String,
+}
+
+/// One Image with whatever Renditions are stored.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ImageItem {
+    pub id: i64,
+    pub position: i32,
+    pub listed: bool,
+    pub last_seen_at: String,
+    pub source_ref: String,
+    pub source_url: String,
+    pub hidden: HideState,
+    pub thumbnail: Option<RenditionItem>,
+    pub full: Option<RenditionItem>,
+}
+
+/// One Image Collection with its Images.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ImageCollectionDetail {
+    pub image_collection: ImageCollectionItem,
+    pub collection: CollectionItem,
+    pub images: Vec<ImageItem>,
+    pub next_cursor: Option<String>,
+}
+
+/// One Image with the Image Collection and Collection above it.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ImageDetail {
+    pub image: ImageItem,
+    pub image_collection: ImageCollectionItem,
+    pub collection: CollectionItem,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DesignersQuery {
+    pub q: Option<String>,
+    pub page_size: Option<String>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PageQuery {
+    pub page_size: Option<String>,
+    pub cursor: Option<String>,
+}
+
+impl From<runway_storage::admin::AdminHide> for HideState {
+    fn from(hide: runway_storage::admin::AdminHide) -> Self {
+        Self {
+            hidden: hide.hidden,
+            hidden_by: hide.hidden_by,
+            reason: hide.reason,
+        }
+    }
+}
+
+fn designer_item(designer: AdminDesigner) -> DesignerItem {
+    DesignerItem {
+        id: designer.id,
+        name: designer.name,
+        merged_into: designer.merged_into,
+        hidden: designer.hide.into(),
+    }
+}
+
+fn collection_item(collection: AdminCollection) -> CollectionItem {
+    CollectionItem {
+        id: collection.id,
+        designer_id: collection.designer.id,
+        designer_name: collection.designer.name,
+        season_year: collection.season.year,
+        season_term: collection.season.term.as_str().to_string(),
+        season: season_label(collection.season),
+        category: collection.category.as_str().to_string(),
+        gender: collection.gender.as_str().to_string(),
+        city: collection.city.map(city_item),
+        merged_into: collection.merged_into,
+        hidden: collection.hide.into(),
+    }
+}
+
+fn city_item(city: CatalogueCity) -> CityItem {
+    CityItem {
+        id: city.id,
+        name: city.name,
+        country: city.country,
+    }
+}
+
+fn image_collection_item(image_collection: AdminImageCollection) -> ImageCollectionItem {
+    ImageCollectionItem {
+        id: image_collection.id,
+        kind: kind_label(image_collection.kind).to_string(),
+        source_ref: image_collection.source_ref,
+        hidden: image_collection.hide.into(),
+    }
+}
+
+fn image_item(image: AdminImage) -> ImageItem {
+    ImageItem {
+        id: image.id,
+        position: image.position,
+        listed: image.listed,
+        last_seen_at: image.last_seen_at.to_rfc3339(),
+        source_ref: image.source_ref,
+        source_url: image.source_url,
+        hidden: image.hide.into(),
+        thumbnail: image.thumbnail.map(rendition_item),
+        full: image.full.map(rendition_item),
+    }
+}
+
+fn rendition_item(rendition: runway_storage::admin::AdminRendition) -> RenditionItem {
+    RenditionItem {
+        sha256: rendition.sha256,
+        width: rendition.width,
+        height: rendition.height,
+        byte_size: rendition.byte_size,
+        content_type: rendition.content_type,
+    }
+}
+
+fn season_label(season: Season) -> String {
+    match season.term {
+        SeasonTerm::YearOnly => season.year.to_string(),
+        SeasonTerm::Cruise => format!("Cruise {}", season.year),
+        SeasonTerm::SpringSummer => format!("Spring / Summer {}", season.year),
+        SeasonTerm::Prefall => format!("Prefall {}", season.year),
+        SeasonTerm::FallWinter => format!("Fall / Winter {}", season.year),
+    }
+}
+
+fn kind_label(kind: ImageCollectionKind) -> &'static str {
+    match kind {
+        ImageCollectionKind::Runway => "runway",
+        ImageCollectionKind::Details => "details",
+        ImageCollectionKind::Atmosphere => "atmosphere",
+        ImageCollectionKind::Backstage => "backstage",
+        ImageCollectionKind::Lookbook => "lookbook",
+    }
+}
+
+fn page_size(value: Option<&str>) -> Result<i64, ApiError> {
+    let Some(value) = value else {
+        return Ok(DEFAULT_PAGE_SIZE);
+    };
+    let Ok(size) = value.parse::<i64>() else {
+        return Err(invalid_page_size(value));
+    };
+    if !(1..=100).contains(&size) {
+        return Err(invalid_page_size(value));
+    }
+    Ok(size)
+}
+
+fn invalid_page_size(value: &str) -> ApiError {
+    ApiError::bad_request(
+        "invalid_page_size",
+        format!("page_size must be a whole number from 1 to 100: {value:?}"),
+    )
+}
+
+fn parse_id(id: &str) -> Result<i64, ApiError> {
+    id.parse().map_err(|_| ApiError::not_found())
+}
+
+fn page_url(path: &str, q: Option<&str>, page_size: Option<&str>, cursor: &str) -> String {
+    let mut query = Vec::new();
+    if let Some(q) = q.filter(|q| !q.is_empty()) {
+        query.push(("q", q));
+    }
+    if let Some(page_size) = page_size {
+        query.push(("page_size", page_size));
+    }
+    query.push(("cursor", cursor));
+    format!(
+        "{path}?{}",
+        serde_urlencoded::to_string(query).expect("a page URL encodes")
+    )
+}
+
+async fn designers_for(
+    state: &AdminState,
+    query: &DesignersQuery,
+) -> Result<(Vec<DesignerItem>, Option<String>), ApiError> {
+    let page_size = page_size(query.page_size.as_deref())?;
+    let search = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    match search {
+        Some(text) => {
+            let after = query
+                .cursor
+                .as_deref()
+                .map(cursor::decode_designer_search)
+                .transpose()?;
+            let page = state
+                .storage
+                .admin_designers_search(text, after.as_ref(), page_size)
+                .await
+                .map_err(ApiError::internal)?;
+            Ok((
+                page.designers.into_iter().map(designer_item).collect(),
+                page.next.as_ref().map(cursor::encode_designer_search),
+            ))
+        }
+        None => {
+            let after = query
+                .cursor
+                .as_deref()
+                .map(cursor::decode_designer)
+                .transpose()?;
+            let page = state
+                .storage
+                .admin_designers(after.as_ref(), page_size)
+                .await
+                .map_err(ApiError::internal)?;
+            Ok((
+                page.designers.into_iter().map(designer_item).collect(),
+                page.next.as_ref().map(cursor::encode_designer),
+            ))
+        }
+    }
+}
+
+/// The Designers list, with a typo-tolerant search.
+#[utoipa::path(
+    get,
+    path = "/api/designers",
+    params(
+        ("q" = Option<String>, Query, description = "Search text; ranked by trigram distance."),
+        ("page_size" = Option<i64>, Query, description = "The most items to return, 1 to 100; 25 when absent."),
+        ("cursor" = Option<String>, Query, description = "The previous page's next_cursor."),
+    ),
+    responses(
+        (status = 200, body = DesignerList),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn designers_json(
+    State(state): State<AdminState>,
+    Query(query): Query<DesignersQuery>,
+) -> Result<Json<DesignerList>, ApiError> {
+    let (items, next_cursor) = designers_for(&state, &query).await?;
+    Ok(Json(DesignerList { items, next_cursor }))
+}
+
+/// The Designers list page.
+pub async fn designers(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Query(query): Query<DesignersQuery>,
+) -> Result<Response, ApiError> {
+    let (designers, next_cursor) = designers_for(&state, &query).await?;
+    let q = query.q.as_deref().unwrap_or("").trim();
+    let next_url = next_cursor
+        .as_deref()
+        .map(|next| page_url("/designers", Some(q), query.page_size.as_deref(), next))
+        .unwrap_or_default();
+    let csrf = admin::csrf_token(&session.token);
+    render(
+        &DesignersTemplate {
+            csrf_token: &csrf,
+            query: q,
+            designers: &designers,
+            next_url: &next_url,
+        },
+        StatusCode::OK,
+    )
+}
+
+/// One Designer with its Source Links and Collections.
+#[utoipa::path(
+    get,
+    path = "/api/designers/{id}",
+    params(
+        ("id" = i64, Path, description = "The Designer's id."),
+        ("page_size" = Option<i64>, Query, description = "The most Collections to return, 1 to 100; 25 when absent."),
+        ("cursor" = Option<String>, Query, description = "The previous page's next_cursor."),
+    ),
+    responses(
+        (status = 200, body = DesignerDetail),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn designer_json(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<DesignerDetail>, ApiError> {
+    let (designer, source_links, collections, next_cursor) =
+        designer_detail(&state, parse_id(&id)?, &query).await?;
+    Ok(Json(DesignerDetail {
+        designer,
+        source_links,
+        collections,
+        next_cursor,
+    }))
+}
+
+/// One Designer's page.
+pub async fn designer(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Path(id): Path<String>,
+    Query(query): Query<PageQuery>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    let (designer, source_links, collections, next_cursor) =
+        designer_detail(&state, id, &query).await?;
+    let next_url = next_cursor
+        .as_deref()
+        .map(|next| {
+            page_url(
+                &format!("/designers/{id}"),
+                None,
+                query.page_size.as_deref(),
+                next,
+            )
+        })
+        .unwrap_or_default();
+    let csrf = admin::csrf_token(&session.token);
+    render(
+        &DesignerTemplate {
+            csrf_token: &csrf,
+            designer: &designer,
+            source_links: &source_links,
+            collections: &collections,
+            next_url: &next_url,
+        },
+        StatusCode::OK,
+    )
+}
+
+async fn designer_detail(
+    state: &AdminState,
+    id: i64,
+    query: &PageQuery,
+) -> Result<
+    (
+        DesignerItem,
+        Vec<SourceLinkItem>,
+        Vec<CollectionItem>,
+        Option<String>,
+    ),
+    ApiError,
+> {
+    let Some(designer) = state
+        .storage
+        .admin_designer(id)
+        .await
+        .map_err(ApiError::internal)?
+    else {
+        return Err(ApiError::not_found());
+    };
+    let page_size = page_size(query.page_size.as_deref())?;
+    let after = query
+        .cursor
+        .as_deref()
+        .map(cursor::decode_collection)
+        .transpose()?;
+    let source_links = state
+        .storage
+        .admin_designer_source_links(id)
+        .await
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .map(|link| SourceLinkItem {
+            source: link.source,
+            name: link.name,
+        })
+        .collect();
+    let collections = state
+        .storage
+        .admin_designer_collections(id, after.as_ref(), page_size)
+        .await
+        .map_err(ApiError::internal)?;
+    let next_cursor = collections.next.as_ref().map(cursor::encode_collection);
+    Ok((
+        designer_item(designer),
+        source_links,
+        collections
+            .collections
+            .into_iter()
+            .map(collection_item)
+            .collect(),
+        next_cursor,
+    ))
+}
+
+/// One Collection with its Image Collections.
+#[utoipa::path(
+    get,
+    path = "/api/collections/{id}",
+    params(
+        ("id" = i64, Path, description = "The Collection's id."),
+        ("page_size" = Option<i64>, Query, description = "The most Image Collections to return, 1 to 100; 25 when absent."),
+        ("cursor" = Option<String>, Query, description = "The previous page's next_cursor."),
+    ),
+    responses(
+        (status = 200, body = CollectionDetail),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn collection_json(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<CollectionDetail>, ApiError> {
+    let (collection, image_collections, next_cursor) =
+        collection_detail(&state, parse_id(&id)?, &query).await?;
+    Ok(Json(CollectionDetail {
+        collection,
+        image_collections,
+        next_cursor,
+    }))
+}
+
+/// One Collection's page.
+pub async fn collection(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Path(id): Path<String>,
+    Query(query): Query<PageQuery>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    let (collection, image_collections, next_cursor) =
+        collection_detail(&state, id, &query).await?;
+    let next_url = next_cursor
+        .as_deref()
+        .map(|next| {
+            page_url(
+                &format!("/collections/{id}"),
+                None,
+                query.page_size.as_deref(),
+                next,
+            )
+        })
+        .unwrap_or_default();
+    let csrf = admin::csrf_token(&session.token);
+    render(
+        &CollectionTemplate {
+            csrf_token: &csrf,
+            collection: &collection,
+            image_collections: &image_collections,
+            next_url: &next_url,
+        },
+        StatusCode::OK,
+    )
+}
+
+async fn collection_detail(
+    state: &AdminState,
+    id: i64,
+    query: &PageQuery,
+) -> Result<(CollectionItem, Vec<ImageCollectionItem>, Option<String>), ApiError> {
+    let Some(collection) = state
+        .storage
+        .admin_collection(id)
+        .await
+        .map_err(ApiError::internal)?
+    else {
+        return Err(ApiError::not_found());
+    };
+    let page_size = page_size(query.page_size.as_deref())?;
+    let after = query
+        .cursor
+        .as_deref()
+        .map(cursor::decode_id)
+        .transpose()?;
+    let image_collections = state
+        .storage
+        .admin_collection_image_collections(id, after, page_size)
+        .await
+        .map_err(ApiError::internal)?;
+    let next_cursor = image_collections.next.map(cursor::encode_id);
+    Ok((
+        collection_item(collection),
+        image_collections
+            .image_collections
+            .into_iter()
+            .map(image_collection_item)
+            .collect(),
+        next_cursor,
+    ))
+}
+
+/// One Image Collection with its Images.
+#[utoipa::path(
+    get,
+    path = "/api/image-collections/{id}",
+    params(
+        ("id" = i64, Path, description = "The Image Collection's id."),
+        ("page_size" = Option<i64>, Query, description = "The most Images to return, 1 to 100; 25 when absent."),
+        ("cursor" = Option<String>, Query, description = "The previous page's next_cursor."),
+    ),
+    responses(
+        (status = 200, body = ImageCollectionDetail),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn image_collection_json(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<ImageCollectionDetail>, ApiError> {
+    let (image_collection, collection, images, next_cursor) =
+        image_collection_detail(&state, parse_id(&id)?, &query).await?;
+    Ok(Json(ImageCollectionDetail {
+        image_collection,
+        collection,
+        images,
+        next_cursor,
+    }))
+}
+
+/// One Image Collection's page.
+pub async fn image_collection(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Path(id): Path<String>,
+    Query(query): Query<PageQuery>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    let (image_collection, collection, images, next_cursor) =
+        image_collection_detail(&state, id, &query).await?;
+    let next_url = next_cursor
+        .as_deref()
+        .map(|next| {
+            page_url(
+                &format!("/image-collections/{id}"),
+                None,
+                query.page_size.as_deref(),
+                next,
+            )
+        })
+        .unwrap_or_default();
+    let csrf = admin::csrf_token(&session.token);
+    render(
+        &ImageCollectionTemplate {
+            csrf_token: &csrf,
+            image_collection: &image_collection,
+            collection: &collection,
+            images: &images,
+            next_url: &next_url,
+        },
+        StatusCode::OK,
+    )
+}
+
+async fn image_collection_detail(
+    state: &AdminState,
+    id: i64,
+    query: &PageQuery,
+) -> Result<
+    (
+        ImageCollectionItem,
+        CollectionItem,
+        Vec<ImageItem>,
+        Option<String>,
+    ),
+    ApiError,
+> {
+    let Some(image_collection) = state
+        .storage
+        .admin_image_collection(id)
+        .await
+        .map_err(ApiError::internal)?
+    else {
+        return Err(ApiError::not_found());
+    };
+    let Some(collection) = state
+        .storage
+        .admin_collection(image_collection.collection_id)
+        .await
+        .map_err(ApiError::internal)?
+    else {
+        return Err(ApiError::not_found());
+    };
+    let page_size = page_size(query.page_size.as_deref())?;
+    let after = query
+        .cursor
+        .as_deref()
+        .map(cursor::decode_image)
+        .transpose()?;
+    let images = state
+        .storage
+        .admin_image_collection_images(id, after.as_ref(), page_size)
+        .await
+        .map_err(ApiError::internal)?;
+    let next_cursor = images.next.as_ref().map(cursor::encode_image);
+    Ok((
+        image_collection_item(image_collection),
+        collection_item(collection),
+        images.images.into_iter().map(image_item).collect(),
+        next_cursor,
+    ))
+}
+
+/// One Image with its full Rendition and metadata.
+#[utoipa::path(
+    get,
+    path = "/api/images/{id}",
+    params(
+        ("id" = i64, Path, description = "The Image's id."),
+    ),
+    responses(
+        (status = 200, body = ImageDetail),
+        (status = 401, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn image_json(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> Result<Json<ImageDetail>, ApiError> {
+    let detail = image_detail(&state, parse_id(&id)?).await?;
+    Ok(Json(detail))
+}
+
+/// One Image's page.
+pub async fn image(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let detail = image_detail(&state, parse_id(&id)?).await?;
+    let csrf = admin::csrf_token(&session.token);
+    render(
+        &ImageTemplate {
+            csrf_token: &csrf,
+            detail: &detail,
+        },
+        StatusCode::OK,
+    )
+}
+
+async fn image_detail(state: &AdminState, id: i64) -> Result<ImageDetail, ApiError> {
+    let Some(detail) = state
+        .storage
+        .admin_image(id)
+        .await
+        .map_err(ApiError::internal)?
+    else {
+        return Err(ApiError::not_found());
+    };
+    Ok(ImageDetail {
+        image: image_item(detail.image),
+        image_collection: image_collection_item(detail.image_collection),
+        collection: collection_item(detail.collection),
+    })
+}
+
+/// The Console's own Rendition route: any stored object, Hidden or not, to a
+/// signed-in Admin, cached privately and never publicly.
+pub async fn rendition(
+    State(state): State<AdminState>,
+    Path(sha256): Path<String>,
+) -> Result<Response, ApiError> {
+    let Some(digest) = decode_hex(&sha256) else {
+        return Err(ApiError::not_found());
+    };
+    if digest.len() != 32 {
+        return Err(ApiError::not_found());
+    }
+    let Some(content_type) = state
+        .storage
+        .admin_stored_object(&digest)
+        .await
+        .map_err(ApiError::internal)?
+    else {
+        return Err(ApiError::not_found());
+    };
+    let bytes = state
+        .storage
+        .rendition_bytes(&digest)
+        .await
+        .map_err(ApiError::internal)?;
+    let mut response = Response::new(Body::from(bytes));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&content_type).map_err(|error| {
+            ApiError::internal(anyhow::Error::new(error).context("a stored Content-Type"))
+        })?,
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
+    Ok(response)
+}
+
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    text.as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            let high = hex_digit(pair[0])?;
+            let low = hex_digit(pair[1])?;
+            Some(high << 4 | low)
+        })
+        .collect()
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn render<T: Template>(template: &T, status: StatusCode) -> Result<Response, ApiError> {
+    template
+        .render()
+        .map(|html| (status, Html(html)).into_response())
+        .map_err(|error| ApiError::internal(anyhow::Error::new(error)))
+}

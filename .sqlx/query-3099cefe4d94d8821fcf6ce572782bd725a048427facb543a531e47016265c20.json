@@ -1,0 +1,209 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT i.id AS \"id!\",\n                   i.position::integer AS \"position!\",\n                   i.listed AS \"listed!\",\n                   i.last_seen_at AS \"last_seen_at!\",\n                   i.ref::text AS \"source_ref!\",\n                   i.url::text AS \"source_url!\",\n                   ic.id AS \"image_collection_id!\",\n                   ic.kind AS \"image_collection_kind!: ImageCollectionKind\",\n                   ic.ref::text AS \"image_collection_source_ref!\",\n                   ic.collection_id AS \"collection_id!\",\n                   rt.sha256 AS \"thumbnail_sha256?\",\n                   st.width::integer AS \"thumbnail_width?\",\n                   st.height::integer AS \"thumbnail_height?\",\n                   st.byte_size::bigint AS \"thumbnail_byte_size?\",\n                   st.content_type::text AS \"thumbnail_content_type?\",\n                   rf.sha256 AS \"full_sha256?\",\n                   sf.width::integer AS \"full_width?\",\n                   sf.height::integer AS \"full_height?\",\n                   sf.byte_size::bigint AS \"full_byte_size?\",\n                   sf.content_type::text AS \"full_content_type\"\n              FROM image i\n              JOIN image_collection ic\n                ON ic.source_id = i.source_id\n               AND ic.ref = i.image_collection_ref\n              LEFT JOIN rendition rt\n                ON rt.image_id = i.id AND rt.kind = 'thumbnail'::rendition_kind\n              LEFT JOIN stored_object st ON st.sha256 = rt.sha256\n              LEFT JOIN rendition rf\n                ON rf.image_id = i.id AND rf.kind = 'full'::rendition_kind\n              LEFT JOIN stored_object sf ON sf.sha256 = rf.sha256\n             WHERE i.id = $1\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "image",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "position!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "listed!",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "image",
+            "name": "listed"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "last_seen_at!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "image",
+            "name": "last_seen_at"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "source_ref!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "source_url!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "image_collection_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "image_collection",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "image_collection_kind!: ImageCollectionKind",
+        "type_info": {
+          "Custom": {
+            "name": "image_collection_kind",
+            "kind": {
+              "Enum": [
+                "runway",
+                "details",
+                "atmosphere",
+                "backstage",
+                "lookbook"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "image_collection",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "image_collection_source_ref!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "collection_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "image_collection",
+            "name": "collection_id"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "thumbnail_sha256?",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "rendition",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "thumbnail_width?",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "thumbnail_height?",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "thumbnail_byte_size?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "thumbnail_content_type?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "full_sha256?",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "rendition",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "full_width?",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 17,
+        "name": "full_height?",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 18,
+        "name": "full_byte_size?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 19,
+        "name": "full_content_type",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      false,
+      false,
+      null,
+      null,
+      false,
+      false,
+      null,
+      false,
+      true,
+      null,
+      null,
+      null,
+      null,
+      true,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "3099cefe4d94d8821fcf6ce572782bd725a048427facb543a531e47016265c20"
+}

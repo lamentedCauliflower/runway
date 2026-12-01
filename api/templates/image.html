@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+
+{% block content %}
+<p><a href="/image-collections/{{ detail.image_collection.id }}">{{ detail.image_collection.kind }} images</a></p>
+<h1>Image {{ detail.image.id }}</h1>
+{% if detail.image.hidden.hidden %}
+<p class="hidden">Hidden by {{ detail.image.hidden.hidden_by }}{% if !detail.image.hidden.reason.is_empty() %} — reason: {{ detail.image.hidden.reason }}{% endif %}</p>
+{% endif %}
+{% if detail.image.full.is_some() %}
+<p><a href="/renditions/{{ detail.image.full.as_ref().unwrap().sha256 }}"><img src="/renditions/{{ detail.image.full.as_ref().unwrap().sha256 }}" alt="Image {{ detail.image.id }}"></a></p>
+{% else %}
+<p>No full Rendition is stored.</p>
+{% endif %}
+<h2>Metadata</h2>
+<dl>
+  <dt>Position</dt><dd>{{ detail.image.position }}</dd>
+  <dt>Listed by its Source</dt><dd>{% if detail.image.listed %}yes{% else %}no{% endif %}</dd>
+  <dt>Last seen</dt><dd>{{ detail.image.last_seen_at }}</dd>
+  <dt>Source reference</dt><dd>{{ detail.image.source_ref }}</dd>
+  <dt>Source URL</dt><dd><a href="{{ detail.image.source_url }}">{{ detail.image.source_url }}</a></dd>
+  <dt>Designer</dt><dd><a href="/designers/{{ detail.collection.designer_id }}">{{ detail.collection.designer_name }}</a></dd>
+  <dt>Collection</dt><dd><a href="/collections/{{ detail.collection.id }}">{{ detail.collection.season }}, {{ detail.collection.category }}, {{ detail.collection.gender }}</a></dd>
+  <dt>Image Collection</dt><dd><a href="/image-collections/{{ detail.image_collection.id }}">{{ detail.image_collection.kind }}</a></dd>
+</dl>
+<h2>Renditions</h2>
+<ul>
+{% if detail.image.thumbnail.is_some() %}
+  <li>Thumbnail: {{ detail.image.thumbnail.as_ref().unwrap().width }}×{{ detail.image.thumbnail.as_ref().unwrap().height }}, {{ detail.image.thumbnail.as_ref().unwrap().byte_size }} bytes, {{ detail.image.thumbnail.as_ref().unwrap().content_type }}, sha256 {{ detail.image.thumbnail.as_ref().unwrap().sha256 }}</li>
+{% else %}
+  <li>No thumbnail Rendition is stored.</li>
+{% endif %}
+{% if detail.image.full.is_some() %}
+  <li>Full: {{ detail.image.full.as_ref().unwrap().width }}×{{ detail.image.full.as_ref().unwrap().height }}, {{ detail.image.full.as_ref().unwrap().byte_size }} bytes, {{ detail.image.full.as_ref().unwrap().content_type }}, sha256 {{ detail.image.full.as_ref().unwrap().sha256 }}</li>
+{% else %}
+  <li>No full Rendition is stored.</li>
+{% endif %}
+</ul>
+{% endblock %}

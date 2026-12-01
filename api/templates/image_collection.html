@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+
+{% block content %}
+<p><a href="/collections/{{ collection.id }}">{{ collection.season }}, {{ collection.category }}, {{ collection.gender }}</a></p>
+<h1>{{ image_collection.kind }} images</h1>
+{% if image_collection.hidden.hidden %}
+<p class="hidden">Hidden by {{ image_collection.hidden.hidden_by }}{% if !image_collection.hidden.reason.is_empty() %} — reason: {{ image_collection.hidden.reason }}{% endif %}</p>
+{% endif %}
+{% if images.is_empty() %}
+<p>No Images.</p>
+{% else %}
+<ul>
+{% for image in images %}
+  <li>
+    {% if image.thumbnail.is_some() %}
+      <a href="/images/{{ image.id }}"><img src="/renditions/{{ image.thumbnail.as_ref().unwrap().sha256 }}" alt="Image {{ image.position }}" width="{{ image.thumbnail.as_ref().unwrap().width }}" height="{{ image.thumbnail.as_ref().unwrap().height }}"></a>
+    {% else %}
+      <span>No thumbnail</span>
+    {% endif %}
+    <a href="/images/{{ image.id }}">Image {{ image.id }}</a>, position {{ image.position }}
+    {% if !image.listed %}<span class="unlisted">no longer listed by its Source</span>{% endif %}
+    {% if image.hidden.hidden %}
+      <span class="hidden">Hidden by {{ image.hidden.hidden_by }}{% if !image.hidden.reason.is_empty() %} — reason: {{ image.hidden.reason }}{% endif %}</span>
+    {% endif %}
+  </li>
+{% endfor %}
+</ul>
+{% endif %}
+{% if !next_url.is_empty() %}
+<p><a href="{{ next_url }}">Next page</a></p>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT s.name::text AS \"source!\", l.name::text AS \"name!\"\n              FROM designer_source_link l\n              JOIN source s ON s.id = l.source_id\n             WHERE l.designer_id = $1\n             ORDER BY s.name, l.name\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "source!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "2a8357e3953b1111763bc539d0d6758a1fe0ccc25ae7eed9d92cee9c527e59af"
+}

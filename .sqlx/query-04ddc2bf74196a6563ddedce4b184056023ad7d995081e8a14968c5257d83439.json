@@ -1,0 +1,65 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT d.id AS \"id!\",\n                   d.name::text AS \"name!\",\n                   d.merged_into_id,\n                   normalise_name(d.name) AS \"normalised_name!\",\n                   normalise_name(d.name) <-> normalise_name($1::text) AS \"distance!\"\n              FROM designer d\n             WHERE ($2::real IS NULL\n                    OR normalise_name(d.name) <-> normalise_name($1::text) > $2\n                    OR (normalise_name(d.name) <-> normalise_name($1::text) = $2\n                        AND (normalise_name(d.name), d.id) > ($3::text, $4::bigint)))\n             ORDER BY normalise_name(d.name) <-> normalise_name($1::text),\n                      normalise_name(d.name),\n                      d.id\n             LIMIT $5\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "designer",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "merged_into_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "designer",
+            "name": "merged_into_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "normalised_name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "distance!",
+        "type_info": "Float4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Float4",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "04ddc2bf74196a6563ddedce4b184056023ad7d995081e8a14968c5257d83439"
+}
