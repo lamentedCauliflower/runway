@@ -941,67 +941,80 @@ impl Storage {
                     .context("reading the shuffle start key")?
             }
         };
-        let (mut cursor_key, mut cursor_id, mut wrapped, mut exhausted) = match after {
-            Some(position) => (position.key, position.id, position.wrapped, false),
-            None => (start_key, i64::MIN, false, false),
+        // Where the page resumes: the previous page's cursor, or the seed's
+        // start key at the bottom of the walk. `wrapped` says whether the
+        // cursor is in the region below the start key, which the walk reaches
+        // after one wrap of the fixed order.
+        let (mut cursor_key, mut cursor_id, wrapped) = match after {
+            Some(position) => (position.key, position.id, position.wrapped),
+            None => (start_key, i64::MIN, false),
         };
 
         let mut rows: Vec<(i64, i64)> = Vec::new();
+        let mut next = None;
         if !wrapped {
-            let first = self
-                .shuffle_rows(
-                    filter,
-                    Some(cursor_key),
-                    Some(cursor_id),
-                    None,
-                    None,
-                    limit + 1,
-                )
+            // The region from the cursor up to the top of the fixed order.
+            let above = self
+                .shuffle_rows(filter, Some((cursor_key, cursor_id)), None, limit + 1)
                 .await?;
-            if first.len() as i64 > limit {
-                rows.extend(first.into_iter().take(limit as usize));
+            if above.len() as i64 > limit {
+                // The region above the start key fills the page, so the next
+                // page carries on from the last row returned.
+                rows = above;
+                rows.truncate(limit as usize);
+                next = rows.last().map(|&(id, key)| ShuffleImagePosition {
+                    key,
+                    id,
+                    start_key,
+                    wrapped: false,
+                });
             } else {
-                rows.extend(first);
-                wrapped = true;
+                // The region above the start key ends on this page; the walk
+                // continues at the bottom of the order, below the start key.
+                rows = above;
                 cursor_key = i64::MIN;
                 cursor_id = i64::MIN;
             }
         }
 
-        if wrapped && !exhausted && rows.len() < limit as usize {
+        if next.is_none() {
+            // The wrapped region: from the cursor up to just below the start
+            // key. A fetch short of what was asked for exhausts the walk.
+            let full_page_at_boundary = rows.len() as i64 == limit;
             let remaining = limit + 1 - rows.len() as i64;
             let rest = self
                 .shuffle_rows(
                     filter,
-                    Some(cursor_key),
-                    Some(cursor_id),
-                    Some(start_key),
-                    Some(i64::MIN),
+                    Some((cursor_key, cursor_id)),
+                    Some((start_key, i64::MIN)),
                     remaining,
                 )
                 .await?;
             if rest.len() as i64 == remaining {
-                let room = limit as usize - rows.len();
-                rows.extend(rest.into_iter().take(room));
+                rows.extend(rest);
+                rows.truncate(limit as usize);
+                next = Some(if full_page_at_boundary {
+                    // The page ends where the walk wraps, so the next page
+                    // starts at the first row of the wrapped region.
+                    ShuffleImagePosition {
+                        key: i64::MIN,
+                        id: i64::MIN,
+                        start_key,
+                        wrapped: true,
+                    }
+                } else {
+                    let &(id, key) = rows.last().expect("a full page");
+                    ShuffleImagePosition {
+                        key,
+                        id,
+                        start_key,
+                        wrapped: true,
+                    }
+                });
             } else {
                 rows.extend(rest);
-                exhausted = true;
             }
         }
-
-        if rows.len() as i64 > limit {
-            rows.truncate(limit as usize);
-        }
-        let next = if exhausted {
-            None
-        } else {
-            rows.last().map(|(id, key)| ShuffleImagePosition {
-                key: *key,
-                id: *id,
-                start_key,
-                wrapped,
-            })
-        };
         let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
         Ok(ShuffleImagePage {
             images: self.catalogue_images_by_ids(&ids).await?,
@@ -1012,10 +1025,8 @@ impl Storage {
     async fn shuffle_rows(
         &self,
         filter: &ImageFeedFilter,
-        after_key: Option<i64>,
-        after_id: Option<i64>,
-        before_key: Option<i64>,
-        before_id: Option<i64>,
+        after: Option<(i64, i64)>,
+        before: Option<(i64, i64)>,
         limit: i64,
     ) -> Result<Vec<(i64, i64)>> {
         let collection = filter.collection;
@@ -1098,10 +1109,10 @@ impl Storage {
             collection.gender.map(Gender::as_str),
             collection.city,
             filter.kind.map(ImageCollectionKind::as_str),
-            after_key,
-            after_id,
-            before_key,
-            before_id,
+            after.map(|(key, _)| key),
+            after.map(|(_, id)| id),
+            before.map(|(key, _)| key),
+            before.map(|(_, id)| id),
             limit
         )
         .fetch_all(&self.pool)

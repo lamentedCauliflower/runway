@@ -316,6 +316,59 @@ async fn the_shuffled_feed_is_stable_for_a_seed_and_visits_every_image_once() {
 }
 
 #[tokio::test]
+async fn the_shuffled_feed_visits_every_image_once_at_page_size_one() {
+    // The walk has two regions, above the seed's start key and, after
+    // wrapping, below it. A page that ends exactly on the boundary between
+    // them must resume at the first row of the wrapped region; deriving the
+    // continuation from the last returned row instead skips that region.
+    let env = fresh_env().await;
+    seed_client(&env, "browser", KEY).await;
+    let chanel = seed_designer(&env, "Chanel").await;
+    let collection = seed_collection(
+        &env,
+        chanel,
+        2027,
+        "fall_winter",
+        "ready_to_wear",
+        "women",
+        None,
+    )
+    .await;
+    let image_collection = seed_image_collection(&env, collection, "runway", "one-by-one").await;
+
+    let mut all = Vec::new();
+    for index in 0..10 {
+        all.push(
+            seed_stored_image(
+                &env,
+                image_collection,
+                &format!("one-by-one-{index}"),
+                index,
+                true,
+                true,
+            )
+            .await,
+        );
+    }
+
+    let api = Api::start(&env, &[]).await;
+    for (seed, page_size) in [(20, 1), (20, 3), (3, 1)] {
+        let query = format!("order=shuffle&seed={seed}");
+        let walked = paged_ids(&api, &query, page_size).await;
+        assert_eq!(
+            walked.len(),
+            all.len(),
+            "the walk ends after every Image: {query} at {page_size}"
+        );
+        assert_eq!(
+            walked.iter().copied().collect::<HashSet<_>>(),
+            all.iter().copied().collect::<HashSet<_>>(),
+            "the walk returns every visible Image exactly once: {query} at {page_size}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn every_filter_narrows_the_feed_in_both_orders() {
     let env = fresh_env().await;
     seed_client(&env, "browser", KEY).await;
