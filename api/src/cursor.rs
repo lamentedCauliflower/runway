@@ -8,6 +8,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use runway_storage::catalogue::{
     CollectionPosition, DesignerPosition, DesignerSearchPosition, ImagePosition,
+    NewestImagePosition, ShuffleImagePosition,
 };
 
 use crate::error::ApiError;
@@ -108,6 +109,78 @@ pub fn decode_image(cursor: &str) -> Result<ImagePosition, ApiError> {
 
 fn malformed() -> ApiError {
     ApiError::bad_request("invalid_cursor", "the cursor is malformed")
+}
+
+/// The payload of a newest-first Image feed cursor.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewestImagePayload {
+    year: i16,
+    term: String,
+    collection: i64,
+    image_collection: i64,
+    position: i32,
+    id: i64,
+}
+
+pub fn encode_newest_image(position: &NewestImagePosition) -> String {
+    let payload = NewestImagePayload {
+        year: position.season_year,
+        term: position.season_term.as_str().to_string(),
+        collection: position.collection_id,
+        image_collection: position.image_collection_id,
+        position: position.position,
+        id: position.id,
+    };
+    let bytes = serde_json::to_vec(&payload).expect("a cursor payload serialises");
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+pub fn decode_newest_image(cursor: &str) -> Result<NewestImagePosition, ApiError> {
+    let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| malformed())?;
+    let payload: NewestImagePayload = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
+    Ok(NewestImagePosition {
+        season_year: payload.year,
+        season_term: crate::routes::SeasonTerm::parse(&payload.term)
+            .ok_or_else(malformed)?
+            .into(),
+        collection_id: payload.collection,
+        image_collection_id: payload.image_collection,
+        position: payload.position,
+        id: payload.id,
+    })
+}
+
+/// The payload of a shuffled Image feed cursor.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShuffleImagePayload {
+    key: i64,
+    id: i64,
+    start: i64,
+    wrapped: bool,
+}
+
+pub fn encode_shuffle_image(position: &ShuffleImagePosition) -> String {
+    let payload = ShuffleImagePayload {
+        key: position.key,
+        id: position.id,
+        start: position.start_key,
+        wrapped: position.wrapped,
+    };
+    let bytes = serde_json::to_vec(&payload).expect("a cursor payload serialises");
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+pub fn decode_shuffle_image(cursor: &str) -> Result<ShuffleImagePosition, ApiError> {
+    let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| malformed())?;
+    let payload: ShuffleImagePayload = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
+    Ok(ShuffleImagePosition {
+        key: payload.key,
+        id: payload.id,
+        start_key: payload.start,
+        wrapped: payload.wrapped,
+    })
 }
 
 pub fn encode_designer_search(position: &DesignerSearchPosition) -> String {
