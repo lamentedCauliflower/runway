@@ -91,7 +91,10 @@ pub fn admin_router(storage: Storage, openapi: OpenApi, session_lifetime: Durati
         .route("/renditions/{sha256}", get(admin_catalogue::rendition))
         .route("/api/designers", get(admin_catalogue::designers_json))
         .route("/api/designers/{id}", get(admin_catalogue::designer_json))
-        .route("/api/collections/{id}", get(admin_catalogue::collection_json))
+        .route(
+            "/api/collections/{id}",
+            get(admin_catalogue::collection_json),
+        )
         .route(
             "/api/image-collections/{id}",
             get(admin_catalogue::image_collection_json),

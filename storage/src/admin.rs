@@ -344,7 +344,6 @@ impl Storage {
     async fn collection_hide(&self, id: i64) -> Result<AdminHide> {
         let row = sqlx::query_as!(
             HideRow,
-            
             r#"
             WITH RECURSIVE chain (id, merged_into_id, designer_id) AS (
                 SELECT c.id, c.merged_into_id, c.designer_id
@@ -407,7 +406,6 @@ impl Storage {
     async fn image_collection_hide(&self, id: i64) -> Result<AdminHide> {
         let row = sqlx::query_as!(
             HideRow,
-            
             r#"
             WITH RECURSIVE chain (id, merged_into_id, designer_id) AS (
                 SELECT c.id, c.merged_into_id, c.designer_id
@@ -477,7 +475,6 @@ impl Storage {
     async fn image_hide(&self, id: i64) -> Result<AdminHide> {
         let row = sqlx::query_as!(
             HideRow,
-            
             r#"
             WITH RECURSIVE image_row (source_id, image_collection_ref) AS (
                 SELECT i.source_id, i.image_collection_ref

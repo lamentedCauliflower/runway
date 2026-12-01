@@ -19,8 +19,7 @@ use crate::app::AdminState;
 use crate::cursor;
 use crate::error::{ApiError, ErrorBody};
 use crate::templates::{
-    CollectionTemplate, DesignerTemplate, DesignersTemplate, ImageCollectionTemplate,
-    ImageTemplate,
+    CollectionTemplate, DesignerTemplate, DesignersTemplate, ImageCollectionTemplate, ImageTemplate,
 };
 
 /// The default page size when `page_size` is absent.
@@ -592,11 +591,7 @@ async fn collection_detail(
         return Err(ApiError::not_found());
     };
     let page_size = page_size(query.page_size.as_deref())?;
-    let after = query
-        .cursor
-        .as_deref()
-        .map(cursor::decode_id)
-        .transpose()?;
+    let after = query.cursor.as_deref().map(cursor::decode_id).transpose()?;
     let image_collections = state
         .storage
         .admin_collection_image_collections(id, after, page_size)
