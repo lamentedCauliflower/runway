@@ -8,6 +8,9 @@ use crate::admin_catalogue::{
     HideState, ImageCollectionDetail, ImageCollectionItem, ImageDetail, ImageItem, RenditionItem,
     SourceLinkItem,
 };
+use crate::admin_clients::{
+    ApiKeyItem, ClientItem, ClientList, IssuedKeyItem, RegisterClientRequest,
+};
 use crate::admin_routes::{
     AdminList, AdminSummary, AuditEntry, AuditPage, AuditTarget, CreateAdminRequest, SessionInfo,
     SessionToken, SignInRequest,
@@ -32,6 +35,10 @@ use crate::workers::{
         crate::admin_routes::post_admin,
         crate::admin_routes::post_disable_admin,
         crate::admin_routes::get_audit,
+        crate::admin_clients::get_clients,
+        crate::admin_clients::post_client,
+        crate::admin_clients::post_client_key,
+        crate::admin_clients::post_revoke_key,
         crate::admin_catalogue::designers_json,
         crate::admin_catalogue::designer_json,
         crate::admin_catalogue::collection_json,
@@ -49,6 +56,11 @@ use crate::workers::{
         AuditEntry,
         AuditTarget,
         AuditPage,
+        RegisterClientRequest,
+        IssuedKeyItem,
+        ApiKeyItem,
+        ClientItem,
+        ClientList,
         ErrorBody,
         ErrorDetail,
         HideState,
