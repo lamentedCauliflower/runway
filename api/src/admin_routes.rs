@@ -476,27 +476,29 @@ pub async fn disable_admin_form(
     }
 }
 
-/// The dashboard's pause or resume of one Source, or the JSON API's, which
-/// call the same storage method.
+/// Pause or resume one Source through the storage method both the dashboard
+/// and the JSON API call.
+async fn set_source_pause(
+    state: &AdminState,
+    session: &AdminSession,
+    name: &str,
+    pause: bool,
+) -> Result<(), SourceControlError> {
+    if pause {
+        state.storage.pause_source(session.id, name).await
+    } else {
+        state.storage.resume_source(session.id, name).await
+    }
+}
+
+/// The dashboard's pause or resume of one Source.
 async fn source_control_form(
     state: &AdminState,
     session: &AdminSession,
     name: &str,
     pause: bool,
 ) -> Response {
-    let result = if pause {
-        state
-            .storage
-            .pause_source(session.id, name)
-            .await
-            .map(|_| ())
-    } else {
-        state
-            .storage
-            .resume_source(session.id, name)
-            .await
-            .map(|_| ())
-    };
+    let result = set_source_pause(state, session, name, pause).await;
     match result {
         Ok(()) => see_other("/"),
         Err(SourceControlError::NotFound(name)) => {
@@ -636,26 +638,15 @@ pub async fn post_resume_source(
     source_control_json(&state, &session, &name, false).await
 }
 
-/// The JSON API's pause or resume, which calls the dashboard's storage method.
+/// The JSON API's pause or resume, which answers with a status instead of a
+/// page.
 async fn source_control_json(
     state: &AdminState,
     session: &AdminSession,
     name: &str,
     pause: bool,
 ) -> Response {
-    let result = if pause {
-        state
-            .storage
-            .pause_source(session.id, name)
-            .await
-            .map(|_| ())
-    } else {
-        state
-            .storage
-            .resume_source(session.id, name)
-            .await
-            .map(|_| ())
-    };
+    let result = set_source_pause(state, session, name, pause).await;
     match result {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(SourceControlError::NotFound(_)) => ApiError::not_found().into_response(),

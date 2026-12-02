@@ -585,82 +585,74 @@ impl Storage {
 
     /// Pause a Source's crawl on behalf of the signed-in Admin, with the
     /// `source_paused` audit entry naming the Source in the same transaction.
-    /// `Ok(false)` when the Source was paused already: the pause stands and
-    /// nothing is logged, because the action changed nothing.
-    pub async fn pause_source(
-        &self,
-        actor_id: i64,
-        name: &str,
-    ) -> Result<bool, SourceControlError> {
-        let mut tx = self.pool.begin().await.map_err(source_control_error)?;
-        let source: i16 = sqlx::query_scalar!("SELECT id FROM source WHERE name = $1::text", name)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(source_control_error)?
-            .ok_or_else(|| SourceControlError::NotFound(name.to_string()))?;
-        let inserted = sqlx::query!(
-            "INSERT INTO source_pause (source_id, paused_by) VALUES ($1, $2)
-             ON CONFLICT (source_id) DO NOTHING",
-            source,
-            actor_id
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(source_control_error)?
-        .rows_affected();
-        if inserted == 0 {
-            return Ok(false);
-        }
-        let action: i64 = sqlx::query_scalar!(
-            "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'source_paused')
-             RETURNING id",
-            actor_id
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(source_control_error)?;
-        sqlx::query!(
-            "INSERT INTO admin_action_source (action_id, source_id) VALUES ($1, $2)",
-            action,
-            source
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(source_control_error)?;
-        tx.commit().await.map_err(source_control_error)?;
-        Ok(true)
+    /// An already paused Source stays paused and nothing is logged, because
+    /// the action changed nothing.
+    pub async fn pause_source(&self, actor_id: i64, name: &str) -> Result<(), SourceControlError> {
+        self.set_source_pause(actor_id, name, true).await
     }
 
     /// Resume a Source's crawl on behalf of the signed-in Admin, with the
     /// `source_resumed` audit entry naming the Source in the same transaction.
-    /// `Ok(false)` when the Source was not paused, so there was nothing to log.
-    pub async fn resume_source(
+    /// A Source that was not paused stays as it is and nothing is logged,
+    /// because there was nothing to resume.
+    pub async fn resume_source(&self, actor_id: i64, name: &str) -> Result<(), SourceControlError> {
+        self.set_source_pause(actor_id, name, false).await
+    }
+
+    /// Pause or resume a Source in one transaction with its audit entry, and
+    /// write neither when the Source was already in that state.
+    async fn set_source_pause(
         &self,
         actor_id: i64,
         name: &str,
-    ) -> Result<bool, SourceControlError> {
+        pause: bool,
+    ) -> Result<(), SourceControlError> {
         let mut tx = self.pool.begin().await.map_err(source_control_error)?;
         let source: i16 = sqlx::query_scalar!("SELECT id FROM source WHERE name = $1::text", name)
             .fetch_optional(&mut *tx)
             .await
             .map_err(source_control_error)?
             .ok_or_else(|| SourceControlError::NotFound(name.to_string()))?;
-        let deleted = sqlx::query!("DELETE FROM source_pause WHERE source_id = $1", source)
+        let changed = if pause {
+            sqlx::query!(
+                "INSERT INTO source_pause (source_id, paused_by) VALUES ($1, $2)
+             ON CONFLICT (source_id) DO NOTHING",
+                source,
+                actor_id
+            )
             .execute(&mut *tx)
             .await
             .map_err(source_control_error)?
-            .rows_affected();
-        if deleted == 0 {
-            return Ok(false);
+            .rows_affected()
+        } else {
+            sqlx::query!("DELETE FROM source_pause WHERE source_id = $1", source)
+                .execute(&mut *tx)
+                .await
+                .map_err(source_control_error)?
+                .rows_affected()
+        };
+        if changed == 0 {
+            return Ok(());
         }
-        let action: i64 = sqlx::query_scalar!(
-            "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'source_resumed')
+        let action: i64 = if pause {
+            sqlx::query_scalar!(
+                "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'source_paused')
              RETURNING id",
-            actor_id
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(source_control_error)?;
+                actor_id
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(source_control_error)?
+        } else {
+            sqlx::query_scalar!(
+                "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'source_resumed')
+             RETURNING id",
+                actor_id
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(source_control_error)?
+        };
         sqlx::query!(
             "INSERT INTO admin_action_source (action_id, source_id) VALUES ($1, $2)",
             action,
@@ -669,8 +661,7 @@ impl Storage {
         .execute(&mut *tx)
         .await
         .map_err(source_control_error)?;
-        tx.commit().await.map_err(source_control_error)?;
-        Ok(true)
+        tx.commit().await.map_err(source_control_error)
     }
 
     /// Set the Storage Budget on behalf of the signed-in Admin, with the
