@@ -4,7 +4,7 @@
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use sqlx::PgConnection;
+use sqlx::{AssertSqlSafe, PgConnection};
 
 use crate::{Storage, WorkQueue};
 
@@ -1118,6 +1118,7 @@ use crate::{Category, Designer, Gender, ImageCollectionKind, Season, SeasonTerm}
 struct HideRow {
     hidden_by: String,
     reason: Option<String>,
+    direct: bool,
 }
 
 /// Why a record is Hidden: the Admin who hid it, the reason when one was
@@ -1128,6 +1129,8 @@ pub struct AdminHide {
     pub hidden: bool,
     pub hidden_by: String,
     pub reason: String,
+    /// The record itself has the Hidden row, not one above it.
+    pub direct: bool,
 }
 
 /// A Designer as the Console lists it, with its Merge pointer and Hide state.
@@ -1236,7 +1239,325 @@ pub struct AdminImageDetail {
     pub collection: AdminCollection,
 }
 
+/// The kind of catalogue record an Admin hides or unhides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordKind {
+    Designer,
+    Collection,
+    ImageCollection,
+    Image,
+}
+
+impl RecordKind {
+    /// The table name, which is also the kind's name in the audit log.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Designer => "designer",
+            Self::Collection => "collection",
+            Self::ImageCollection => "image_collection",
+            Self::Image => "image",
+        }
+    }
+
+    /// The record's name in a sentence, such as "Image Collection".
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Designer => "Designer",
+            Self::Collection => "Collection",
+            Self::ImageCollection => "Image Collection",
+            Self::Image => "Image",
+        }
+    }
+
+    fn id_column(self) -> &'static str {
+        match self {
+            Self::Designer => "designer_id",
+            Self::Collection => "collection_id",
+            Self::ImageCollection => "image_collection_id",
+            Self::Image => "image_id",
+        }
+    }
+}
+
+/// Why an Admin could not hide or unhide a record.
+#[derive(Debug)]
+pub enum HideRecordError {
+    /// No record of that kind has the id.
+    NotFound,
+    /// A merged record is hidden through the record it was merged into.
+    MergedInto {
+        kind: RecordKind,
+        id: i64,
+    },
+    /// A reason must be at most 2000 characters.
+    InvalidReason,
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for HideRecordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => write!(f, "no such record"),
+            Self::MergedInto { kind, id } => write!(
+                f,
+                "that {} is merged into {} {id}; hide {} {id} instead",
+                kind.label(),
+                kind.label(),
+                kind.label()
+            ),
+            Self::InvalidReason => write!(f, "the reason must be at most 2000 characters"),
+            Self::Other(_) => write!(f, "changing the record's Hidden state failed"),
+        }
+    }
+}
+
+impl std::error::Error for HideRecordError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Other(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
 impl Storage {
+    /// The Hide that applies to a record, itself or through what is above it.
+    pub async fn admin_hide(&self, kind: RecordKind, id: i64) -> Result<AdminHide> {
+        match kind {
+            RecordKind::Designer => self.designer_hide(id).await,
+            RecordKind::Collection => self.collection_hide(id).await,
+            RecordKind::ImageCollection => self.image_collection_hide(id).await,
+            RecordKind::Image => self.image_hide(id).await,
+        }
+    }
+
+    /// Hide a record on behalf of the signed-in Admin, with the
+    /// `record_hidden` audit entry naming it and the reason in the same
+    /// transaction. A record already Hidden is unchanged, and its current
+    /// state is answered.
+    pub async fn hide_record(
+        &self,
+        actor_id: i64,
+        kind: RecordKind,
+        id: i64,
+        reason: Option<&str>,
+    ) -> Result<AdminHide, HideRecordError> {
+        let reason = reason.map(str::trim).filter(|reason| !reason.is_empty());
+        if reason.is_some_and(|reason| reason.chars().count() > 2000) {
+            return Err(HideRecordError::InvalidReason);
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+
+        match kind {
+            RecordKind::Designer | RecordKind::Collection => {
+                let query = format!("SELECT merged_into_id FROM {} WHERE id = $1", kind.as_str());
+                let merged: Option<Option<i64>> = sqlx::query_scalar(AssertSqlSafe(query))
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+                let Some(merged) = merged else {
+                    return Err(HideRecordError::NotFound);
+                };
+                if let Some(survivor) = merged {
+                    return Err(HideRecordError::MergedInto { kind, id: survivor });
+                }
+            }
+            RecordKind::ImageCollection | RecordKind::Image => {
+                let query = format!(
+                    "SELECT EXISTS (SELECT 1 FROM {} WHERE id = $1)",
+                    kind.as_str()
+                );
+                let exists: bool = sqlx::query_scalar(AssertSqlSafe(query))
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+                if !exists {
+                    return Err(HideRecordError::NotFound);
+                }
+            }
+        }
+
+        let hidden_query = format!(
+            "SELECT EXISTS (SELECT 1 FROM {}_hidden WHERE {} = $1)",
+            kind.as_str(),
+            kind.id_column()
+        );
+        let hidden: bool = sqlx::query_scalar(AssertSqlSafe(hidden_query))
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        if hidden {
+            tx.rollback()
+                .await
+                .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+            return self
+                .admin_hide(kind, id)
+                .await
+                .map_err(HideRecordError::Other);
+        }
+
+        let hide_query = format!(
+            "INSERT INTO {}_hidden ({}, hidden_by) VALUES ($1, $2)",
+            kind.as_str(),
+            kind.id_column()
+        );
+        sqlx::query(AssertSqlSafe(hide_query))
+            .bind(id)
+            .bind(actor_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        if let Some(reason) = reason {
+            let reason_query = format!(
+                "INSERT INTO {}_hidden_reason ({}, reason) VALUES ($1, $2)",
+                kind.as_str(),
+                kind.id_column()
+            );
+            sqlx::query(AssertSqlSafe(reason_query))
+                .bind(id)
+                .bind(reason)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        }
+
+        let action: i64 = sqlx::query_scalar(
+            "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'record_hidden')
+             RETURNING id",
+        )
+        .bind(actor_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        let target_query = if matches!(kind, RecordKind::Designer | RecordKind::Collection) {
+            format!(
+                "INSERT INTO admin_action_{} (action_id, {}, role)
+                 VALUES ($1, $2, 'subject')",
+                kind.as_str(),
+                kind.id_column()
+            )
+        } else {
+            format!(
+                "INSERT INTO admin_action_{} (action_id, {}) VALUES ($1, $2)",
+                kind.as_str(),
+                kind.id_column()
+            )
+        };
+        sqlx::query(AssertSqlSafe(target_query))
+            .bind(action)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        if let Some(reason) = reason {
+            sqlx::query("INSERT INTO admin_action_hide_reason (action_id, reason) VALUES ($1, $2)")
+                .bind(action)
+                .bind(reason)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        self.admin_hide(kind, id)
+            .await
+            .map_err(HideRecordError::Other)
+    }
+
+    /// Unhide a record on behalf of the signed-in Admin, deleting its Hidden
+    /// row and the reason with it, and writing `record_unhidden` in the same
+    /// transaction. A record with no Hidden row of its own is unchanged.
+    pub async fn unhide_record(
+        &self,
+        actor_id: i64,
+        kind: RecordKind,
+        id: i64,
+    ) -> Result<AdminHide, HideRecordError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        let exists_query = format!(
+            "SELECT EXISTS (SELECT 1 FROM {} WHERE id = $1)",
+            kind.as_str()
+        );
+        let exists: bool = sqlx::query_scalar(AssertSqlSafe(exists_query))
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        if !exists {
+            return Err(HideRecordError::NotFound);
+        }
+
+        let unhide_query = format!(
+            "DELETE FROM {}_hidden WHERE {} = $1 RETURNING {}",
+            kind.as_str(),
+            kind.id_column(),
+            kind.id_column()
+        );
+        let deleted: Option<i64> = sqlx::query_scalar(AssertSqlSafe(unhide_query))
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        if deleted.is_none() {
+            tx.rollback()
+                .await
+                .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+            return self
+                .admin_hide(kind, id)
+                .await
+                .map_err(HideRecordError::Other);
+        }
+
+        let action: i64 = sqlx::query_scalar(
+            "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'record_unhidden')
+             RETURNING id",
+        )
+        .bind(actor_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        let target_query = if matches!(kind, RecordKind::Designer | RecordKind::Collection) {
+            format!(
+                "INSERT INTO admin_action_{} (action_id, {}, role)
+                 VALUES ($1, $2, 'subject')",
+                kind.as_str(),
+                kind.id_column()
+            )
+        } else {
+            format!(
+                "INSERT INTO admin_action_{} (action_id, {}) VALUES ($1, $2)",
+                kind.as_str(),
+                kind.id_column()
+            )
+        };
+        sqlx::query(AssertSqlSafe(target_query))
+            .bind(action)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+
+        tx.commit()
+            .await
+            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        self.admin_hide(kind, id)
+            .await
+            .map_err(HideRecordError::Other)
+    }
+
     /// The Hide that applies to a Designer: its own or its Merge survivor's.
     async fn designer_hide(&self, id: i64) -> Result<AdminHide> {
         let row = sqlx::query_as!(
@@ -1252,7 +1573,10 @@ impl Storage {
                   JOIN chain ON d.id = chain.merged_into_id
             )
             SELECT a.login::text AS "hidden_by!",
-                   r.reason::text AS "reason"
+                   r.reason::text AS "reason",
+                   EXISTS (
+                     SELECT 1 FROM designer_hidden d WHERE d.designer_id = $1
+                   ) AS "direct!"
               FROM chain
               JOIN designer_hidden h ON h.designer_id = chain.id
               JOIN admin a ON a.id = h.hidden_by
@@ -1292,7 +1616,10 @@ impl Storage {
                   JOIN designer_chain dc ON d.id = dc.merged_into_id
             )
             SELECT a.login::text AS "hidden_by!",
-                   hide.reason::text AS "reason"
+                   hide.reason::text AS "reason",
+                   EXISTS (
+                     SELECT 1 FROM collection_hidden d WHERE d.collection_id = $1
+                   ) AS "direct!"
               FROM (
                     SELECT ch.id AS hidden_id, 'collection'::text AS kind
                       FROM chain ch
@@ -1354,7 +1681,11 @@ impl Storage {
                   JOIN designer_chain dc ON d.id = dc.merged_into_id
             )
             SELECT a.login::text AS "hidden_by!",
-                   hide.reason::text AS "reason"
+                   hide.reason::text AS "reason",
+                   EXISTS (
+                     SELECT 1 FROM image_collection_hidden d
+                      WHERE d.image_collection_id = $1
+                   ) AS "direct!"
               FROM (
                     SELECT $1::bigint AS hidden_id,
                            'image_collection'::text AS kind
@@ -1435,7 +1766,10 @@ impl Storage {
                   JOIN designer_chain dc ON d.id = dc.merged_into_id
             )
             SELECT a.login::text AS "hidden_by!",
-                   hide.reason::text AS "reason"
+                   hide.reason::text AS "reason",
+                   EXISTS (
+                     SELECT 1 FROM image_hidden d WHERE d.image_id = $1
+                   ) AS "direct!"
               FROM (
                     SELECT $1::bigint AS hidden_id, 'image'::text AS kind
                     UNION ALL
@@ -2053,6 +2387,7 @@ fn hide_from(row: Option<HideRow>) -> AdminHide {
             hidden: true,
             hidden_by: row.hidden_by.to_string(),
             reason: row.reason.unwrap_or_default(),
+            direct: row.direct,
         },
         None => AdminHide::default(),
     }

@@ -2,12 +2,26 @@
 
 {% block content %}
 <p><a href="/designers">Designers</a></p>
+{% if !error.is_empty() %}<p class="error">{{ error }}</p>{% endif %}
 <h1>{{ designer.name }}</h1>
 {% if designer.merged_into.is_some() %}
 <p class="merged">Merged into <a href="/designers/{{ designer.merged_into.as_ref().unwrap() }}">Designer {{ designer.merged_into.as_ref().unwrap() }}</a>.</p>
 {% endif %}
 {% if designer.hidden.hidden %}
 <p class="hidden">Hidden by {{ designer.hidden.hidden_by }}{% if !designer.hidden.reason.is_empty() %} — reason: {{ designer.hidden.reason }}{% endif %}</p>
+{% endif %}
+{% if designer.hidden.direct %}
+<form method="post" action="/designers/{{ designer.id }}/unhide">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit">Unhide</button>
+</form>
+{% else %}
+<form method="post" action="/designers/{{ designer.id }}/hide">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label for="reason">Reason (optional)</label>
+<input id="reason" name="reason">
+<button type="submit">Hide</button>
+</form>
 {% endif %}
 <h2>Source Links</h2>
 {% if source_links.is_empty() %}

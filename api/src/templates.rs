@@ -109,6 +109,7 @@ pub struct DesignerTemplate<'a> {
     pub source_links: &'a [SourceLinkItem],
     pub collections: &'a [CollectionItem],
     pub next_url: &'a str,
+    pub error: &'a str,
 }
 
 /// One Collection's page.
@@ -119,6 +120,7 @@ pub struct CollectionTemplate<'a> {
     pub collection: &'a CollectionItem,
     pub image_collections: &'a [ImageCollectionItem],
     pub next_url: &'a str,
+    pub error: &'a str,
 }
 
 /// One Image Collection's page.
@@ -130,6 +132,7 @@ pub struct ImageCollectionTemplate<'a> {
     pub collection: &'a CollectionItem,
     pub images: &'a [ImageItem],
     pub next_url: &'a str,
+    pub error: &'a str,
 }
 
 /// One Image's page.
@@ -138,6 +141,7 @@ pub struct ImageCollectionTemplate<'a> {
 pub struct ImageTemplate<'a> {
     pub csrf_token: &'a str,
     pub detail: &'a crate::admin_catalogue::ImageDetail,
+    pub error: &'a str,
 }
 
 use crate::admin_clients::{ClientItem, IssuedKeyItem};
