@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                    SELECT image_ref, order_key FROM image_download_work\n                     WHERE id = $1 AND source_id = $2::smallint\n                       AND state = 'failed'\n                    ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "image_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "image_download_work",
+            "name": "image_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "order_key",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "image_download_work",
+            "name": "order_key"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int2"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "3c6f87982aa30d44afc37ccc7b25ddb040ba088f942fc0ee04490ad02124a08a"
+}

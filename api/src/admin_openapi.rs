@@ -16,6 +16,7 @@ use crate::admin_routes::{
     SessionToken, SignInRequest,
 };
 use crate::error::{ErrorBody, ErrorDetail};
+use crate::failed_work::{FailedWorkItem, FailedWorkList, RetryResult};
 use crate::workers::{
     Dashboard, HeartbeatQueue, HeartbeatQueues, SourceQueues, SourceView, WorkQueue, WorkerView,
 };
@@ -35,6 +36,9 @@ use crate::workers::{
         crate::admin_routes::post_admin,
         crate::admin_routes::post_disable_admin,
         crate::admin_routes::get_audit,
+        crate::failed_work::list_json,
+        crate::failed_work::retry_all_json,
+        crate::failed_work::retry_one_json,
         crate::admin_clients::get_clients,
         crate::admin_clients::post_client,
         crate::admin_clients::post_client_key,
@@ -64,6 +68,9 @@ use crate::workers::{
         AuditEntry,
         AuditTarget,
         AuditPage,
+        FailedWorkItem,
+        FailedWorkList,
+        RetryResult,
         RegisterClientRequest,
         IssuedKeyItem,
         ApiKeyItem,

@@ -10,6 +10,7 @@ use aws_sdk_s3::config::{Credentials, Region};
 use aws_sdk_s3::primitives::ByteStream;
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
+use sqlx::PgConnection;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
@@ -291,6 +292,33 @@ pub struct Heartbeat {
 pub struct StoredRendition {
     pub added_bytes: i64,
     pub created: bool,
+}
+
+/// Which of 0007's three work queues, as 0023's `work_queue` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkQueue {
+    ListingPage,
+    ImageCollectionFetch,
+    ImageDownload,
+}
+
+impl WorkQueue {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ListingPage => "listing_page",
+            Self::ImageCollectionFetch => "image_collection_fetch",
+            Self::ImageDownload => "image_download",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "listing_page" => Some(Self::ListingPage),
+            "image_collection_fetch" => Some(Self::ImageCollectionFetch),
+            "image_download" => Some(Self::ImageDownload),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -584,33 +612,16 @@ impl Storage {
     /// failed, so it gets a new round of attempts. Returns how many became
     /// pending.
     pub async fn retry_failed_image_collection_fetches(&self, source_id: i16) -> Result<usize> {
-        let enqueued = sqlx::query_scalar!(
-            r#"
-            INSERT INTO image_collection_fetch_work
-                (source_id, image_collection_ref, order_key)
-            SELECT DISTINCT ON (w.image_collection_ref)
-                   w.source_id, w.image_collection_ref, w.order_key
-              FROM image_collection_fetch_work w
-             WHERE w.source_id = $1::smallint
-               AND w.state = 'failed'
-               AND NOT EXISTS (
-                   SELECT 1
-                     FROM image_collection ic
-                     JOIN image_collection_check k ON k.image_collection_id = ic.id
-                    WHERE ic.source_id = w.source_id
-                      AND ic.ref = w.image_collection_ref)
-             ORDER BY w.image_collection_ref, w.id DESC
-            ON CONFLICT (source_id, image_collection_ref)
-                WHERE state IN ('queued', 'running')
-            DO NOTHING
-            RETURNING id
-            "#,
-            source_id
-        )
-        .fetch_all(&self.pool)
-        .await
-        .context("enqueuing the failed Fetches again")?;
-        Ok(enqueued.len())
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("starting the failed Fetches' retry")?;
+        let enqueued = enqueue_failed_fetches(&mut tx, source_id).await?;
+        tx.commit()
+            .await
+            .context("committing the failed Fetches' retry")?;
+        Ok(enqueued)
     }
 
     /// Enqueue one listing page; a page already pending is a no-op.
@@ -1266,29 +1277,16 @@ impl Storage {
     /// full Rendition alone can be left behind by a failed unit's second half.
     /// Returns how many became pending.
     pub async fn retry_failed_image_downloads(&self, source_id: i16) -> Result<usize> {
-        let enqueued = sqlx::query_scalar!(
-            r#"
-            INSERT INTO image_download_work (source_id, image_ref, order_key)
-            SELECT DISTINCT ON (w.image_ref) w.source_id, w.image_ref, w.order_key
-              FROM image_download_work w
-              JOIN image i ON i.source_id = w.source_id AND i.ref = w.image_ref
-             WHERE w.source_id = $1::smallint
-               AND w.state = 'failed'
-               AND NOT EXISTS (
-                   SELECT 1 FROM rendition r
-                    WHERE r.image_id = i.id AND r.kind = 'thumbnail'::rendition_kind)
-             ORDER BY w.image_ref, w.id DESC
-            ON CONFLICT (source_id, image_ref)
-                WHERE state IN ('queued', 'running')
-            DO NOTHING
-            RETURNING id
-            "#,
-            source_id
-        )
-        .fetch_all(&self.pool)
-        .await
-        .context("enqueuing the failed Image downloads again")?;
-        Ok(enqueued.len())
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("starting the failed downloads' retry")?;
+        let enqueued = enqueue_failed_downloads(&mut tx, source_id).await?;
+        tx.commit()
+            .await
+            .context("committing the failed downloads' retry")?;
+        Ok(enqueued)
     }
 
     /// How many of the Source's units are running, over every queue.
@@ -1895,6 +1893,95 @@ async fn upsert_image_collection(
             descriptor.source_ref
         )
     })
+}
+
+/// Enqueue every failed listing page again, newest failed row per URL and
+/// Crawl Order key. A page already pending is left alone.
+pub(crate) async fn enqueue_failed_listing_pages(
+    conn: &mut PgConnection,
+    source_id: i16,
+) -> Result<usize> {
+    let enqueued = sqlx::query_scalar!(
+        r#"
+        INSERT INTO listing_page_work (source_id, url, order_key)
+        SELECT DISTINCT ON (w.url) w.source_id, w.url, w.order_key
+          FROM listing_page_work w
+         WHERE w.source_id = $1::smallint
+           AND w.state = 'failed'
+         ORDER BY w.url, w.id DESC
+        ON CONFLICT (source_id, url)
+            WHERE state IN ('queued', 'running')
+        DO NOTHING
+        RETURNING id
+        "#,
+        source_id
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .context("enqueuing the failed listing pages again")?;
+    Ok(enqueued.len())
+}
+
+pub(crate) async fn enqueue_failed_fetches(
+    conn: &mut PgConnection,
+    source_id: i16,
+) -> Result<usize> {
+    let enqueued = sqlx::query_scalar!(
+        r#"
+        INSERT INTO image_collection_fetch_work
+            (source_id, image_collection_ref, order_key)
+        SELECT DISTINCT ON (w.image_collection_ref)
+               w.source_id, w.image_collection_ref, w.order_key
+          FROM image_collection_fetch_work w
+         WHERE w.source_id = $1::smallint
+           AND w.state = 'failed'
+           AND NOT EXISTS (
+               SELECT 1
+                 FROM image_collection ic
+                 JOIN image_collection_check k ON k.image_collection_id = ic.id
+                WHERE ic.source_id = w.source_id
+                  AND ic.ref = w.image_collection_ref)
+         ORDER BY w.image_collection_ref, w.id DESC
+        ON CONFLICT (source_id, image_collection_ref)
+            WHERE state IN ('queued', 'running')
+        DO NOTHING
+        RETURNING id
+        "#,
+        source_id
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .context("enqueuing the failed Fetches again")?;
+    Ok(enqueued.len())
+}
+
+pub(crate) async fn enqueue_failed_downloads(
+    conn: &mut PgConnection,
+    source_id: i16,
+) -> Result<usize> {
+    let enqueued = sqlx::query_scalar!(
+        r#"
+        INSERT INTO image_download_work (source_id, image_ref, order_key)
+        SELECT DISTINCT ON (w.image_ref) w.source_id, w.image_ref, w.order_key
+          FROM image_download_work w
+          JOIN image i ON i.source_id = w.source_id AND i.ref = w.image_ref
+         WHERE w.source_id = $1::smallint
+           AND w.state = 'failed'
+           AND NOT EXISTS (
+               SELECT 1 FROM rendition r
+                WHERE r.image_id = i.id AND r.kind = 'thumbnail'::rendition_kind)
+         ORDER BY w.image_ref, w.id DESC
+        ON CONFLICT (source_id, image_ref)
+            WHERE state IN ('queued', 'running')
+        DO NOTHING
+        RETURNING id
+        "#,
+        source_id
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .context("enqueuing the failed Image downloads again")?;
+    Ok(enqueued.len())
 }
 
 /// Enqueue a Fetch for an Image Collection that has never been checked.

@@ -1,0 +1,37 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO listing_page_work (source_id, url, order_key)\n                     VALUES ($1::smallint, $2, $3)\n                     ON CONFLICT (source_id, url)\n                         WHERE state IN ('queued', 'running')\n                     DO NOTHING\n                     RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "listing_page_work",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int2",
+        {
+          "Custom": {
+            "name": "http_url",
+            "kind": {
+              "Domain": "Text"
+            }
+          }
+        },
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2553d2bf5769589697c862ea30086fc60d0f55e43a54c5d2e33dab82702b4fa2"
+}
