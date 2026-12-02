@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+
+{% block content %}
+<nav><a href="/">Home</a> <a href="/designers">Browse the catalogue</a> <a href="/audit">Audit log</a></nav>
+<h1>Merge Candidates</h1>
+<form method="get" action="/merge-candidates">
+  <label for="threshold">Names at least this similar</label>
+  <input id="threshold" name="threshold" value="{{ threshold }}" size="4">
+  <button type="submit">Show</button>
+</form>
+{% if !error.is_empty() %}
+<p class="error">{{ error }}</p>
+{% endif %}
+{% if candidates.is_empty() %}
+<p>No Merge Candidates at this threshold.</p>
+{% else %}
+{% for candidate in candidates %}
+<section class="candidate">
+  <h2>{{ candidate.designer.name }} / {{ candidate.other.name }}</h2>
+  <p>Similarity {{ candidate.similarity }}</p>
+  <div class="designer">
+    <h3>{{ candidate.designer.name }} ({{ candidate.designer.collection_count }} Collections)</h3>
+    <p>Sources: {% for name in candidate.designer.source_names %}{{ name }}{% if !loop.last %}, {% endif %}{% endfor %}</p>
+    {% for sha256 in candidate.designer.thumbnails %}
+    <img src="/renditions/{{ sha256 }}" alt="" width="120">
+    {% endfor %}
+  </div>
+  <div class="other">
+    <h3>{{ candidate.other.name }} ({{ candidate.other.collection_count }} Collections)</h3>
+    <p>Sources: {% for name in candidate.other.source_names %}{{ name }}{% if !loop.last %}, {% endif %}{% endfor %}</p>
+    {% for sha256 in candidate.other.thumbnails %}
+    <img src="/renditions/{{ sha256 }}" alt="" width="120">
+    {% endfor %}
+  </div>
+  <form method="post" action="/merge-candidates/approve">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="designer_id" value="{{ candidate.designer.id }}">
+    <input type="hidden" name="other_designer_id" value="{{ candidate.other.id }}">
+    <label>
+      <input type="radio" name="survivor_id" value="{{ candidate.designer.id }}" {% if candidate.designer.collection_count >= candidate.other.collection_count %}checked{% endif %}>
+      Keep {{ candidate.designer.name }}
+    </label>
+    <label>
+      <input type="radio" name="survivor_id" value="{{ candidate.other.id }}" {% if candidate.other.collection_count > candidate.designer.collection_count %}checked{% endif %}>
+      Keep {{ candidate.other.name }}
+    </label>
+    <button type="submit">Approve</button>
+  </form>
+  <form method="post" action="/merge-candidates/reject">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="designer_id" value="{{ candidate.designer.id }}">
+    <input type="hidden" name="other_designer_id" value="{{ candidate.other.id }}">
+    <button type="submit">Reject</button>
+  </form>
+</section>
+{% endfor %}
+{% endif %}
+{% if !next_url.is_empty() %}
+<p><a href="{{ next_url }}">Next page</a></p>
+{% endif %}
+{% endblock %}

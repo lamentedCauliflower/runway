@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                SELECT designer_id AS \"designer_id!\", count(*) AS \"count!\"\n                  FROM collection\n                 WHERE designer_id = ANY($1)\n                   AND merged_into_id IS NULL\n                 GROUP BY designer_id\n                ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "designer_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "collection",
+            "name": "designer_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "2bcd46ca9709078970f747ef52e9cd5f3e00dd46fd6ff2011e61d281b2341eed"
+}

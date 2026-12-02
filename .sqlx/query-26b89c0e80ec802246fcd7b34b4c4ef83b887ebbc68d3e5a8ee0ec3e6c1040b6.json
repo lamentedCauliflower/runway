@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH candidates AS (\n              SELECT a.id AS designer_id,\n                     b.id AS other_designer_id,\n                     similarity(normalise_name(a.name), normalise_name(b.name))::real\n                       AS similarity\n                FROM designer a\n                JOIN designer b\n                  ON normalise_name(a.name) % normalise_name(b.name)\n                 AND a.id < b.id\n               WHERE a.merged_into_id IS NULL\n                 AND b.merged_into_id IS NULL\n                 AND designer_visible(a.id)\n                 AND designer_visible(b.id)\n                 AND NOT EXISTS (\n                   SELECT 1\n                     FROM merge_candidate_rejection r\n                    WHERE r.designer_id = a.id\n                      AND r.other_designer_id = b.id\n                 )\n            )\n            SELECT c.designer_id AS \"designer_id!\",\n                   c.other_designer_id AS \"other_designer_id!\",\n                   c.similarity AS \"similarity!\",\n                   a.name::text AS \"designer_name!\",\n                   b.name::text AS \"other_name!\"\n              FROM candidates c\n              JOIN designer a ON a.id = c.designer_id\n              JOIN designer b ON b.id = c.other_designer_id\n             WHERE ($1::real IS NULL\n                    OR c.similarity < $1\n                    OR (c.similarity = $1\n                        AND (c.designer_id > $2\n                             OR (c.designer_id = $2\n                                 AND c.other_designer_id > $3))))\n             ORDER BY c.similarity DESC, c.designer_id, c.other_designer_id\n             LIMIT $4\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "designer_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "designer",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "other_designer_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "designer",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "similarity!",
+        "type_info": "Float4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "designer_name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "other_name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Float4",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "26b89c0e80ec802246fcd7b34b4c4ef83b887ebbc68d3e5a8ee0ec3e6c1040b6"
+}

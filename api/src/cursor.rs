@@ -6,6 +6,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use runway_storage::admin::MergeCandidatePosition;
 use runway_storage::catalogue::{
     CollectionPosition, DesignerPosition, DesignerSearchPosition, ImagePosition,
     NewestImagePosition, ShuffleImagePosition,
@@ -104,6 +105,36 @@ pub fn decode_image(cursor: &str) -> Result<ImagePosition, ApiError> {
     Ok(ImagePosition {
         position: payload.position,
         id: payload.id,
+    })
+}
+
+/// The payload of a Merge Candidates cursor: the similarity and the pair ids
+/// that break its ties.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CandidatePayload {
+    similarity: f32,
+    designer: i64,
+    other: i64,
+}
+
+pub fn encode_merge_candidate(position: &MergeCandidatePosition) -> String {
+    let payload = CandidatePayload {
+        similarity: position.similarity,
+        designer: position.designer_id,
+        other: position.other_designer_id,
+    };
+    let bytes = serde_json::to_vec(&payload).expect("a cursor payload serialises");
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+pub fn decode_merge_candidate(cursor: &str) -> Result<MergeCandidatePosition, ApiError> {
+    let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| malformed())?;
+    let payload: CandidatePayload = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
+    Ok(MergeCandidatePosition {
+        similarity: payload.similarity,
+        designer_id: payload.designer,
+        other_designer_id: payload.other,
     })
 }
 
