@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+
+{% block content %}
+<nav><a href="/">Home</a> <a href="/admins">Admins</a> <a href="/audit">Audit log</a></nav>
+<h1>Clients</h1>
+{% if !error.is_empty() %}
+<p class="error">{{ error }}</p>
+{% endif %}
+{% if let Some(issued) = new_key %}
+<p class="key">New API key: <code>{{ issued.key }}</code></p>
+<p>This is the only time the full key is shown. Store it now.</p>
+{% endif %}
+<table>
+<thead><tr><th>Client</th><th>Registered</th><th>API keys</th></tr></thead>
+<tbody>
+{% for client in clients %}
+<tr>
+<td>{{ client.name }}</td>
+<td>{{ client.created_at }}</td>
+<td>
+<table>
+<thead><tr><th>Prefix</th><th>Created</th><th>Status</th><th></th></tr></thead>
+<tbody>
+{% for key in client.keys %}
+<tr>
+<td><code>{{ key.prefix }}</code></td>
+<td>{{ key.created_at }}</td>
+<td>{% if key.revoked %}revoked{% if let Some(at) = key.revoked_at %} at {{ at }}{% endif %}{% else %}active{% endif %}</td>
+<td>
+{% if !key.revoked %}
+<form method="post" action="/keys/{{ key.id }}/revoke">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit">Revoke</button>
+</form>
+{% endif %}
+</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+<form method="post" action="/clients/{{ client.id }}/keys">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit">Issue an API key</button>
+</form>
+</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+
+<h2>Register a Client</h2>
+<form method="post" action="/clients">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label for="name">Name</label>
+<input id="name" name="name" required>
+<button type="submit">Register</button>
+</form>
+{% endblock %}
