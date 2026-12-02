@@ -2,12 +2,26 @@
 
 {% block content %}
 <p><a href="/designers/{{ collection.designer_id }}">{{ collection.designer_name }}</a></p>
+{% if !error.is_empty() %}<p class="error">{{ error }}</p>{% endif %}
 <h1>{{ collection.season }}, {{ collection.category }}, {{ collection.gender }}</h1>
 {% if collection.merged_into.is_some() %}
 <p class="merged">Merged into Collection {{ collection.merged_into.as_ref().unwrap() }}.</p>
 {% endif %}
 {% if collection.hidden.hidden %}
 <p class="hidden">Hidden by {{ collection.hidden.hidden_by }}{% if !collection.hidden.reason.is_empty() %} — reason: {{ collection.hidden.reason }}{% endif %}</p>
+{% endif %}
+{% if collection.hidden.direct %}
+<form method="post" action="/collections/{{ collection.id }}/unhide">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit">Unhide</button>
+</form>
+{% else %}
+<form method="post" action="/collections/{{ collection.id }}/hide">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label for="reason">Reason (optional)</label>
+<input id="reason" name="reason">
+<button type="submit">Hide</button>
+</form>
 {% endif %}
 <h2>Image Collections</h2>
 {% if image_collections.is_empty() %}

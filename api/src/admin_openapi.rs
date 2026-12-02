@@ -5,8 +5,8 @@ use utoipa::openapi::OpenApi as Document;
 
 use crate::admin_catalogue::{
     CityItem, CollectionDetail, CollectionItem, DesignerDetail, DesignerItem, DesignerList,
-    DesignerMergeRequest, HideState, ImageCollectionDetail, ImageCollectionItem, ImageDetail,
-    ImageItem, RenditionItem, SourceLinkItem,
+    DesignerMergeRequest, HideRequest, HideState, ImageCollectionDetail, ImageCollectionItem,
+    ImageDetail, ImageItem, RenditionItem, SourceLinkItem,
 };
 use crate::admin_clients::{
     ApiKeyItem, ClientItem, ClientList, IssuedKeyItem, RegisterClientRequest,
@@ -45,6 +45,14 @@ use crate::workers::{
         crate::admin_catalogue::collection_json,
         crate::admin_catalogue::image_collection_json,
         crate::admin_catalogue::image_json,
+        crate::admin_catalogue::hide_designer_json,
+        crate::admin_catalogue::unhide_designer_json,
+        crate::admin_catalogue::hide_collection_json,
+        crate::admin_catalogue::unhide_collection_json,
+        crate::admin_catalogue::hide_image_collection_json,
+        crate::admin_catalogue::unhide_image_collection_json,
+        crate::admin_catalogue::hide_image_json,
+        crate::admin_catalogue::unhide_image_json,
         crate::workers::json,
     ),
     components(schemas(
@@ -65,6 +73,7 @@ use crate::workers::{
         ErrorBody,
         ErrorDetail,
         HideState,
+        HideRequest,
         DesignerItem,
         DesignerList,
         SourceLinkItem,

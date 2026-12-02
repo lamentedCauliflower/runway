@@ -2,9 +2,23 @@
 
 {% block content %}
 <p><a href="/collections/{{ collection.id }}">{{ collection.season }}, {{ collection.category }}, {{ collection.gender }}</a></p>
+{% if !error.is_empty() %}<p class="error">{{ error }}</p>{% endif %}
 <h1>{{ image_collection.kind }} images</h1>
 {% if image_collection.hidden.hidden %}
 <p class="hidden">Hidden by {{ image_collection.hidden.hidden_by }}{% if !image_collection.hidden.reason.is_empty() %} — reason: {{ image_collection.hidden.reason }}{% endif %}</p>
+{% endif %}
+{% if image_collection.hidden.direct %}
+<form method="post" action="/image-collections/{{ image_collection.id }}/unhide">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit">Unhide</button>
+</form>
+{% else %}
+<form method="post" action="/image-collections/{{ image_collection.id }}/hide">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label for="reason">Reason (optional)</label>
+<input id="reason" name="reason">
+<button type="submit">Hide</button>
+</form>
 {% endif %}
 {% if images.is_empty() %}
 <p>No Images.</p>
