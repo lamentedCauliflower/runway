@@ -579,11 +579,7 @@ impl std::error::Error for CollectionMergeError {
     }
 }
 
-fn collection_merge_error(
-    error: sqlx::Error,
-    survivor: i64,
-    merged: i64,
-) -> CollectionMergeError {
+fn collection_merge_error(error: sqlx::Error, survivor: i64, merged: i64) -> CollectionMergeError {
     if let sqlx::Error::Database(database) = &error {
         match database.constraint() {
             Some("collection_not_merged_into_itself") => {
@@ -1059,10 +1055,7 @@ impl Storage {
             ("Season", row.get::<bool, _>("same_season")),
             ("Category", row.get::<bool, _>("same_category")),
             ("Gender", row.get::<bool, _>("same_gender")),
-            (
-                "the Designer",
-                row.get::<bool, _>("same_designer"),
-            ),
+            ("the Designer", row.get::<bool, _>("same_designer")),
         ] {
             if !same {
                 return Err(CollectionMergeError::Mismatch(field));

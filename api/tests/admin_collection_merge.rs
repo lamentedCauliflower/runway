@@ -151,10 +151,7 @@ async fn a_merge_resolves_the_loser_to_the_survivor_with_both_image_collections(
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 
     let page = get_catalogue(&api, &format!("/v1/collections/{loser}")).await;
-    assert_eq!(
-        page["id"], survivor,
-        "the loser's id answers the survivor"
-    );
+    assert_eq!(page["id"], survivor, "the loser's id answers the survivor");
     let images: Vec<i64> = page["image_collections"]
         .as_array()
         .expect("the survivor's Image Collections")
@@ -229,12 +226,18 @@ async fn every_refusal_leaves_the_catalogue_and_audit_unchanged_with_its_message
     )
     .await;
 
-    let message = assert_refused(merge_json(&api, &token, survivor, survivor).await, "merge_into_self").await;
+    let message = assert_refused(
+        merge_json(&api, &token, survivor, survivor).await,
+        "merge_into_self",
+    )
+    .await;
     assert!(message.to_lowercase().contains("itself"), "{message}");
 
-    let message =
-        assert_refused(merge_json(&api, &token, survivor, other_designer_collection).await, "merge_mismatch")
-            .await;
+    let message = assert_refused(
+        merge_json(&api, &token, survivor, other_designer_collection).await,
+        "merge_mismatch",
+    )
+    .await;
     assert!(
         message.to_lowercase().contains("designer"),
         "the mismatch names the Designer: {message}"
@@ -250,7 +253,11 @@ async fn every_refusal_leaves_the_catalogue_and_audit_unchanged_with_its_message
         None,
     )
     .await;
-    let message = assert_refused(merge_json(&api, &token, survivor, wrong_season).await, "merge_mismatch").await;
+    let message = assert_refused(
+        merge_json(&api, &token, survivor, wrong_season).await,
+        "merge_mismatch",
+    )
+    .await;
     assert!(message.to_lowercase().contains("season"), "{message}");
 
     let wrong_category = seed_collection(
@@ -263,7 +270,11 @@ async fn every_refusal_leaves_the_catalogue_and_audit_unchanged_with_its_message
         None,
     )
     .await;
-    let message = assert_refused(merge_json(&api, &token, survivor, wrong_category).await, "merge_mismatch").await;
+    let message = assert_refused(
+        merge_json(&api, &token, survivor, wrong_category).await,
+        "merge_mismatch",
+    )
+    .await;
     assert!(message.to_lowercase().contains("category"), "{message}");
 
     let wrong_gender = seed_collection(
@@ -276,16 +287,31 @@ async fn every_refusal_leaves_the_catalogue_and_audit_unchanged_with_its_message
         None,
     )
     .await;
-    let message = assert_refused(merge_json(&api, &token, survivor, wrong_gender).await, "merge_mismatch").await;
+    let message = assert_refused(
+        merge_json(&api, &token, survivor, wrong_gender).await,
+        "merge_mismatch",
+    )
+    .await;
     assert!(message.to_lowercase().contains("gender"), "{message}");
 
     assert_eq!(
         merge_json(&api, &token, survivor, loser).await.status(),
         StatusCode::NO_CONTENT
     );
-    let message = assert_refused(merge_json(&api, &token, survivor, loser).await, "already_merged").await;
-    assert!(message.to_lowercase().contains("already merged"), "{message}");
-    let message = assert_refused(merge_json(&api, &token, loser, survivor).await, "merge_cycle").await;
+    let message = assert_refused(
+        merge_json(&api, &token, survivor, loser).await,
+        "already_merged",
+    )
+    .await;
+    assert!(
+        message.to_lowercase().contains("already merged"),
+        "{message}"
+    );
+    let message = assert_refused(
+        merge_json(&api, &token, loser, survivor).await,
+        "merge_cycle",
+    )
+    .await;
     assert!(message.to_lowercase().contains("chain"), "{message}");
 
     let hidden_loser_designer = seed_merged_designer(&env, "Hidden Old", root).await;
@@ -310,7 +336,10 @@ async fn every_refusal_leaves_the_catalogue_and_audit_unchanged_with_its_message
     )
     .await;
     hide_collection(&env, hidden_loser).await;
-    for (survivor_side, merged_side) in [(hidden_survivor, hidden_loser), (hidden_loser, hidden_survivor)] {
+    for (survivor_side, merged_side) in [
+        (hidden_survivor, hidden_loser),
+        (hidden_loser, hidden_survivor),
+    ] {
         let message = assert_refused(
             merge_json(&api, &token, survivor_side, merged_side).await,
             "merge_not_hidden",
@@ -321,26 +350,10 @@ async fn every_refusal_leaves_the_catalogue_and_audit_unchanged_with_its_message
 
     let hidden_designer = harness::seed_designer(&env, "Hidden House").await;
     let under_hidden = seed_merged_designer(&env, "Under Hidden", hidden_designer).await;
-    let under_collection = seed_collection(
-        &env,
-        under_hidden,
-        2023,
-        "cruise",
-        "swim",
-        "women",
-        None,
-    )
-    .await;
-    let hidden_root_collection = seed_collection(
-        &env,
-        hidden_designer,
-        2023,
-        "cruise",
-        "swim",
-        "women",
-        None,
-    )
-    .await;
+    let under_collection =
+        seed_collection(&env, under_hidden, 2023, "cruise", "swim", "women", None).await;
+    let hidden_root_collection =
+        seed_collection(&env, hidden_designer, 2023, "cruise", "swim", "women", None).await;
     hide_designer(&env, hidden_designer).await;
     let message = assert_refused(
         merge_json(&api, &token, hidden_root_collection, under_collection).await,
@@ -358,17 +371,19 @@ async fn every_refusal_leaves_the_catalogue_and_audit_unchanged_with_its_message
     );
     assert_eq!(entries[0]["kind"], "collections_merged");
 
-    let still: Option<i64> = sqlx::query_scalar("SELECT merged_into_id FROM collection WHERE id = $1")
-        .bind(loser)
-        .fetch_one(&env.pool)
-        .await
-        .expect("read the merged Collection");
+    let still: Option<i64> =
+        sqlx::query_scalar("SELECT merged_into_id FROM collection WHERE id = $1")
+            .bind(loser)
+            .fetch_one(&env.pool)
+            .await
+            .expect("read the merged Collection");
     assert_eq!(still, Some(survivor));
-    let none: Option<i64> = sqlx::query_scalar("SELECT merged_into_id FROM collection WHERE id = $1")
-        .bind(survivor)
-        .fetch_one(&env.pool)
-        .await
-        .expect("read the survivor Collection");
+    let none: Option<i64> =
+        sqlx::query_scalar("SELECT merged_into_id FROM collection WHERE id = $1")
+            .bind(survivor)
+            .fetch_one(&env.pool)
+            .await
+            .expect("read the survivor Collection");
     assert_eq!(none, None, "the refused Merges changed nothing");
 }
 
