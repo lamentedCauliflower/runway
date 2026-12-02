@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT EXISTS (\n                     SELECT 1 FROM admin_disabled d WHERE d.admin_id = a.id\n                   ) AS \"disabled!\"\n              FROM admin a\n             WHERE a.id = $1\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "disabled!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1c3a7a59ec113a06cd7e5c928dac1529ad1fecedd7eb393d4039b07e892cc594"
+}

@@ -89,6 +89,24 @@ pub fn admin_router(
     };
     let protected = Router::new()
         .route("/", get(admin_routes::home))
+        .route(
+            "/admins",
+            get(admin_routes::admins_page).post(admin_routes::create_admin_form),
+        )
+        .route(
+            "/admins/{id}/disable",
+            post(admin_routes::disable_admin_form),
+        )
+        .route("/audit", get(admin_routes::audit_page))
+        .route(
+            "/api/admins",
+            get(admin_routes::get_admins).post(admin_routes::post_admin),
+        )
+        .route(
+            "/api/admins/{id}/disable",
+            post(admin_routes::post_disable_admin),
+        )
+        .route("/api/audit", get(admin_routes::get_audit))
         .route("/designers", get(admin_catalogue::designers))
         .route("/designers/{id}", get(admin_catalogue::designer))
         .route("/collections/{id}", get(admin_catalogue::collection))

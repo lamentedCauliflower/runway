@@ -8,7 +8,10 @@ use crate::admin_catalogue::{
     HideState, ImageCollectionDetail, ImageCollectionItem, ImageDetail, ImageItem, RenditionItem,
     SourceLinkItem,
 };
-use crate::admin_routes::{SessionInfo, SessionToken, SignInRequest};
+use crate::admin_routes::{
+    AdminList, AdminSummary, AuditEntry, AuditPage, AuditTarget, CreateAdminRequest, SessionInfo,
+    SessionToken, SignInRequest,
+};
 use crate::error::{ErrorBody, ErrorDetail};
 use crate::workers::{
     Dashboard, HeartbeatQueue, HeartbeatQueues, SourceQueues, SourceView, WorkQueue, WorkerView,
@@ -25,6 +28,10 @@ use crate::workers::{
         crate::admin_routes::post_session,
         crate::admin_routes::get_session,
         crate::admin_routes::delete_session,
+        crate::admin_routes::get_admins,
+        crate::admin_routes::post_admin,
+        crate::admin_routes::post_disable_admin,
+        crate::admin_routes::get_audit,
         crate::admin_catalogue::designers_json,
         crate::admin_catalogue::designer_json,
         crate::admin_catalogue::collection_json,
@@ -36,6 +43,12 @@ use crate::workers::{
         SignInRequest,
         SessionToken,
         SessionInfo,
+        CreateAdminRequest,
+        AdminSummary,
+        AdminList,
+        AuditEntry,
+        AuditTarget,
+        AuditPage,
         ErrorBody,
         ErrorDetail,
         HideState,

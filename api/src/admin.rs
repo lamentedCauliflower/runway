@@ -45,6 +45,7 @@ const DUMMY_HASH: &str =
 /// The Admin behind a request, set by [`require_session`].
 #[derive(Clone, Debug)]
 pub struct AdminSession {
+    pub id: i64,
     pub login: String,
     /// The raw session token, from the cookie or the bearer header.
     pub token: String,
@@ -244,6 +245,7 @@ pub async fn require_session(
         Err(err) => return ApiError::internal(err).into_response(),
     };
     request.extensions_mut().insert(AdminSession {
+        id: admin_id,
         login,
         token,
         via_bearer,

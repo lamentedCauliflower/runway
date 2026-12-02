@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT t.action_id AS \"action_id!\", t.parameter AS \"parameter!\"\n              FROM (\n                SELECT action_id, 'storage budget ' || budget::text AS parameter\n                  FROM admin_action_storage_budget\n                UNION ALL\n                SELECT action_id,\n                       'retried ' || queue::text || ', enqueued '\n                         || enqueued::text\n                  FROM admin_action_work_retry\n                UNION ALL\n                SELECT action_id, 'reason ' || reason::text\n                  FROM admin_action_hide_reason\n              ) t\n             WHERE t.action_id = ANY($1)\n             ORDER BY t.action_id DESC, t.parameter\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "action_id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "parameter!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "3a756214b914b50f23c978d0e1d791ea04c108aedad744a0103226ebf554384e"
+}

@@ -594,7 +594,7 @@ fn designer_item(designer: runway_storage::Designer) -> DesignerItem {
     }
 }
 
-fn page_size(value: Option<&str>) -> Result<i64, ApiError> {
+pub(crate) fn page_size(value: Option<&str>) -> Result<i64, ApiError> {
     let Some(value) = value else {
         return Ok(DEFAULT_PAGE_SIZE);
     };

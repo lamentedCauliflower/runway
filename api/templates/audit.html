@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+
+{% block content %}
+<nav><a href="/">Home</a> <a href="/admins">Admins</a></nav>
+<h1>Audit log</h1>
+<table>
+<thead><tr><th>When</th><th>Admin</th><th>Kind</th><th>Targets</th><th>Parameters</th></tr></thead>
+<tbody>
+{% for entry in entries %}
+<tr>
+<td>{{ entry.acted_at }}</td>
+<td>{{ entry.admin }}</td>
+<td>{{ entry.kind }}</td>
+<td>{{ entry.targets }}</td>
+<td>{{ entry.parameters }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+{% if !next_cursor.is_empty() %}
+<p><a href="/audit?cursor={{ next_cursor }}">Older entries</a></p>
+{% endif %}
+{% endblock %}
