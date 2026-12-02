@@ -374,3 +374,88 @@ async fn every_refusal_leaves_the_catalogue_and_audit_unchanged_with_its_message
         "the page shows the refusal: {page}"
     );
 }
+
+/// The CSRF token a Designer page's Merge form carries.
+async fn designer_page_csrf(api: &Api, cookie: &str, designer: i64) -> String {
+    let page = client()
+        .get(api.admin_url(&format!("/designers/{designer}")))
+        .header(COOKIE, cookie)
+        .send()
+        .await
+        .expect("GET the Designer page")
+        .text()
+        .await
+        .expect("the page");
+    page.split("name=\"csrf_token\" value=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("the form's CSRF token")
+        .to_string()
+}
+
+#[tokio::test]
+async fn the_designer_page_merges_by_hand_and_chooses_the_survivor() {
+    let env = fresh_env().await;
+    assert!(
+        create_admin(&env, "alice", "a password")
+            .await
+            .status
+            .success()
+    );
+    let current = seed_designer(&env, "Current House").await;
+    let other = seed_designer(&env, "Other House").await;
+    let api = Api::start(&env, &[]).await;
+    let cookie = sign_in_cookie(&api, "alice", "a password").await;
+    let csrf = designer_page_csrf(&api, &cookie, current).await;
+
+    let body = serde_urlencoded::to_string([
+        ("csrf_token", csrf.as_str()),
+        ("other_designer_id", &other.to_string()),
+        ("survivor", "other"),
+    ])
+    .expect("a URL-encoded Merge form");
+    let response = client()
+        .post(api.admin_url(&format!("/designers/{current}/merge")))
+        .header(COOKIE, &cookie)
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
+        .await
+        .expect("POST the Merge form");
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response
+            .headers()
+            .get("location")
+            .and_then(|value| value.to_str().ok()),
+        Some(format!("/designers/{other}").as_str()),
+        "the page shows the survivor"
+    );
+
+    let merged_into: Option<i64> =
+        sqlx::query_scalar("SELECT merged_into_id FROM designer WHERE id = $1")
+            .bind(current)
+            .fetch_one(&env.pool)
+            .await
+            .expect("read the merged Designer");
+    assert_eq!(merged_into, Some(other));
+}
+
+#[tokio::test]
+async fn the_admin_openapi_document_describes_the_merge() {
+    let env = fresh_env().await;
+    let api = Api::start(&env, &[]).await;
+    let document: Value = client()
+        .get(api.admin_url("/api/openapi.json"))
+        .send()
+        .await
+        .expect("GET /api/openapi.json")
+        .json()
+        .await
+        .expect("the OpenAPI document");
+    assert!(
+        document["paths"]["/api/designers/merge"]["post"].is_object(),
+        "the document describes POST /api/designers/merge: {}",
+        document["paths"]
+    );
+}
