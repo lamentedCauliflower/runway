@@ -10,9 +10,6 @@
 {% if designer.hidden.hidden %}
 <p class="hidden">Hidden by {{ designer.hidden.hidden_by }}{% if !designer.hidden.reason.is_empty() %} — reason: {{ designer.hidden.reason }}{% endif %}</p>
 {% endif %}
-{% if designer.hidden.hidden %}
-<p class="hidden">Hidden by {{ designer.hidden.hidden_by }}{% if !designer.hidden.reason.is_empty() %} — reason: {{ designer.hidden.reason }}{% endif %}</p>
-{% endif %}
 <h2>Merge</h2>
 <form method="post" action="/designers/{{ designer.id }}/merge" onsubmit="return confirm('Merge these Designers? This cannot be undone.')">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
