@@ -23,7 +23,7 @@ At startup it connects to Postgres and S3 (waiting for them if they do not answe
 
 An Admin-set Storage Budget overrides `RUNWAY_STORAGE_BUDGET` ([ADR 0009](docs/adr/0009-worker-control-in-postgres.md)). It is a row in Postgres (`storage_budget_override`) that the Worker reads with each Heartbeat, so a change applies within `RUNWAY_HEARTBEAT_INTERVAL` (5 seconds by default), with no restart: raise it and the downloads resume, lower it and they stop. The override wins over the environment until it is cleared, and then `RUNWAY_STORAGE_BUDGET` applies again; to change the environment's value you still restart the Worker. The Heartbeat and the Console's Workers table show the budget in force. The Console shows the override but has no control to set or clear it yet.
 
-**Pause.** A Source's pause is a row in Postgres (`source_pause`) that the Worker reads in the same way. A paused Source starts no walk and claims no Fetch or download; units in flight finish, and the Worker's state reads `paused`. The pause survives a restart, and deleting the row resumes the crawl within `RUNWAY_HEARTBEAT_INTERVAL`. The Console shows it on its Workers page but has no control for it yet.
+**Pause.** A Source's pause is a row in Postgres (`source_pause`) that the Worker reads in the same way. A paused Source starts no walk and claims no new listing page, Fetch or download; units in flight finish, and the Worker's state reads `paused`. The pause survives a restart, and deleting the row resumes the crawl within `RUNWAY_HEARTBEAT_INTERVAL`. The Console shows it on its Workers page but has no control for it yet.
 
 **Politeness** ([ADR 0004](docs/adr/0004-crawling-firstview.md)). The Operator has firstVIEW's permission to crawl it, so the Worker does not obey firstVIEW's `robots.txt`; do not "fix" this. It has no fixed rate. One limit, at most `RUNWAY_CONCURRENCY` requests in flight, covers every request to the Source: listing pages, Image Collection pages and images. When the Source pushes back, with a 429, a 5xx, a timeout or a listing page with no count, the Worker halves the limit (down to 1) and pauses every request. The pause is random and grows exponentially from `RUNWAY_BACKOFF_BASE` up to `RUNWAY_BACKOFF_CAP`, and is never shorter than the response's `Retry-After`. After 20 successful requests in a row the limit grows by one, up to `RUNWAY_CONCURRENCY`. Requests send a common browser's User-Agent, not one that names the project.
 
@@ -33,7 +33,7 @@ An Admin-set Storage Budget overrides `RUNWAY_STORAGE_BUDGET` ([ADR 0009](docs/a
 
 **Logs** are one JSON line per event on stdout, each with its fields, including a `step`, under `fields` (`connect`, `migrate`, `discovery`, `progress`, `stop`, ...). Every `RUNWAY_PROGRESS_INTERVAL` a `step: "progress"` line carries the counts: Image Collections discovered and fetched, Images and bytes stored, the budget when one is set, the Source's current concurrency, and the queued and failed units of each queue.
 
-**Heartbeat.** Each start makes an instance id and writes one `worker_heartbeat` row, which it refreshes every `RUNWAY_HEARTBEAT_INTERVAL` with the state it is in (`starting`, `discovering`, `fetching` or `waiting_for_refresh`), the current concurrency and the figures of its progress line. It counts no large table for it: the running figures are in memory, and the counts of the small tables are those of the last progress line. A clean stop writes a final `stopping` row. Each write also reads the pause and the Storage Budget override, which is why they apply within one interval. The Storage Budget the Worker applies is in `worker_heartbeat_budget`, and no row means no budget. A failed write is logged and does not stop the crawl. The Admin Console reads these rows ([ADR 0009](docs/adr/0009-worker-control-in-postgres.md)).
+**Heartbeat.** Each start makes an instance id and writes one `worker_heartbeat` row, which it refreshes every `RUNWAY_HEARTBEAT_INTERVAL` with the state it is in (`starting`, `discovering`, `fetching`, `waiting_for_refresh`, `paused` or `at_storage_budget`), the current concurrency and the figures of its progress line. It counts no large table for it: the running figures are in memory, and the counts of the small tables are those of the last progress line. A clean stop writes a final `stopping` row. Each write also reads the pause and the Storage Budget override, which is why they apply within one interval. The Storage Budget the Worker applies is in `worker_heartbeat_budget`, and no row means no budget. A failed write is logged and does not stop the crawl. The Admin Console reads these rows ([ADR 0009](docs/adr/0009-worker-control-in-postgres.md)).
 
 **Migrations on a newer database.** The Worker, like `runway-api`, ignores applied migrations that are newer than itself, so it starts on a database that a later release has migrated. That holds from this release on; the Worker deployed before it refuses such a database ([the upgrade](#upgrading-the-deployed-stack)).
 
@@ -117,7 +117,7 @@ Compose publishes two ports, both on loopback only: **`127.0.0.1:8080`** is the 
 
 With the stack up on a fresh checkout:
 
-1. **Create the first Admin.** The password is read from stdin, not from an argument, and stored as an argon2id hash. A login is a lower-case ASCII letter, then up to 62 letters, digits, `.`, `_` or `-`.
+1. **Create the first Admin.** The password is read from stdin, not from an argument, and stored as an argon2id hash. A login is a lower-case ASCII letter, then up to 62 lower-case letters, digits, `.`, `_` or `-`.
 
    ```sh
    printf '%s' 'a-long-password' | docker compose run --rm -T api create-admin alice
@@ -125,7 +125,7 @@ With the stack up on a fresh checkout:
 
    It prints `created Admin alice (id 1)`, and exits non-zero with the reason when the login is taken or invalid or the password is empty. Once one Admin exists, create more in the Console.
 2. **Sign in.** Open <http://127.0.0.1:8081/sign-in> and sign in as `alice`. The home page shows the Workers table.
-3. **Register a Client and issue its key.** Open **Clients**, register a Client (a lower-case ASCII letter, then up to 62 letters, digits, `_` or `-`), then issue it a key. **The full key is shown once**, in the response that issues it; afterwards only its first 8 characters, the prefix, are listed. A lost key cannot be recovered: revoke it and issue another. Revoking a key stops it at once.
+3. **Register a Client and issue its key.** Open **Clients**, register a Client (a lower-case ASCII letter, then up to 62 lower-case letters, digits, `_` or `-`), then issue it a key. **The full key is shown once**, in the response that issues it; afterwards only its first 8 characters, the prefix, are listed. A lost key cannot be recovered: revoke it and issue another. Revoking a key stops it at once.
 4. **Call the API** with the key:
 
    ```sh
