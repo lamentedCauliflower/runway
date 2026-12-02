@@ -5,8 +5,8 @@ use utoipa::openapi::OpenApi as Document;
 
 use crate::admin_catalogue::{
     CityItem, CollectionDetail, CollectionItem, DesignerDetail, DesignerItem, DesignerList,
-    HideState, ImageCollectionDetail, ImageCollectionItem, ImageDetail, ImageItem, RenditionItem,
-    SourceLinkItem,
+    DesignerMergeRequest, HideState, ImageCollectionDetail, ImageCollectionItem, ImageDetail,
+    ImageItem, RenditionItem, SourceLinkItem,
 };
 use crate::admin_routes::{
     AdminList, AdminSummary, AuditEntry, AuditPage, AuditTarget, CreateAdminRequest, SessionInfo,
@@ -34,6 +34,7 @@ use crate::workers::{
         crate::admin_routes::get_audit,
         crate::admin_catalogue::designers_json,
         crate::admin_catalogue::designer_json,
+        crate::admin_catalogue::merge_designers_json,
         crate::admin_catalogue::collection_json,
         crate::admin_catalogue::image_collection_json,
         crate::admin_catalogue::image_json,
@@ -58,6 +59,7 @@ use crate::workers::{
         CityItem,
         CollectionItem,
         DesignerDetail,
+        DesignerMergeRequest,
         ImageCollectionItem,
         CollectionDetail,
         RenditionItem,

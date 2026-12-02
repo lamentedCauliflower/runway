@@ -8,7 +8,9 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::http::header::{self, HeaderValue};
 use axum::response::{Html, IntoResponse, Response};
-use runway_storage::admin::{AdminCollection, AdminDesigner, AdminImage, AdminImageCollection};
+use runway_storage::admin::{
+    AdminCollection, AdminDesigner, AdminImage, AdminImageCollection, DesignerMergeError,
+};
 use runway_storage::catalogue::CatalogueCity;
 use runway_storage::{Season, SeasonTerm};
 use serde::{Deserialize, Serialize};
@@ -88,6 +90,23 @@ pub struct DesignerDetail {
     pub source_links: Vec<SourceLinkItem>,
     pub collections: Vec<CollectionItem>,
     pub next_cursor: Option<String>,
+}
+
+/// The two Designers a manual Merge chooses between.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct DesignerMergeRequest {
+    /// The Designer that survives the Merge.
+    pub survivor_id: i64,
+    /// The Designer folded into the survivor.
+    pub merged_id: i64,
+}
+
+/// The Designer page's Merge form, with the current Designer as one side.
+#[derive(Debug, Deserialize)]
+pub struct DesignerMergeForm {
+    pub other_designer_id: i64,
+    /// `current` when this page's Designer survives, `other` when it is merged.
+    pub survivor: String,
 }
 
 /// One Image Collection in a list, marked when Hidden.
@@ -421,8 +440,19 @@ pub async fn designer(
     Query(query): Query<PageQuery>,
 ) -> Result<Response, ApiError> {
     let id = parse_id(&id)?;
+    designer_view(&state, &session, id, &query, "", StatusCode::OK).await
+}
+
+async fn designer_view(
+    state: &AdminState,
+    session: &AdminSession,
+    id: i64,
+    query: &PageQuery,
+    error: &str,
+    status: StatusCode,
+) -> Result<Response, ApiError> {
     let (designer, source_links, collections, next_cursor) =
-        designer_detail(&state, id, &query).await?;
+        designer_detail(state, id, query).await?;
     let next_url = next_cursor
         .as_deref()
         .map(|next| {
@@ -434,6 +464,11 @@ pub async fn designer(
             )
         })
         .unwrap_or_default();
+    let designers = state
+        .storage
+        .designers()
+        .await
+        .map_err(ApiError::internal)?;
     let csrf = admin::csrf_token(&session.token);
     render(
         &DesignerTemplate {
@@ -441,10 +476,114 @@ pub async fn designer(
             designer: &designer,
             source_links: &source_links,
             collections: &collections,
+            designers: &designers,
+            error,
             next_url: &next_url,
         },
-        StatusCode::OK,
+        status,
     )
+}
+
+fn redirect_to(to: &str) -> Response {
+    let mut response = StatusCode::SEE_OTHER.into_response();
+    response.headers_mut().insert(
+        header::LOCATION,
+        HeaderValue::from_str(to).expect("a Designer page path is a valid header value"),
+    );
+    response
+}
+
+fn designer_merge_api_error(error: DesignerMergeError) -> ApiError {
+    let message = error.to_string();
+    let (status, code) = match &error {
+        DesignerMergeError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+        DesignerMergeError::SelfMerge => (StatusCode::CONFLICT, "merge_into_self"),
+        DesignerMergeError::AlreadyMerged(_) => (StatusCode::CONFLICT, "already_merged"),
+        DesignerMergeError::Cycle { .. } => (StatusCode::CONFLICT, "merge_cycle"),
+        DesignerMergeError::Hidden => (StatusCode::CONFLICT, "merge_not_hidden"),
+        DesignerMergeError::Other(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+    };
+    match error {
+        DesignerMergeError::Other(error) => ApiError::internal(error),
+        _ => ApiError::new(status, code, message),
+    }
+}
+
+/// Merge one Designer into another from the Designer page's form.
+pub async fn merge_designer_form(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Path(id): Path<String>,
+    axum::Form(form): axum::Form<DesignerMergeForm>,
+) -> Response {
+    let Ok(id) = parse_id(&id) else {
+        return ApiError::not_found().into_response();
+    };
+    let (survivor, merged) = match form.survivor.as_str() {
+        "current" => (id, form.other_designer_id),
+        "other" => (form.other_designer_id, id),
+        _ => {
+            return ApiError::bad_request(
+                "invalid_survivor",
+                "survivor must be `current` or `other`",
+            )
+            .into_response();
+        }
+    };
+    match state
+        .storage
+        .merge_designers(session.id, survivor, merged)
+        .await
+    {
+        Ok(()) => redirect_to(&format!("/designers/{survivor}")),
+        Err(error) => {
+            if let DesignerMergeError::Other(ref err) = error {
+                tracing::error!(error = format!("{err:#}"), "merging Designers failed");
+            }
+            let status = match &error {
+                DesignerMergeError::NotFound(_) => StatusCode::NOT_FOUND,
+                DesignerMergeError::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                _ => StatusCode::CONFLICT,
+            };
+            let message = error.to_string();
+            let query = PageQuery {
+                page_size: None,
+                cursor: None,
+            };
+            match designer_view(&state, &session, id, &query, &message, status).await {
+                Ok(response) => response,
+                Err(error) => error.into_response(),
+            }
+        }
+    }
+}
+
+/// `POST /api/designers/merge`: fold one Designer into another, with the
+/// Collection cascade and the audit entries in one transaction.
+#[utoipa::path(
+    post,
+    path = "/api/designers/merge",
+    request_body = DesignerMergeRequest,
+    responses(
+        (status = 204, description = "the Designer is merged, with its Collections"),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn merge_designers_json(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Json(request): Json<DesignerMergeRequest>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .storage
+        .merge_designers(session.id, request.survivor_id, request.merged_id)
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(designer_merge_api_error)
 }
 
 async fn designer_detail(

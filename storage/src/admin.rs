@@ -428,6 +428,68 @@ impl std::error::Error for DisableAdminError {
     }
 }
 
+/// Why a manual Designer Merge was refused. Each has a message an Admin can
+/// act on, and a refusal changes neither the catalogue nor the audit log.
+#[derive(Debug)]
+pub enum DesignerMergeError {
+    /// No Designer has one of the ids.
+    NotFound(i64),
+    /// A Designer cannot be folded into itself.
+    SelfMerge,
+    /// The Designer to merge is already merged into another.
+    AlreadyMerged(i64),
+    /// Merging the two would make one Merge chain reach itself.
+    Cycle {
+        survivor: i64,
+        merged: i64,
+    },
+    /// Either Designer is Hidden, or under a Hidden record.
+    Hidden,
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for DesignerMergeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(id) => write!(f, "no Designer has the id {id}"),
+            Self::SelfMerge => write!(f, "a Designer cannot be merged into itself"),
+            Self::AlreadyMerged(id) => write!(f, "Designer {id} is already merged"),
+            Self::Cycle { survivor, merged } => write!(
+                f,
+                "merging Designer {merged} into Designer {survivor} would make its Merge chain reach itself"
+            ),
+            Self::Hidden => write!(
+                f,
+                "merging a Hidden Designer, or one under a Hidden record, is refused"
+            ),
+            Self::Other(_) => write!(f, "merging the Designers failed"),
+        }
+    }
+}
+
+impl std::error::Error for DesignerMergeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Other(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+fn designer_merge_error(error: sqlx::Error, survivor: i64, merged: i64) -> DesignerMergeError {
+    if let sqlx::Error::Database(database) = &error {
+        match database.constraint() {
+            Some("designer_not_merged_into_itself") => return DesignerMergeError::SelfMerge,
+            Some("merge_not_hidden") => return DesignerMergeError::Hidden,
+            _ => {}
+        }
+        if database.message().contains("reach itself") {
+            return DesignerMergeError::Cycle { survivor, merged };
+        }
+    }
+    DesignerMergeError::Other(anyhow::Error::new(error))
+}
+
 fn create_admin_error(login: &str, error: sqlx::Error) -> CreateAdminError {
     match &error {
         sqlx::Error::Database(database) => match database.constraint() {
@@ -551,6 +613,209 @@ impl Storage {
             .await
             .map_err(|error| DisableAdminError::Other(anyhow::Error::new(error)))?;
         Ok(())
+    }
+
+    /// Merge one Designer into another and cascade the loser's Collections
+    /// whose Season, Category and Gender match one of the survivor side's.
+    /// `survivor` and `merged` are both Designer ids; the loser's other
+    /// Collections stay where they are. The Merge, every Collection Merge and
+    /// their audit entries commit in one transaction, or not at all.
+    pub async fn merge_designers(
+        &self,
+        actor_id: i64,
+        survivor: i64,
+        merged: i64,
+    ) -> Result<(), DesignerMergeError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| designer_merge_error(error, survivor, merged))?;
+
+        let merged_parent: Option<Option<i64>> =
+            sqlx::query_scalar("SELECT merged_into_id FROM designer WHERE id = $1")
+                .bind(merged)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|error| designer_merge_error(error, survivor, merged))?;
+        let Some(merged_parent) = merged_parent else {
+            return Err(DesignerMergeError::NotFound(merged));
+        };
+        let survivor_parent: Option<Option<i64>> =
+            sqlx::query_scalar("SELECT merged_into_id FROM designer WHERE id = $1")
+                .bind(survivor)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|error| designer_merge_error(error, survivor, merged))?;
+        if survivor_parent.is_none() {
+            return Err(DesignerMergeError::NotFound(survivor));
+        }
+
+        if survivor == merged {
+            return Err(DesignerMergeError::SelfMerge);
+        }
+        if merged_parent.is_some() {
+            return Err(DesignerMergeError::AlreadyMerged(merged));
+        }
+
+        let visible: bool =
+            sqlx::query_scalar("SELECT designer_visible($1) AND designer_visible($2)")
+                .bind(survivor)
+                .bind(merged)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|error| designer_merge_error(error, survivor, merged))?;
+        if !visible {
+            return Err(DesignerMergeError::Hidden);
+        }
+
+        let cycle: bool = sqlx::query_scalar(
+            r#"
+            WITH RECURSIVE chain (id, merged_into_id) AS (
+                SELECT d.id, d.merged_into_id
+                  FROM designer d
+                 WHERE d.id = $1
+                UNION
+                SELECT d.id, d.merged_into_id
+                  FROM designer d
+                  JOIN chain ON d.id = chain.merged_into_id
+            )
+            SELECT EXISTS (SELECT 1 FROM chain WHERE id = $2)
+            "#,
+        )
+        .bind(survivor)
+        .bind(merged)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| designer_merge_error(error, survivor, merged))?;
+        if cycle {
+            return Err(DesignerMergeError::Cycle { survivor, merged });
+        }
+
+        // The loser side is the loser and every Designer merged into it; the
+        // survivor side is likewise the survivor and every Designer merged
+        // into it. A Collection Merge targets the survivor's own Collection
+        // when both sides have one. Read the sides before the loser points at
+        // the survivor, or the loser's side would grow to include the
+        // survivor.
+        let cascades = sqlx::query(
+            r#"
+            WITH RECURSIVE
+                loser_designers (id) AS (
+                    SELECT id FROM designer WHERE id = $2
+                    UNION
+                    SELECT d.id
+                      FROM designer d
+                      JOIN loser_designers l ON d.merged_into_id = l.id
+                ),
+                survivor_designers (id) AS (
+                    SELECT id FROM designer WHERE id = $1
+                    UNION
+                    SELECT d.id
+                      FROM designer d
+                      JOIN survivor_designers s ON d.merged_into_id = s.id
+                ),
+                survivor_collections AS (
+                    SELECT c.id, c.season_year, c.season_term, c.category, c.gender,
+                           row_number() OVER (
+                               PARTITION BY c.season_year, c.season_term,
+                                            c.category, c.gender
+                               ORDER BY (c.designer_id = $1) DESC, c.id
+                           ) AS rank
+                      FROM collection c
+                     WHERE c.designer_id IN (SELECT id FROM survivor_designers)
+                       AND c.merged_into_id IS NULL
+                ),
+                loser_collections AS (
+                    SELECT c.id, c.season_year, c.season_term, c.category, c.gender
+                      FROM collection c
+                     WHERE c.designer_id IN (SELECT id FROM loser_designers)
+                       AND c.merged_into_id IS NULL
+                )
+            SELECT l.id AS merged_id, s.id AS survivor_id
+              FROM loser_collections l
+              JOIN survivor_collections s
+                ON s.season_year = l.season_year
+               AND s.season_term = l.season_term
+               AND s.category = l.category
+               AND s.gender = l.gender
+             WHERE s.rank = 1
+             ORDER BY l.id
+            "#,
+        )
+        .bind(survivor)
+        .bind(merged)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|error| designer_merge_error(error, survivor, merged))?;
+
+        sqlx::query("UPDATE designer SET merged_into_id = $1 WHERE id = $2")
+            .bind(survivor)
+            .bind(merged)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| designer_merge_error(error, survivor, merged))?;
+
+        let designers_action: i64 = sqlx::query_scalar(
+            "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'designers_merged')
+             RETURNING id",
+        )
+        .bind(actor_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| designer_merge_error(error, survivor, merged))?;
+        sqlx::query(
+            "INSERT INTO admin_action_designer (action_id, designer_id, role)
+             VALUES ($1, $2, 'survivor'), ($1, $3, 'merged')",
+        )
+        .bind(designers_action)
+        .bind(survivor)
+        .bind(merged)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| designer_merge_error(error, survivor, merged))?;
+
+        for cascade in cascades {
+            use sqlx::Row;
+            let merged_collection: i64 = cascade.get("merged_id");
+            let survivor_collection: i64 = cascade.get("survivor_id");
+            let updated: Option<i64> = sqlx::query_scalar(
+                "UPDATE collection SET merged_into_id = $1
+                  WHERE id = $2 AND merged_into_id IS NULL
+                 RETURNING id",
+            )
+            .bind(survivor_collection)
+            .bind(merged_collection)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| designer_merge_error(error, survivor, merged))?;
+            if updated.is_none() {
+                continue;
+            }
+            let action: i64 = sqlx::query_scalar(
+                "INSERT INTO admin_action (admin_id, kind)
+                 VALUES ($1, 'collections_merged')
+                 RETURNING id",
+            )
+            .bind(actor_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| designer_merge_error(error, survivor, merged))?;
+            sqlx::query(
+                "INSERT INTO admin_action_collection (action_id, collection_id, role)
+                 VALUES ($1, $2, 'survivor'), ($1, $3, 'merged')",
+            )
+            .bind(action)
+            .bind(survivor_collection)
+            .bind(merged_collection)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| designer_merge_error(error, survivor, merged))?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|error| designer_merge_error(error, survivor, merged))
     }
 
     /// Every Admin, enabled or disabled, oldest first.
