@@ -124,3 +124,16 @@ pub struct ImageTemplate<'a> {
     pub csrf_token: &'a str,
     pub detail: &'a crate::admin_catalogue::ImageDetail,
 }
+
+use crate::admin_clients::{ClientItem, IssuedKeyItem};
+
+/// The Clients page: every Client, its keys, and the forms that change them.
+#[derive(Template)]
+#[template(path = "clients.html")]
+pub struct ClientsTemplate<'a> {
+    pub csrf_token: &'a str,
+    pub clients: &'a [ClientItem],
+    pub error: &'a str,
+    /// The one response that may show a full key, and never again.
+    pub new_key: Option<&'a IssuedKeyItem>,
+}

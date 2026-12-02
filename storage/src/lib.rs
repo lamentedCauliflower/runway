@@ -17,6 +17,7 @@ use uuid::Uuid;
 pub mod admin;
 pub mod budget;
 pub mod catalogue;
+pub mod clients;
 mod migrate;
 
 /// The settings this slice needs.
