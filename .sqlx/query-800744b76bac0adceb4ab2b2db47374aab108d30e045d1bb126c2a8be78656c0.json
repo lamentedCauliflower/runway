@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO listing_page_work (source_id, url, order_key)\n        SELECT DISTINCT ON (w.url) w.source_id, w.url, w.order_key\n          FROM listing_page_work w\n         WHERE w.source_id = $1::smallint\n           AND w.state = 'failed'\n         ORDER BY w.url, w.id DESC\n        ON CONFLICT (source_id, url)\n            WHERE state IN ('queued', 'running')\n        DO NOTHING\n        RETURNING id\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "listing_page_work",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int2"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "800744b76bac0adceb4ab2b2db47374aab108d30e045d1bb126c2a8be78656c0"
+}

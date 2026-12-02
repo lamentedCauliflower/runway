@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO admin_action_image_collection_fetch_work\n                     (action_id, work_id)\n                 VALUES ($1, $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e0c65506e9ad0f43266e50b4b120e5b37de5db3da679f346a227e8c6fba2bd56"
+}

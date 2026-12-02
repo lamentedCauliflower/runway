@@ -16,6 +16,7 @@ use crate::admin;
 use crate::admin_catalogue;
 use crate::admin_routes;
 use crate::auth;
+use crate::failed_work;
 use crate::openapi;
 use crate::routes;
 use crate::workers;
@@ -98,6 +99,30 @@ pub fn admin_router(
             post(admin_routes::disable_admin_form),
         )
         .route("/audit", get(admin_routes::audit_page))
+        .route(
+            "/sources/{source}/failed/{queue}",
+            get(failed_work::page),
+        )
+        .route(
+            "/sources/{source}/failed/{queue}/retry",
+            post(failed_work::retry_all_form),
+        )
+        .route(
+            "/sources/{source}/failed/{queue}/{id}/retry",
+            post(failed_work::retry_one_form),
+        )
+        .route(
+            "/api/sources/{source}/failed/{queue}",
+            get(failed_work::list_json),
+        )
+        .route(
+            "/api/sources/{source}/failed/{queue}/retry",
+            post(failed_work::retry_all_json),
+        )
+        .route(
+            "/api/sources/{source}/failed/{queue}/{id}/retry",
+            post(failed_work::retry_one_json),
+        )
         .route(
             "/api/admins",
             get(admin_routes::get_admins).post(admin_routes::post_admin),

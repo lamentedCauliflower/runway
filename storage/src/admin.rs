@@ -4,8 +4,9 @@
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use sqlx::PgConnection;
 
-use crate::Storage;
+use crate::{Storage, WorkQueue};
 
 /// An Admin as sign-in needs them: the row's id, login and argon2id PHC string,
 /// and whether they are disabled.
@@ -396,6 +397,55 @@ pub struct AdminActionPage {
     pub next: Option<i64>,
 }
 
+/// One failed unit of a work queue: its Source's name for it, its last error
+/// and the tries it used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedWorkUnit {
+    pub id: i64,
+    /// The listing's URL, the Image Collection's ref or the Image's ref.
+    pub reference: String,
+    pub attempts: i32,
+    pub last_error: String,
+}
+
+/// One page of a queue's failed units, newest first, and where the next page
+/// starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedWorkPage {
+    pub units: Vec<FailedWorkUnit>,
+    pub next: Option<i64>,
+}
+
+/// Why an Admin could not retry one failed unit.
+#[derive(Debug)]
+pub enum RetryFailedWorkError {
+    /// No failed unit of that queue has this id for the Source.
+    NotFound,
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for RetryFailedWorkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => write!(f, "no failed unit has that id"),
+            Self::Other(_) => write!(f, "retrying the failed unit failed"),
+        }
+    }
+}
+
+impl std::error::Error for RetryFailedWorkError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Other(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+fn retry_error(error: sqlx::Error) -> RetryFailedWorkError {
+    RetryFailedWorkError::Other(anyhow::Error::new(error))
+}
+
 /// Why an Admin could not disable another.
 #[derive(Debug)]
 pub enum DisableAdminError {
@@ -730,6 +780,337 @@ impl Storage {
         }
         Ok(AdminActionPage { actions, next })
     }
+}
+
+// ---- Failed work: list it and retry it ----
+
+impl Storage {
+    /// The id of the Source a name names, or `None` when there is none.
+    pub async fn source_id(&self, name: &str) -> Result<Option<i16>> {
+        sqlx::query_scalar!(
+            "SELECT id FROM source WHERE name = $1::text",
+            name
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .with_context(|| format!("reading the Source {name}"))
+    }
+
+    /// One page of a queue's failed units for a Source, newest first, ending
+    /// before `before` when that is given.
+    pub async fn failed_work(
+        &self,
+        source_id: i16,
+        queue: WorkQueue,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<FailedWorkPage> {
+        let before = before.unwrap_or(i64::MAX);
+        let mut units: Vec<FailedWorkUnit> = match queue {
+            WorkQueue::ListingPage => sqlx::query!(
+                r#"
+                SELECT id AS "id!", url::text AS "reference!",
+                       attempts::integer AS "attempts!",
+                       last_error::text AS "last_error!"
+                  FROM listing_page_work
+                 WHERE source_id = $1::smallint AND state = 'failed'
+                   AND id < $2
+                 ORDER BY id DESC
+                 LIMIT $3
+                "#,
+                source_id,
+                before,
+                limit + 1
+            )
+            .fetch_all(&self.pool)
+            .await
+            .context("reading the failed listing pages")?
+            .into_iter()
+            .map(|row| FailedWorkUnit {
+                id: row.id,
+                reference: row.reference,
+                attempts: row.attempts,
+                last_error: row.last_error,
+            })
+            .collect(),
+            WorkQueue::ImageCollectionFetch => sqlx::query!(
+                r#"
+                SELECT id AS "id!", image_collection_ref::text AS "reference!",
+                       attempts::integer AS "attempts!",
+                       last_error::text AS "last_error!"
+                  FROM image_collection_fetch_work
+                 WHERE source_id = $1::smallint AND state = 'failed'
+                   AND id < $2
+                 ORDER BY id DESC
+                 LIMIT $3
+                "#,
+                source_id,
+                before,
+                limit + 1
+            )
+            .fetch_all(&self.pool)
+            .await
+            .context("reading the failed Fetches")?
+            .into_iter()
+            .map(|row| FailedWorkUnit {
+                id: row.id,
+                reference: row.reference,
+                attempts: row.attempts,
+                last_error: row.last_error,
+            })
+            .collect(),
+            WorkQueue::ImageDownload => sqlx::query!(
+                r#"
+                SELECT id AS "id!", image_ref::text AS "reference!",
+                       attempts::integer AS "attempts!",
+                       last_error::text AS "last_error!"
+                  FROM image_download_work
+                 WHERE source_id = $1::smallint AND state = 'failed'
+                   AND id < $2
+                 ORDER BY id DESC
+                 LIMIT $3
+                "#,
+                source_id,
+                before,
+                limit + 1
+            )
+            .fetch_all(&self.pool)
+            .await
+            .context("reading the failed Image downloads")?
+            .into_iter()
+            .map(|row| FailedWorkUnit {
+                id: row.id,
+                reference: row.reference,
+                attempts: row.attempts,
+                last_error: row.last_error,
+            })
+            .collect(),
+        };
+        let next = if units.len() as i64 > limit {
+            units.truncate(limit as usize);
+            units.last().map(|unit| unit.id)
+        } else {
+            None
+        };
+        Ok(FailedWorkPage { units, next })
+    }
+
+    /// Retry every failed unit of one queue for a Source, recording the
+    /// `failed_work_retried` action and its count in the same transaction.
+    /// Returns how many units became pending.
+    pub async fn retry_failed_work(
+        &self,
+        actor_id: i64,
+        source_id: i16,
+        queue: WorkQueue,
+    ) -> Result<usize> {
+        let mut tx = self.pool.begin().await.context("starting a retry")?;
+        let enqueued = match queue {
+            WorkQueue::ListingPage => {
+                crate::enqueue_failed_listing_pages(&mut tx, source_id).await?
+            }
+            WorkQueue::ImageCollectionFetch => {
+                crate::enqueue_failed_fetches(&mut tx, source_id).await?
+            }
+            WorkQueue::ImageDownload => {
+                crate::enqueue_failed_downloads(&mut tx, source_id).await?
+            }
+        };
+        record_failed_work_retried(&mut tx, actor_id, source_id, queue, enqueued, None).await?;
+        tx.commit().await.context("committing a retry")?;
+        Ok(enqueued)
+    }
+
+    /// Retry one failed unit, recording the `failed_work_retried` action that
+    /// names it and its count in the same transaction. A unit already pending
+    /// is not enqueued twice, so its count is 0.
+    pub async fn retry_failed_work_unit(
+        &self,
+        actor_id: i64,
+        source_id: i16,
+        queue: WorkQueue,
+        work_id: i64,
+    ) -> Result<usize, RetryFailedWorkError> {
+        let mut tx = self.pool.begin().await.map_err(retry_error)?;
+        let enqueued = match queue {
+            WorkQueue::ListingPage => {
+                let failed = sqlx::query!(
+                    r#"
+                    SELECT url, order_key FROM listing_page_work
+                     WHERE id = $1 AND source_id = $2::smallint
+                       AND state = 'failed'
+                    "#,
+                    work_id,
+                    source_id
+                )
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(retry_error)?;
+                let Some(failed) = failed else {
+                    return Err(RetryFailedWorkError::NotFound);
+                };
+                let enqueued = sqlx::query_scalar!(
+                    "INSERT INTO listing_page_work (source_id, url, order_key)
+                     VALUES ($1::smallint, $2, $3)
+                     ON CONFLICT (source_id, url)
+                         WHERE state IN ('queued', 'running')
+                     DO NOTHING
+                     RETURNING id",
+                    source_id,
+                    failed.url,
+                    failed.order_key
+                )
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(retry_error)?;
+                enqueued.is_some() as usize
+            }
+            WorkQueue::ImageCollectionFetch => {
+                let failed = sqlx::query!(
+                    r#"
+                    SELECT image_collection_ref, order_key
+                      FROM image_collection_fetch_work
+                     WHERE id = $1 AND source_id = $2::smallint
+                       AND state = 'failed'
+                    "#,
+                    work_id,
+                    source_id
+                )
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(retry_error)?;
+                let Some(failed) = failed else {
+                    return Err(RetryFailedWorkError::NotFound);
+                };
+                let enqueued = sqlx::query_scalar!(
+                    "INSERT INTO image_collection_fetch_work
+                         (source_id, image_collection_ref, order_key)
+                     VALUES ($1::smallint, $2, $3)
+                     ON CONFLICT (source_id, image_collection_ref)
+                         WHERE state IN ('queued', 'running')
+                     DO NOTHING
+                     RETURNING id",
+                    source_id,
+                    failed.image_collection_ref,
+                    failed.order_key
+                )
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(retry_error)?;
+                enqueued.is_some() as usize
+            }
+            WorkQueue::ImageDownload => {
+                let failed = sqlx::query!(
+                    r#"
+                    SELECT image_ref, order_key FROM image_download_work
+                     WHERE id = $1 AND source_id = $2::smallint
+                       AND state = 'failed'
+                    "#,
+                    work_id,
+                    source_id
+                )
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(retry_error)?;
+                let Some(failed) = failed else {
+                    return Err(RetryFailedWorkError::NotFound);
+                };
+                let enqueued = sqlx::query_scalar!(
+                    "INSERT INTO image_download_work (source_id, image_ref, order_key)
+                     VALUES ($1::smallint, $2, $3)
+                     ON CONFLICT (source_id, image_ref)
+                         WHERE state IN ('queued', 'running')
+                     DO NOTHING
+                     RETURNING id",
+                    source_id,
+                    failed.image_ref,
+                    failed.order_key
+                )
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(retry_error)?;
+                enqueued.is_some() as usize
+            }
+        };
+        record_failed_work_retried(
+            &mut tx,
+            actor_id,
+            source_id,
+            queue,
+            enqueued,
+            Some(work_id),
+        )
+        .await
+        .map_err(RetryFailedWorkError::Other)?;
+        tx.commit().await.map_err(retry_error)?;
+        Ok(enqueued)
+    }
+}
+
+/// Write a `failed_work_retried` action and its Source, count and, for a
+/// one-unit retry, the unit it named, in the caller's transaction.
+async fn record_failed_work_retried(
+    conn: &mut PgConnection,
+    actor_id: i64,
+    source_id: i16,
+    queue: WorkQueue,
+    enqueued: usize,
+    work_id: Option<i64>,
+) -> Result<()> {
+    let action: i64 = sqlx::query_scalar!(
+        "INSERT INTO admin_action (admin_id, kind)
+         VALUES ($1, 'failed_work_retried')
+         RETURNING id",
+        actor_id
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .context("recording the retry action")?;
+    sqlx::query!(
+        "INSERT INTO admin_action_source (action_id, source_id) VALUES ($1, $2)",
+        action,
+        source_id
+    )
+    .execute(&mut *conn)
+    .await
+    .context("recording the retry's Source")?;
+    sqlx::query!(
+        "INSERT INTO admin_action_work_retry (action_id, queue, enqueued)
+         VALUES ($1, $2::text::work_queue, $3::bigint::tally)",
+        action,
+        queue.as_str(),
+        enqueued as i64
+    )
+    .execute(&mut *conn)
+    .await
+    .context("recording the retry's count")?;
+    if let Some(work_id) = work_id {
+        match queue {
+            WorkQueue::ListingPage => sqlx::query!(
+                "INSERT INTO admin_action_listing_page_work (action_id, work_id)
+                 VALUES ($1, $2)",
+                action,
+                work_id
+            ),
+            WorkQueue::ImageCollectionFetch => sqlx::query!(
+                "INSERT INTO admin_action_image_collection_fetch_work
+                     (action_id, work_id)
+                 VALUES ($1, $2)",
+                action,
+                work_id
+            ),
+            WorkQueue::ImageDownload => sqlx::query!(
+                "INSERT INTO admin_action_image_download_work (action_id, work_id)
+                 VALUES ($1, $2)",
+                action,
+                work_id
+            ),
+        }
+        .execute(&mut *conn)
+        .await
+        .context("recording the retried unit")?;
+    }
+    Ok(())
 }
 
 // ---- Browsing the catalogue from the Admin Console ----

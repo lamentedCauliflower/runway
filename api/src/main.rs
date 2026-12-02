@@ -22,6 +22,7 @@ mod app;
 mod auth;
 mod cursor;
 mod error;
+mod failed_work;
 mod openapi;
 mod routes;
 mod settings;

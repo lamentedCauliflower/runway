@@ -63,6 +63,26 @@ pub struct SignInTemplate<'a> {
     pub error: &'a str,
 }
 
+/// One failed unit of a work queue.
+pub struct FailedWorkView {
+    pub id: i64,
+    pub reference: String,
+    pub attempts: i32,
+    pub last_error: String,
+}
+
+/// One queue's failed units for a Source, newest first.
+#[derive(Template)]
+#[template(path = "failed_work.html")]
+pub struct FailedWorkTemplate<'a> {
+    pub source: &'a str,
+    pub queue: &'a str,
+    pub queue_label: &'a str,
+    pub csrf_token: &'a str,
+    pub units: &'a [FailedWorkView],
+    pub next_url: &'a str,
+}
+
 /// htmx 2.0.11, vendored so the Console needs no CDN and no Node build.
 pub const HTMX: &str = include_str!("../static/htmx.min.js");
 
