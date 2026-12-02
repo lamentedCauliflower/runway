@@ -434,7 +434,11 @@ async fn every_record_kind_hides_and_unhides_with_its_audit_target_and_a_blank_r
         for action in ["record_hidden", "record_unhidden"] {
             let entry = entries
                 .iter()
-                .find(|entry| entry["kind"] == action && entry["targets"][0]["id"] == id)
+                .find(|entry| {
+                    entry["kind"] == action
+                        && entry["targets"][0]["id"] == id
+                        && entry["targets"][0]["kind"] == kind
+                })
                 .unwrap_or_else(|| panic!("{action} names {kind} {id}: {entries:?}"));
             assert_eq!(entry["targets"][0]["kind"], kind);
             assert_eq!(
