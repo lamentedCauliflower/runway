@@ -99,10 +99,7 @@ pub fn admin_router(
             post(admin_routes::disable_admin_form),
         )
         .route("/audit", get(admin_routes::audit_page))
-        .route(
-            "/sources/{source}/failed/{queue}",
-            get(failed_work::page),
-        )
+        .route("/sources/{source}/failed/{queue}", get(failed_work::page))
         .route(
             "/sources/{source}/failed/{queue}/retry",
             post(failed_work::retry_all_form),

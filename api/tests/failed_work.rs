@@ -226,7 +226,10 @@ async fn each_queues_failed_units_are_listed_with_their_last_error() {
     let html = html.text().await.expect("the failed-work page");
     assert!(html.contains("HTTP 503"), "the page shows the last error");
     assert!(html.contains("image-2"), "the page names the unit");
-    assert!(html.contains("Retry all"), "the page has the retry-all form");
+    assert!(
+        html.contains("Retry all"),
+        "the page has the retry-all form"
+    );
 }
 
 #[tokio::test]
@@ -343,7 +346,9 @@ async fn retrying_a_queue_enqueues_one_pending_unit_per_failed_item_and_a_second
             .any(|entry| entry["parameters"][0] == "retried listing_page, enqueued 0")
     );
     assert!(
-        retries.iter().all(|entry| entry["targets"].as_array().expect("targets")
+        retries.iter().all(|entry| entry["targets"]
+            .as_array()
+            .expect("targets")
             .iter()
             .all(|target| target["kind"] != "listing_page_work")),
         "a retry of a whole queue names no unit"

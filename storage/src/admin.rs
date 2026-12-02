@@ -787,13 +787,10 @@ impl Storage {
 impl Storage {
     /// The id of the Source a name names, or `None` when there is none.
     pub async fn source_id(&self, name: &str) -> Result<Option<i16>> {
-        sqlx::query_scalar!(
-            "SELECT id FROM source WHERE name = $1::text",
-            name
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .with_context(|| format!("reading the Source {name}"))
+        sqlx::query_scalar!("SELECT id FROM source WHERE name = $1::text", name)
+            .fetch_optional(&self.pool)
+            .await
+            .with_context(|| format!("reading the Source {name}"))
     }
 
     /// One page of a queue's failed units for a Source, newest first, ending
@@ -912,9 +909,7 @@ impl Storage {
             WorkQueue::ImageCollectionFetch => {
                 crate::enqueue_failed_fetches(&mut tx, source_id).await?
             }
-            WorkQueue::ImageDownload => {
-                crate::enqueue_failed_downloads(&mut tx, source_id).await?
-            }
+            WorkQueue::ImageDownload => crate::enqueue_failed_downloads(&mut tx, source_id).await?,
         };
         record_failed_work_retried(&mut tx, actor_id, source_id, queue, enqueued, None).await?;
         tx.commit().await.context("committing a retry")?;
@@ -1032,16 +1027,9 @@ impl Storage {
                 enqueued.is_some() as usize
             }
         };
-        record_failed_work_retried(
-            &mut tx,
-            actor_id,
-            source_id,
-            queue,
-            enqueued,
-            Some(work_id),
-        )
-        .await
-        .map_err(RetryFailedWorkError::Other)?;
+        record_failed_work_retried(&mut tx, actor_id, source_id, queue, enqueued, Some(work_id))
+            .await
+            .map_err(RetryFailedWorkError::Other)?;
         tx.commit().await.map_err(retry_error)?;
         Ok(enqueued)
     }

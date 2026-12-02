@@ -88,21 +88,14 @@ async fn read_page(
 ) -> Result<(Vec<FailedWorkItem>, Option<String>), ApiError> {
     let source_id = source_id(state, source).await?;
     let page_size = crate::routes::page_size(query.page_size.as_deref())?;
-    let before = query
-        .cursor
-        .as_deref()
-        .map(cursor::decode_id)
-        .transpose()?;
+    let before = query.cursor.as_deref().map(cursor::decode_id).transpose()?;
     let page: FailedWorkPage = state
         .storage
         .failed_work(source_id, queue, before, page_size)
         .await
         .map_err(ApiError::internal)?;
     let next_cursor = page.next.map(cursor::encode_id);
-    Ok((
-        page.units.into_iter().map(item).collect(),
-        next_cursor,
-    ))
+    Ok((page.units.into_iter().map(item).collect(), next_cursor))
 }
 
 fn page_url(source: &str, queue: WorkQueue, page_size: Option<&str>, cursor: &str) -> String {
