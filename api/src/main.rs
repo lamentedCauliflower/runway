@@ -16,6 +16,7 @@ use tracing_subscriber::EnvFilter;
 
 mod admin;
 mod admin_catalogue;
+mod admin_clients;
 mod admin_openapi;
 mod admin_routes;
 mod app;
