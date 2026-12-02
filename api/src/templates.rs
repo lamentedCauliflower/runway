@@ -108,8 +108,9 @@ pub struct DesignerTemplate<'a> {
     pub designer: &'a DesignerItem,
     pub source_links: &'a [SourceLinkItem],
     pub collections: &'a [CollectionItem],
-    pub next_url: &'a str,
+    pub designers: &'a [runway_storage::Designer],
     pub error: &'a str,
+    pub next_url: &'a str,
 }
 
 /// One Collection's page.

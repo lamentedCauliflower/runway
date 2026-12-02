@@ -151,6 +151,10 @@ pub fn admin_router(
         .route("/designers", get(admin_catalogue::designers))
         .route("/designers/{id}", get(admin_catalogue::designer))
         .route(
+            "/designers/{id}/merge",
+            post(admin_catalogue::merge_designer_form),
+        )
+        .route(
             "/designers/{id}/hide",
             post(admin_catalogue::hide_designer_form),
         )
@@ -188,6 +192,10 @@ pub fn admin_router(
         .route("/renditions/{sha256}", get(admin_catalogue::rendition))
         .route("/api/designers", get(admin_catalogue::designers_json))
         .route("/api/designers/{id}", get(admin_catalogue::designer_json))
+        .route(
+            "/api/designers/merge",
+            post(admin_catalogue::merge_designers_json),
+        )
         .route(
             "/api/designers/{id}/hide",
             post(admin_catalogue::hide_designer_json),

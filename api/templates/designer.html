@@ -10,6 +10,22 @@
 {% if designer.hidden.hidden %}
 <p class="hidden">Hidden by {{ designer.hidden.hidden_by }}{% if !designer.hidden.reason.is_empty() %} — reason: {{ designer.hidden.reason }}{% endif %}</p>
 {% endif %}
+<h2>Merge</h2>
+<form method="post" action="/designers/{{ designer.id }}/merge" onsubmit="return confirm('Merge these Designers? This cannot be undone.')">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label for="other_designer_id">Other Designer</label>
+<select id="other_designer_id" name="other_designer_id" required>
+{% for choice in designers %}
+  {% if choice.id != designer.id %}<option value="{{ choice.id }}">{{ choice.name }}</option>{% endif %}
+{% endfor %}
+</select>
+<fieldset>
+  <legend>Survivor</legend>
+  <label><input type="radio" name="survivor" value="current" checked> {{ designer.name }}</label>
+  <label><input type="radio" name="survivor" value="other"> the other Designer</label>
+</fieldset>
+<button type="submit">Merge</button>
+</form>
 {% if designer.hidden.direct %}
 <form method="post" action="/designers/{{ designer.id }}/unhide">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
