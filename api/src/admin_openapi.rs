@@ -9,8 +9,8 @@ use crate::admin_catalogue::{
     SourceLinkItem,
 };
 use crate::admin_routes::{
-    AdminList, AdminSummary, AuditEntry, AuditPage, AuditTarget, CreateAdminRequest, SessionInfo,
-    SessionToken, SignInRequest,
+    AdminList, AdminSummary, AuditEntry, AuditPage, AuditTarget, BudgetValue, CreateAdminRequest,
+    SessionInfo, SessionToken, SetStorageBudgetRequest, SignInRequest,
 };
 use crate::error::{ErrorBody, ErrorDetail};
 use crate::workers::{
@@ -32,6 +32,10 @@ use crate::workers::{
         crate::admin_routes::post_admin,
         crate::admin_routes::post_disable_admin,
         crate::admin_routes::get_audit,
+        crate::admin_routes::post_pause_source,
+        crate::admin_routes::post_resume_source,
+        crate::admin_routes::put_storage_budget,
+        crate::admin_routes::delete_storage_budget,
         crate::admin_catalogue::designers_json,
         crate::admin_catalogue::designer_json,
         crate::admin_catalogue::collection_json,
@@ -44,6 +48,8 @@ use crate::workers::{
         SessionToken,
         SessionInfo,
         CreateAdminRequest,
+        SetStorageBudgetRequest,
+        BudgetValue,
         AdminSummary,
         AdminList,
         AuditEntry,

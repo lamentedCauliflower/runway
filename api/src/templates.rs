@@ -11,13 +11,18 @@ pub struct HomeTemplate<'a> {
     pub login: &'a str,
     pub csrf_token: &'a str,
     pub dashboard: &'a Dashboard,
+    /// A message about the last action, empty when it succeeded.
+    pub error: &'a str,
 }
 
 /// The refreshing Workers table, rendered alone for htmx.
 #[derive(Template)]
 #[template(path = "workers.html")]
 pub struct WorkersTemplate<'a> {
+    pub csrf_token: &'a str,
     pub dashboard: &'a Dashboard,
+    /// A message about the last action, empty when it succeeded.
+    pub error: &'a str,
 }
 
 /// One row of the Admins page.

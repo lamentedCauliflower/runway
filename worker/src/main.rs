@@ -4,10 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use runway_storage::{Settings, Storage, WorkerState};
+use runway_storage::{Settings, Storage, WorkerState, budget};
 use tracing_subscriber::EnvFilter;
 
-mod budget;
 mod discovery;
 mod download;
 mod fetch;

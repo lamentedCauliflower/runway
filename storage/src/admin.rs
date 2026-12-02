@@ -428,6 +428,36 @@ impl std::error::Error for DisableAdminError {
     }
 }
 
+/// Why a Source control action failed.
+#[derive(Debug)]
+pub enum SourceControlError {
+    /// No Source has this name.
+    NotFound(String),
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for SourceControlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(name) => write!(f, "there is no Source named {name:?}"),
+            Self::Other(_) => write!(f, "the Source action failed"),
+        }
+    }
+}
+
+impl std::error::Error for SourceControlError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Other(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+fn source_control_error(error: sqlx::Error) -> SourceControlError {
+    SourceControlError::Other(anyhow::Error::new(error))
+}
+
 fn create_admin_error(login: &str, error: sqlx::Error) -> CreateAdminError {
     match &error {
         sqlx::Error::Database(database) => match database.constraint() {
@@ -551,6 +581,161 @@ impl Storage {
             .await
             .map_err(|error| DisableAdminError::Other(anyhow::Error::new(error)))?;
         Ok(())
+    }
+
+    /// Pause a Source's crawl on behalf of the signed-in Admin, with the
+    /// `source_paused` audit entry naming the Source in the same transaction.
+    /// `Ok(false)` when the Source was paused already: the pause stands and
+    /// nothing is logged, because the action changed nothing.
+    pub async fn pause_source(
+        &self,
+        actor_id: i64,
+        name: &str,
+    ) -> Result<bool, SourceControlError> {
+        let mut tx = self.pool.begin().await.map_err(source_control_error)?;
+        let source: i16 = sqlx::query_scalar!("SELECT id FROM source WHERE name = $1::text", name)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(source_control_error)?
+            .ok_or_else(|| SourceControlError::NotFound(name.to_string()))?;
+        let inserted = sqlx::query!(
+            "INSERT INTO source_pause (source_id, paused_by) VALUES ($1, $2)
+             ON CONFLICT (source_id) DO NOTHING",
+            source,
+            actor_id
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(source_control_error)?
+        .rows_affected();
+        if inserted == 0 {
+            return Ok(false);
+        }
+        let action: i64 = sqlx::query_scalar!(
+            "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'source_paused')
+             RETURNING id",
+            actor_id
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(source_control_error)?;
+        sqlx::query!(
+            "INSERT INTO admin_action_source (action_id, source_id) VALUES ($1, $2)",
+            action,
+            source
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(source_control_error)?;
+        tx.commit().await.map_err(source_control_error)?;
+        Ok(true)
+    }
+
+    /// Resume a Source's crawl on behalf of the signed-in Admin, with the
+    /// `source_resumed` audit entry naming the Source in the same transaction.
+    /// `Ok(false)` when the Source was not paused, so there was nothing to log.
+    pub async fn resume_source(
+        &self,
+        actor_id: i64,
+        name: &str,
+    ) -> Result<bool, SourceControlError> {
+        let mut tx = self.pool.begin().await.map_err(source_control_error)?;
+        let source: i16 = sqlx::query_scalar!("SELECT id FROM source WHERE name = $1::text", name)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(source_control_error)?
+            .ok_or_else(|| SourceControlError::NotFound(name.to_string()))?;
+        let deleted = sqlx::query!("DELETE FROM source_pause WHERE source_id = $1", source)
+            .execute(&mut *tx)
+            .await
+            .map_err(source_control_error)?
+            .rows_affected();
+        if deleted == 0 {
+            return Ok(false);
+        }
+        let action: i64 = sqlx::query_scalar!(
+            "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'source_resumed')
+             RETURNING id",
+            actor_id
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(source_control_error)?;
+        sqlx::query!(
+            "INSERT INTO admin_action_source (action_id, source_id) VALUES ($1, $2)",
+            action,
+            source
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(source_control_error)?;
+        tx.commit().await.map_err(source_control_error)?;
+        Ok(true)
+    }
+
+    /// Set the Storage Budget on behalf of the signed-in Admin, with the
+    /// `storage_budget_set` audit entry recording the budget in bytes in the
+    /// same transaction. The override replaces any earlier one.
+    pub async fn set_storage_budget(&self, actor_id: i64, budget: i64) -> Result<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("starting the Storage Budget transaction")?;
+        sqlx::query!(
+            "INSERT INTO storage_budget_override (budget, set_by)
+             VALUES ($1::bigint::byte_budget, $2)
+             ON CONFLICT ((true)) DO UPDATE
+                SET budget = EXCLUDED.budget,
+                    set_by = EXCLUDED.set_by,
+                    set_at = EXCLUDED.set_at",
+            budget,
+            actor_id
+        )
+        .execute(&mut *tx)
+        .await
+        .context("writing the Storage Budget override")?;
+        let action: i64 = sqlx::query_scalar!(
+            "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'storage_budget_set')
+             RETURNING id",
+            actor_id
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .context("recording the storage_budget_set action")?;
+        sqlx::query!(
+            "INSERT INTO admin_action_storage_budget (action_id, budget)
+             VALUES ($1, $2::bigint::byte_budget)",
+            action,
+            budget
+        )
+        .execute(&mut *tx)
+        .await
+        .context("recording the Storage Budget parameter")?;
+        tx.commit().await.context("committing the Storage Budget")
+    }
+
+    /// Clear the Storage Budget override on behalf of the signed-in Admin,
+    /// with the `storage_budget_cleared` audit entry in the same transaction.
+    /// `RUNWAY_STORAGE_BUDGET` applies again.
+    pub async fn clear_storage_budget(&self, actor_id: i64) -> Result<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("starting the Storage Budget transaction")?;
+        sqlx::query!("DELETE FROM storage_budget_override")
+            .execute(&mut *tx)
+            .await
+            .context("clearing the Storage Budget override")?;
+        sqlx::query!(
+            "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'storage_budget_cleared')",
+            actor_id
+        )
+        .execute(&mut *tx)
+        .await
+        .context("recording the storage_budget_cleared action")?;
+        tx.commit().await.context("committing the Storage Budget")
     }
 
     /// Every Admin, enabled or disabled, oldest first.

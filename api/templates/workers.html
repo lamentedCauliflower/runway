@@ -1,4 +1,5 @@
 <div id="workers" hx-get="/workers" hx-trigger="every 5s" hx-swap="outerHTML">
+{% if !error.is_empty() %}<p class="error">{{ error }}</p>{% endif %}
 <h2>Workers</h2>
 <table>
   <thead>
@@ -38,12 +39,22 @@
 </table>
 
 <h2>Sources</h2>
+<form method="post" action="/storage-budget">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <label>Storage Budget <input name="budget" placeholder="500GiB or bytes"></label>
+  <button type="submit">Set</button>
+</form>
+<form method="post" action="/storage-budget/clear">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button type="submit">Clear</button>
+</form>
 <p>Storage Budget override: {% match dashboard.storage_budget_override %}{% when Some with (budget) %}{{ budget }}{% when None %}none{% endmatch %}</p>
 <table>
   <thead>
     <tr>
       <th>Source</th>
       <th>Paused</th>
+      <th>Crawl</th>
       <th>listing pages (queued / running / failed)</th>
       <th>Image Collection Fetches (queued / running / failed)</th>
       <th>Image downloads (queued / running / failed)</th>
@@ -54,6 +65,13 @@
     <tr data-source="{{ source.source }}">
       <td>{{ source.source }}</td>
       <td>{% if source.paused %}paused{% else %}running{% endif %}</td>
+      <td>
+        <form method="post" action="/sources/{{ source.source }}/pause">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit">Pause</button>
+          <button type="submit" formaction="/sources/{{ source.source }}/resume">Resume</button>
+        </form>
+      </td>
       <td>{{ source.queues.listing_pages.queued }} / {{ source.queues.listing_pages.running }} / {{ source.queues.listing_pages.failed }}</td>
       <td>{{ source.queues.image_collection_fetches.queued }} / {{ source.queues.image_collection_fetches.running }} / {{ source.queues.image_collection_fetches.failed }}</td>
       <td>{{ source.queues.image_downloads.queued }} / {{ source.queues.image_downloads.running }} / {{ source.queues.image_downloads.failed }}</td>

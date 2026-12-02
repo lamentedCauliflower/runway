@@ -18,7 +18,10 @@ use crate::templates::{
     AdminRowView, AdminsTemplate, AuditEntryView, AuditTemplate, HTMX, HomeTemplate, SignInTemplate,
 };
 use crate::workers;
-use runway_storage::admin::{AdminAction, AdminRow, CreateAdminError, DisableAdminError};
+use runway_storage::admin::{
+    AdminAction, AdminRow, CreateAdminError, DisableAdminError, SourceControlError,
+};
+use runway_storage::budget;
 
 /// The one message a wrong password, an unknown login and a disabled Admin
 /// all answer, so sign-in says nothing about which.
@@ -106,6 +109,16 @@ pub async fn home(
     State(state): State<AdminState>,
     Extension(session): Extension<AdminSession>,
 ) -> Response {
+    render_home(&state, &session, "", StatusCode::OK).await
+}
+
+/// The dashboard, with a message when the last action failed.
+async fn render_home(
+    state: &AdminState,
+    session: &AdminSession,
+    error: &str,
+    status: StatusCode,
+) -> Response {
     let dashboard = match workers::load(&state.storage, state.worker_down_after).await {
         Ok(dashboard) => dashboard,
         Err(err) => return ApiError::internal(err).into_response(),
@@ -116,8 +129,9 @@ pub async fn home(
             login: &session.login,
             csrf_token: &csrf,
             dashboard: &dashboard,
+            error,
         },
-        StatusCode::OK,
+        status,
     )
 }
 
@@ -459,6 +473,246 @@ pub async fn disable_admin_form(
             };
             render_admins(&state, &session, &error.to_string(), status).await
         }
+    }
+}
+
+/// The dashboard's pause or resume of one Source, or the JSON API's, which
+/// call the same storage method.
+async fn source_control_form(
+    state: &AdminState,
+    session: &AdminSession,
+    name: &str,
+    pause: bool,
+) -> Response {
+    let result = if pause {
+        state
+            .storage
+            .pause_source(session.id, name)
+            .await
+            .map(|_| ())
+    } else {
+        state
+            .storage
+            .resume_source(session.id, name)
+            .await
+            .map(|_| ())
+    };
+    match result {
+        Ok(()) => see_other("/"),
+        Err(SourceControlError::NotFound(name)) => {
+            render_home(
+                state,
+                session,
+                &format!("There is no Source named {name:?}."),
+                StatusCode::NOT_FOUND,
+            )
+            .await
+        }
+        Err(SourceControlError::Other(err)) => ApiError::internal(err).into_response(),
+    }
+}
+
+/// `POST /sources/{name}/pause`: pause a Source's crawl from the dashboard.
+pub async fn pause_source_form(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Path(name): Path<String>,
+) -> Response {
+    source_control_form(&state, &session, &name, true).await
+}
+
+/// `POST /sources/{name}/resume`: resume a Source's crawl from the dashboard.
+pub async fn resume_source_form(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Path(name): Path<String>,
+) -> Response {
+    source_control_form(&state, &session, &name, false).await
+}
+
+/// The dashboard's Storage Budget form.
+#[derive(Debug, Deserialize)]
+pub struct SetBudgetForm {
+    pub budget: String,
+}
+
+/// `POST /storage-budget`: set the Storage Budget from the dashboard, in bytes
+/// or with a unit such as `500GiB`.
+pub async fn set_budget_form(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    axum::Form(request): axum::Form<SetBudgetForm>,
+) -> Response {
+    let budget = match budget::parse(request.budget.trim()) {
+        Ok(budget) => budget,
+        Err(err) => {
+            let message = format!("The Storage Budget was not set: {err}.");
+            return render_home(&state, &session, &message, StatusCode::BAD_REQUEST).await;
+        }
+    };
+    match state.storage.set_storage_budget(session.id, budget).await {
+        Ok(()) => see_other("/"),
+        Err(err) => ApiError::internal(err).into_response(),
+    }
+}
+
+/// `POST /storage-budget/clear`: clear the Storage Budget from the dashboard.
+pub async fn clear_budget_form(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+) -> Response {
+    match state.storage.clear_storage_budget(session.id).await {
+        Ok(()) => see_other("/"),
+        Err(err) => ApiError::internal(err).into_response(),
+    }
+}
+
+/// A Storage Budget from the JSON API: bytes as a number, or the syntax of
+/// `RUNWAY_STORAGE_BUDGET` as a string.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum BudgetValue {
+    Bytes(i64),
+    Size(String),
+}
+
+impl BudgetValue {
+    fn bytes(self) -> anyhow::Result<i64> {
+        match self {
+            Self::Bytes(bytes) if bytes >= 0 => Ok(bytes),
+            Self::Bytes(bytes) => {
+                anyhow::bail!("{bytes:?} is not a byte size: a Storage Budget is at least zero")
+            }
+            Self::Size(size) => budget::parse(&size),
+        }
+    }
+}
+
+/// The Storage Budget to set, in bytes or with a unit such as `500GiB`.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetStorageBudgetRequest {
+    pub budget: BudgetValue,
+}
+
+/// `POST /api/sources/{name}/pause`: pause a Source's crawl.
+#[utoipa::path(
+    post,
+    path = "/api/sources/{name}/pause",
+    params(("name" = String, Path, description = "The Source's name.")),
+    responses(
+        (status = 204, description = "the Source is paused"),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn post_pause_source(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Path(name): Path<String>,
+) -> Response {
+    source_control_json(&state, &session, &name, true).await
+}
+
+/// `POST /api/sources/{name}/resume`: resume a Source's crawl.
+#[utoipa::path(
+    post,
+    path = "/api/sources/{name}/resume",
+    params(("name" = String, Path, description = "The Source's name.")),
+    responses(
+        (status = 204, description = "the Source is resumed"),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn post_resume_source(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Path(name): Path<String>,
+) -> Response {
+    source_control_json(&state, &session, &name, false).await
+}
+
+/// The JSON API's pause or resume, which calls the dashboard's storage method.
+async fn source_control_json(
+    state: &AdminState,
+    session: &AdminSession,
+    name: &str,
+    pause: bool,
+) -> Response {
+    let result = if pause {
+        state
+            .storage
+            .pause_source(session.id, name)
+            .await
+            .map(|_| ())
+    } else {
+        state
+            .storage
+            .resume_source(session.id, name)
+            .await
+            .map(|_| ())
+    };
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(SourceControlError::NotFound(_)) => ApiError::not_found().into_response(),
+        Err(SourceControlError::Other(err)) => ApiError::internal(err).into_response(),
+    }
+}
+
+/// `PUT /api/storage-budget`: set the Storage Budget, in bytes or with a unit
+/// such as `500GiB`.
+#[utoipa::path(
+    put,
+    path = "/api/storage-budget",
+    request_body = SetStorageBudgetRequest,
+    responses(
+        (status = 204, description = "the Storage Budget is set"),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn put_storage_budget(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Json(request): Json<SetStorageBudgetRequest>,
+) -> Response {
+    let budget = match request.budget.bytes() {
+        Ok(budget) => budget,
+        Err(err) => {
+            return ApiError::bad_request("invalid_budget", err.to_string()).into_response();
+        }
+    };
+    match state.storage.set_storage_budget(session.id, budget).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => ApiError::internal(err).into_response(),
+    }
+}
+
+/// `DELETE /api/storage-budget`: clear the Storage Budget, so
+/// `RUNWAY_STORAGE_BUDGET` applies again.
+#[utoipa::path(
+    delete,
+    path = "/api/storage-budget",
+    responses(
+        (status = 204, description = "the Storage Budget is cleared"),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn delete_storage_budget(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+) -> Response {
+    match state.storage.clear_storage_budget(session.id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => ApiError::internal(err).into_response(),
     }
 }
 

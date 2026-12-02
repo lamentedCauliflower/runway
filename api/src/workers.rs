@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
@@ -13,6 +13,7 @@ use runway_storage::Storage;
 use serde::Serialize;
 use utoipa::ToSchema;
 
+use crate::admin::{self, AdminSession};
 use crate::admin_routes::render;
 use crate::app::AdminState;
 use crate::error::{ApiError, ErrorBody};
@@ -147,11 +148,16 @@ pub(crate) async fn load(storage: &Storage, down_after: Duration) -> anyhow::Res
 }
 
 /// `GET /workers`: the refreshing table alone, for htmx to swap in.
-pub async fn partial(State(state): State<AdminState>) -> Response {
+pub async fn partial(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+) -> Response {
     match load(&state.storage, state.worker_down_after).await {
         Ok(dashboard) => render(
             &WorkersTemplate {
+                csrf_token: &admin::csrf_token(&session.token),
                 dashboard: &dashboard,
+                error: "",
             },
             StatusCode::OK,
         ),

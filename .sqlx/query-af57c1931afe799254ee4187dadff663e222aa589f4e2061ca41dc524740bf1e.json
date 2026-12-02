@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM storage_budget_override",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "af57c1931afe799254ee4187dadff663e222aa589f4e2061ca41dc524740bf1e"
+}
