@@ -9,8 +9,8 @@ use axum::http::StatusCode;
 use axum::http::header::{self, HeaderValue};
 use axum::response::{Html, IntoResponse, Response};
 use runway_storage::admin::{
-    AdminCollection, AdminDesigner, AdminImage, AdminImageCollection, DesignerMergeError,
-    HideRecordError, RecordKind,
+    AdminCollection, AdminDesigner, AdminImage, AdminImageCollection, CollectionMergeError,
+    DesignerMergeError, HideRecordError, RecordKind,
 };
 use runway_storage::catalogue::CatalogueCity;
 use runway_storage::{Season, SeasonTerm};
@@ -116,6 +116,23 @@ pub struct DesignerMergeForm {
     pub other_designer_id: i64,
     /// `current` when this page's Designer survives, `other` when it is merged.
     pub survivor: String,
+}
+
+/// The Collection page's Merge form, with the current Collection as one side.
+#[derive(Debug, Deserialize)]
+pub struct CollectionMergeForm {
+    pub other_collection_id: i64,
+    /// `current` when this page's Collection survives, `other` when it is merged.
+    pub survivor: String,
+}
+
+/// The two Collections a manual Merge chooses between.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CollectionMergeRequest {
+    /// The Collection that survives the Merge.
+    pub survivor_id: i64,
+    /// The Collection folded into the survivor.
+    pub merged_id: i64,
 }
 
 /// One Image Collection in a list, marked when Hidden.
@@ -762,6 +779,100 @@ async fn render_collection_page(
         },
         status,
     )
+}
+
+fn collection_merge_api_error(error: CollectionMergeError) -> ApiError {
+    let message = error.to_string();
+    let (status, code) = match &error {
+        CollectionMergeError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+        CollectionMergeError::SelfMerge => (StatusCode::CONFLICT, "merge_into_self"),
+        CollectionMergeError::AlreadyMerged(_) => (StatusCode::CONFLICT, "already_merged"),
+        CollectionMergeError::Cycle { .. } => (StatusCode::CONFLICT, "merge_cycle"),
+        CollectionMergeError::Hidden => (StatusCode::CONFLICT, "merge_not_hidden"),
+        CollectionMergeError::Mismatch(_) => (StatusCode::CONFLICT, "merge_mismatch"),
+        CollectionMergeError::Other(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+    };
+    match error {
+        CollectionMergeError::Other(error) => ApiError::internal(error),
+        _ => ApiError::new(status, code, message),
+    }
+}
+
+/// Merge one Collection into another from the Collection page's form.
+pub async fn merge_collection_form(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Path(id): Path<String>,
+    axum::Form(form): axum::Form<CollectionMergeForm>,
+) -> Response {
+    let Ok(id) = parse_id(&id) else {
+        return ApiError::not_found().into_response();
+    };
+    let (survivor, merged) = match form.survivor.as_str() {
+        "current" => (id, form.other_collection_id),
+        "other" => (form.other_collection_id, id),
+        _ => {
+            return ApiError::bad_request(
+                "invalid_survivor",
+                "survivor must be `current` or `other`",
+            )
+            .into_response();
+        }
+    };
+    match state
+        .storage
+        .merge_collections(session.id, survivor, merged)
+        .await
+    {
+        Ok(()) => redirect_to(&format!("/collections/{survivor}")),
+        Err(error) => {
+            if let CollectionMergeError::Other(ref err) = error {
+                tracing::error!(error = format!("{err:#}"), "merging Collections failed");
+            }
+            let status = match &error {
+                CollectionMergeError::NotFound(_) => StatusCode::NOT_FOUND,
+                CollectionMergeError::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                _ => StatusCode::CONFLICT,
+            };
+            let message = error.to_string();
+            let query = PageQuery {
+                page_size: None,
+                cursor: None,
+            };
+            match render_collection_page(&state, &session, id, &query, &message, status).await {
+                Ok(response) => response,
+                Err(error) => error.into_response(),
+            }
+        }
+    }
+}
+
+/// `POST /api/collections/merge`: fold one Collection into another, with its
+/// `collections_merged` audit entry in one transaction.
+#[utoipa::path(
+    post,
+    path = "/api/collections/merge",
+    request_body = CollectionMergeRequest,
+    responses(
+        (status = 204, description = "the Collection is merged"),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn merge_collections_json(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Json(request): Json<CollectionMergeRequest>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .storage
+        .merge_collections(session.id, request.survivor_id, request.merged_id)
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(collection_merge_api_error)
 }
 
 async fn collection_detail(
