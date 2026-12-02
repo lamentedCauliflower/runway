@@ -1,0 +1,69 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT k.id AS \"id!\",\n                   k.client_id AS \"client_id!\",\n                   k.prefix::text AS \"prefix!\",\n                   k.created_at AS \"created_at!\",\n                   r.revoked_at\n              FROM api_key k\n              LEFT JOIN api_key_revoked r ON r.api_key_id = k.id\n             ORDER BY k.id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "api_key",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "client_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "api_key",
+            "name": "client_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "prefix!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "created_at!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "api_key",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "revoked_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "api_key_revoked",
+            "name": "revoked_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      false,
+      true
+    ]
+  },
+  "hash": "b6d559521ca03547e1ceeebc5252e9e7951deaf832518ee8bc3bfac050761891"
+}

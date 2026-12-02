@@ -14,6 +14,7 @@ use utoipa::openapi::OpenApi;
 
 use crate::admin;
 use crate::admin_catalogue;
+use crate::admin_clients;
 use crate::admin_routes;
 use crate::auth;
 use crate::openapi;
@@ -98,6 +99,24 @@ pub fn admin_router(
             post(admin_routes::disable_admin_form),
         )
         .route("/audit", get(admin_routes::audit_page))
+        .route(
+            "/clients",
+            get(admin_clients::clients_page).post(admin_clients::register_client_form),
+        )
+        .route("/clients/{id}/keys", post(admin_clients::issue_key_form))
+        .route("/keys/{id}/revoke", post(admin_clients::revoke_key_form))
+        .route(
+            "/api/clients",
+            get(admin_clients::get_clients).post(admin_clients::post_client),
+        )
+        .route(
+            "/api/clients/{id}/keys",
+            post(admin_clients::post_client_key),
+        )
+        .route(
+            "/api/keys/{id}/revoke",
+            post(admin_clients::post_revoke_key),
+        )
         .route(
             "/api/admins",
             get(admin_routes::get_admins).post(admin_routes::post_admin),

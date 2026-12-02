@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT EXISTS (SELECT 1 FROM api_key k WHERE k.id = $1) AS \"exists!\",\n                   EXISTS (SELECT 1 FROM api_key_revoked r WHERE r.api_key_id = $1)\n                       AS \"revoked!\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "revoked!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "6c0e0b0af3771fe396d1140951eefcacd4e6e03f26d1408f14b7103eeff209df"
+}

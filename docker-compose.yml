@@ -1,6 +1,7 @@
-# The test stack: Postgres 18, RustFS and the Worker, with test defaults.
-# Every credential and the Worker's crawl settings come from the environment,
-# with development defaults.
+# The test stack: Postgres 18, RustFS, the Worker and runway-api, with test
+# defaults. Every credential and the Worker's crawl settings come from the
+# environment, with development defaults; runway-api serves the Catalogue API
+# on 127.0.0.1:8080 and the Admin Console on 127.0.0.1:8081.
 name: runway
 
 services:
