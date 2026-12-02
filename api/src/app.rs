@@ -109,24 +109,85 @@ pub fn admin_router(
         .route("/api/audit", get(admin_routes::get_audit))
         .route("/designers", get(admin_catalogue::designers))
         .route("/designers/{id}", get(admin_catalogue::designer))
+        .route(
+            "/designers/{id}/hide",
+            post(admin_catalogue::hide_designer_form),
+        )
+        .route(
+            "/designers/{id}/unhide",
+            post(admin_catalogue::unhide_designer_form),
+        )
         .route("/collections/{id}", get(admin_catalogue::collection))
+        .route(
+            "/collections/{id}/hide",
+            post(admin_catalogue::hide_collection_form),
+        )
+        .route(
+            "/collections/{id}/unhide",
+            post(admin_catalogue::unhide_collection_form),
+        )
         .route(
             "/image-collections/{id}",
             get(admin_catalogue::image_collection),
         )
+        .route(
+            "/image-collections/{id}/hide",
+            post(admin_catalogue::hide_image_collection_form),
+        )
+        .route(
+            "/image-collections/{id}/unhide",
+            post(admin_catalogue::unhide_image_collection_form),
+        )
         .route("/images/{id}", get(admin_catalogue::image))
+        .route("/images/{id}/hide", post(admin_catalogue::hide_image_form))
+        .route(
+            "/images/{id}/unhide",
+            post(admin_catalogue::unhide_image_form),
+        )
         .route("/renditions/{sha256}", get(admin_catalogue::rendition))
         .route("/api/designers", get(admin_catalogue::designers_json))
         .route("/api/designers/{id}", get(admin_catalogue::designer_json))
+        .route(
+            "/api/designers/{id}/hide",
+            post(admin_catalogue::hide_designer_json),
+        )
+        .route(
+            "/api/designers/{id}/unhide",
+            post(admin_catalogue::unhide_designer_json),
+        )
         .route(
             "/api/collections/{id}",
             get(admin_catalogue::collection_json),
         )
         .route(
+            "/api/collections/{id}/hide",
+            post(admin_catalogue::hide_collection_json),
+        )
+        .route(
+            "/api/collections/{id}/unhide",
+            post(admin_catalogue::unhide_collection_json),
+        )
+        .route(
             "/api/image-collections/{id}",
             get(admin_catalogue::image_collection_json),
         )
+        .route(
+            "/api/image-collections/{id}/hide",
+            post(admin_catalogue::hide_image_collection_json),
+        )
+        .route(
+            "/api/image-collections/{id}/unhide",
+            post(admin_catalogue::unhide_image_collection_json),
+        )
         .route("/api/images/{id}", get(admin_catalogue::image_json))
+        .route(
+            "/api/images/{id}/hide",
+            post(admin_catalogue::hide_image_json),
+        )
+        .route(
+            "/api/images/{id}/unhide",
+            post(admin_catalogue::unhide_image_json),
+        )
         .route("/workers", get(workers::partial))
         .route("/api/workers", get(workers::json))
         .route("/sign-out", post(admin_routes::sign_out))
