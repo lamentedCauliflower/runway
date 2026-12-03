@@ -24,6 +24,7 @@ mod auth;
 mod cursor;
 mod error;
 mod failed_work;
+mod find;
 mod openapi;
 mod routes;
 mod settings;

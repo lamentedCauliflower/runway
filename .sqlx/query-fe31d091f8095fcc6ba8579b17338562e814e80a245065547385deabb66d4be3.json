@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT image_id AS \"image_id!\"\n              FROM rendition\n             WHERE sha256 = $1::bytea::sha256_digest\n             ORDER BY image_id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "image_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "rendition",
+            "name": "image_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "fe31d091f8095fcc6ba8579b17338562e814e80a245065547385deabb66d4be3"
+}

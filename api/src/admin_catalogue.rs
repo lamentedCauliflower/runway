@@ -329,7 +329,7 @@ fn image_collection_item(image_collection: AdminImageCollection) -> ImageCollect
     }
 }
 
-fn image_item(image: AdminImage) -> ImageItem {
+pub(crate) fn image_item(image: AdminImage) -> ImageItem {
     ImageItem {
         id: image.id,
         position: image.position,
@@ -353,7 +353,7 @@ fn rendition_item(rendition: runway_storage::admin::AdminRendition) -> Rendition
     }
 }
 
-fn record_path(kind: RecordKind, id: i64) -> String {
+pub(crate) fn record_path(kind: RecordKind, id: i64) -> String {
     match kind {
         RecordKind::Designer => format!("/designers/{id}"),
         RecordKind::Collection => format!("/collections/{id}"),
@@ -1931,7 +1931,7 @@ pub async fn rendition(
     Ok(response)
 }
 
-fn decode_hex(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_hex(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return None;
     }
