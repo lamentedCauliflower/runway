@@ -3004,8 +3004,8 @@ impl Storage {
     }
 
     /// Up to `limit` Collections of a Designer, newest Season first, Hidden and
-    /// merged ones included. The Collections of Designers merged into it count
-    /// too, as they do when the Catalogue API filters by a Designer.
+    /// merged ones included, and only its own: the Collections of Designers
+    /// merged into it are not listed here.
     pub async fn admin_designer_collections(
         &self,
         designer: i64,
@@ -3016,31 +3016,58 @@ impl Storage {
             designer: Some(designer),
             ..CollectionFilter::default()
         };
-        self.admin_collections(&filter, after, limit).await
+        self.admin_collection_page(&filter, after, limit, false)
+            .await
     }
 
     /// Up to `limit` Collections matching `filter`, newest Season first (year,
     /// then term, then id, descending), after `after`. Hidden and merged ones
     /// are listed as they are, each carrying the Hide that applies to it. The
     /// filters mean what they mean in the Catalogue API's Collection list: a
-    /// Designer filter counts the Designers merged into it too.
+    /// Designer filter resolves to its survivor and counts the Designers merged
+    /// into it too.
     pub async fn admin_collections(
         &self,
         filter: &CollectionFilter,
         after: Option<&CollectionPosition>,
         limit: i64,
     ) -> Result<AdminCollectionPage> {
+        self.admin_collection_page(filter, after, limit, true).await
+    }
+
+    async fn admin_collection_page(
+        &self,
+        filter: &CollectionFilter,
+        after: Option<&CollectionPosition>,
+        limit: i64,
+        include_merged_designers: bool,
+    ) -> Result<AdminCollectionPage> {
         let mut rows = sqlx::query!(
             r#"
             WITH RECURSIVE
+                designer_up (id, merged_into_id) AS (
+                    SELECT d.id, d.merged_into_id
+                      FROM designer d
+                     WHERE d.id = $1::bigint
+                    UNION ALL
+                    SELECT d.id, d.merged_into_id
+                      FROM designer d
+                      JOIN designer_up s ON d.id = s.merged_into_id
+                ),
                 designer_down (id) AS (
                     SELECT d.id
                       FROM designer d
                      WHERE d.id = $1::bigint
+                       AND NOT $11
+                    UNION ALL
+                    SELECT id FROM designer_up
+                     WHERE merged_into_id IS NULL
+                       AND $11
                     UNION ALL
                     SELECT d.id
                       FROM designer d
                       JOIN designer_down s ON d.merged_into_id = s.id
+                     WHERE $11
                 ),
                 page (id, designer_id, season_year, season_term, category, gender,
                       merged_into_id) AS (
@@ -3090,7 +3117,8 @@ impl Storage {
             after.map(|position| position.season_year),
             after.map(|position| position.season_term.as_str()),
             after.map(|position| position.id),
-            limit + 1
+            limit + 1,
+            include_merged_designers
         )
         .fetch_all(&self.pool)
         .await

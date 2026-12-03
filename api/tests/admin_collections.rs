@@ -116,6 +116,7 @@ struct Seeded {
     b_second: i64,
     hidden_designer: i64,
     hidden_designer_collection: i64,
+    merged_designer: i64,
     merged_designer_collection: i64,
     merged_collection: i64,
 }
@@ -185,6 +186,7 @@ async fn seed(env: &TestEnv) -> Seeded {
         b_second,
         hidden_designer: hidden,
         hidden_designer_collection,
+        merged_designer,
         merged_designer_collection,
         merged_collection,
     }
@@ -317,20 +319,31 @@ async fn filters_narrow_the_list_alone_and_combined_newest_season_first() {
     .await;
     assert_eq!(ids(&by_city), [seeded.b_second], "city=Milan alone");
 
-    let combined = json(
+    let by_merged_designer = json(
         &api,
         &token,
         &format!(
-            "/api/collections?season_year=2027&season_term=spring_summer&category=ready_to_wear&gender=women&city={}",
-            seeded.paris
+            "/api/collections?designer={}&page_size=100",
+            seeded.merged_designer
         ),
     )
     .await;
     assert_eq!(
-        ids(&combined),
-        [seeded.b_first, seeded.a_first],
-        "every filter combined"
+        ids(&by_merged_designer),
+        ids(&by_designer),
+        "a merged Designer's id resolves to the survivor, as the Catalogue API's filter does"
     );
+
+    let combined = json(
+        &api,
+        &token,
+        &format!(
+            "/api/collections?designer={}&season_year=2027&season_term=spring_summer&category=ready_to_wear&gender=women&city={}",
+            seeded.designer_a, seeded.paris
+        ),
+    )
+    .await;
+    assert_eq!(ids(&combined), [seeded.a_first], "every filter combined");
 
     let unknown_term = client()
         .get(api.admin_url("/api/collections?season_term=monsoon"))
@@ -339,6 +352,55 @@ async fn filters_narrow_the_list_alone_and_combined_newest_season_first() {
         .await
         .expect("GET an invalid filter");
     assert_eq!(unknown_term.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn the_designer_page_lists_only_that_designers_own_collections() {
+    let env = fresh_env().await;
+    let seeded = seed(&env).await;
+    let api = start(&env).await;
+    let token = sign_in(&api, "alice", "a password").await;
+
+    let survivor = json(
+        &api,
+        &token,
+        &format!("/api/designers/{}", seeded.designer_a),
+    )
+    .await;
+    let survivor_ids: Vec<i64> = survivor["collections"]
+        .as_array()
+        .expect("the Designer's Collections")
+        .iter()
+        .map(|item| item["id"].as_i64().expect("a Collection id"))
+        .collect();
+    assert_eq!(
+        survivor_ids,
+        [
+            seeded.a_first,
+            seeded.a_second,
+            seeded.a_third,
+            seeded.merged_collection
+        ],
+        "the Designer page keeps its own Collections, not those of Designers merged into it"
+    );
+
+    let merged = json(
+        &api,
+        &token,
+        &format!("/api/designers/{}", seeded.merged_designer),
+    )
+    .await;
+    let merged_ids: Vec<i64> = merged["collections"]
+        .as_array()
+        .expect("the Designer's Collections")
+        .iter()
+        .map(|item| item["id"].as_i64().expect("a Collection id"))
+        .collect();
+    assert_eq!(
+        merged_ids,
+        [seeded.merged_designer_collection],
+        "a merged Designer's page lists its own Collections only"
+    );
 }
 
 #[tokio::test]
