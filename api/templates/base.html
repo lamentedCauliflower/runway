@@ -8,12 +8,6 @@
 </head>
 <body hx-headers='{"X-CSRF-Token":"{{ csrf_token }}"}'>
 <nav>
-<a href="/">Admin home</a>
-<a href="/designers">Designers</a>
-<a href="/merge-candidates">Merge Candidates</a>
-<a href="/admins">Admins</a>
-<a href="/audit">Audit log</a>
-<a href="/clients">Clients</a>
 <form method="get" action="/find">
   <label for="find">Find</label>
   <input id="find" name="q" placeholder="Rendition URL, Catalogue API URL, or image 42">

@@ -15,7 +15,6 @@
       Image {{ image.id }}
     {% endif %}
     </a>
-    <a href="/images/{{ image.id }}">Image {{ image.id }}</a>
     {% if image.hidden.hidden %}
       <span class="hidden">Hidden by {{ image.hidden.hidden_by }}{% if !image.hidden.reason.is_empty() %} — reason: {{ image.hidden.reason }}{% endif %}</span>
     {% endif %}

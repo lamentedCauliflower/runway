@@ -202,6 +202,13 @@ async fn a_rendition_url_lists_every_image_with_the_object_and_hiding_them_withd
             && page.contains(&format!("/renditions/{second_thumbnail}")),
         "each Image links its thumbnail: {page}"
     );
+    for id in [first.image_id, second.image_id] {
+        assert_eq!(
+            page.matches(&format!("href=\"/images/{id}\"")).count(),
+            1,
+            "each Image is one link: {page}"
+        );
+    }
 
     let result = find_json(&api, &token, &shared).await;
     assert_eq!(result["sha256"], shared.as_str());
@@ -333,6 +340,11 @@ async fn every_catalogue_url_and_kind_opens_a_hidden_or_merged_record_page() {
         home.contains("action=\"/find\""),
         "every page's navigation has the Find box: {home}"
     );
+    assert_eq!(
+        home.matches("href=\"/designers\"").count(),
+        1,
+        "the base navigation does not repeat the page's own links: {home}"
+    );
 }
 
 #[tokio::test]
@@ -417,7 +429,10 @@ async fn the_json_lookup_returns_the_record_and_is_in_the_admin_openapi_document
     .await;
     assert_eq!(by_url["record"]["kind"], "image");
     assert_eq!(by_url["record"]["id"], image.image_id);
-    assert_eq!(by_url["record"]["path"], format!("/images/{}", image.image_id));
+    assert_eq!(
+        by_url["record"]["path"],
+        format!("/images/{}", image.image_id)
+    );
 
     let by_sha = find_json(&api, &token, &full).await;
     assert_eq!(by_sha["record"], Value::Null);

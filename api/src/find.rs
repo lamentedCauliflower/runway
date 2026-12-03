@@ -132,11 +132,11 @@ fn record(kind: RecordKind, id: &str) -> Result<Parsed, LookupError> {
     }
 }
 
-/// The `/v1/...` part of a Catalogue API URL, or a path that starts with it.
+/// The part of a Catalogue API URL after `/v1/`, whether or not it has a host.
 fn api_path(text: &str) -> Option<&str> {
     match text.find("/v1/") {
-        Some(start) => Some(&text[start..]),
-        None => text.strip_prefix("v1").map(|path| path),
+        Some(start) => Some(&text[start + 4..]),
+        None => text.strip_prefix("v1/"),
     }
 }
 
@@ -148,8 +148,8 @@ fn parse_lookup(query: &str) -> Result<Parsed, LookupError> {
         ));
     }
     if text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        let digest = crate::admin_catalogue::decode_hex(text)
-            .expect("64 hex digits decode to a sha256");
+        let digest =
+            crate::admin_catalogue::decode_hex(text).expect("64 hex digits decode to a sha256");
         return Ok(Parsed::Rendition(digest));
     }
     if let Some(path) = api_path(text) {
@@ -183,7 +183,11 @@ fn parse_lookup(query: &str) -> Result<Parsed, LookupError> {
     if let Some(kind) = kind {
         return record(kind, id);
     }
-    if !tokens.is_empty() && tokens.iter().all(|token| token.chars().all(|c| c.is_ascii_digit())) {
+    if !tokens.is_empty()
+        && tokens
+            .iter()
+            .all(|token| token.chars().all(|c| c.is_ascii_digit()))
+    {
         return Err(LookupError::invalid(
             "Say which kind and the id, such as `image 42` or `designers/42`.",
         ));
@@ -205,11 +209,9 @@ async fn record_exists(
     match kind {
         RecordKind::Designer => Ok(state.storage.admin_designer(id).await?.is_some()),
         RecordKind::Collection => Ok(state.storage.admin_collection(id).await?.is_some()),
-        RecordKind::ImageCollection => Ok(state
-            .storage
-            .admin_image_collection(id)
-            .await?
-            .is_some()),
+        RecordKind::ImageCollection => {
+            Ok(state.storage.admin_image_collection(id).await?.is_some())
+        }
         RecordKind::Image => Ok(state.storage.admin_image(id).await?.is_some()),
     }
 }
@@ -387,9 +389,7 @@ mod tests {
                 .message()
                 .contains("Say which kind")
         );
-        assert!(
-            format!("{:?}", parse_lookup("nonsense").unwrap_err()).contains("nonsense")
-        );
+        assert!(format!("{:?}", parse_lookup("nonsense").unwrap_err()).contains("nonsense"));
         assert!(
             parse_lookup("/v1/images/not-an-id")
                 .unwrap_err()
