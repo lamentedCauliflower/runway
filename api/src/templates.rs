@@ -68,6 +68,26 @@ pub struct SignInTemplate<'a> {
     pub error: &'a str,
 }
 
+/// One failed unit of a work queue.
+pub struct FailedWorkView {
+    pub id: i64,
+    pub reference: String,
+    pub attempts: i32,
+    pub last_error: String,
+}
+
+/// One queue's failed units for a Source, newest first.
+#[derive(Template)]
+#[template(path = "failed_work.html")]
+pub struct FailedWorkTemplate<'a> {
+    pub source: &'a str,
+    pub queue: &'a str,
+    pub queue_label: &'a str,
+    pub csrf_token: &'a str,
+    pub units: &'a [FailedWorkView],
+    pub next_url: &'a str,
+}
+
 /// htmx 2.0.11, vendored so the Console needs no CDN and no Node build.
 pub const HTMX: &str = include_str!("../static/htmx.min.js");
 
@@ -93,6 +113,8 @@ pub struct DesignerTemplate<'a> {
     pub designer: &'a DesignerItem,
     pub source_links: &'a [SourceLinkItem],
     pub collections: &'a [CollectionItem],
+    pub designers: &'a [runway_storage::Designer],
+    pub error: &'a str,
     pub next_url: &'a str,
 }
 
@@ -104,6 +126,7 @@ pub struct CollectionTemplate<'a> {
     pub collection: &'a CollectionItem,
     pub image_collections: &'a [ImageCollectionItem],
     pub next_url: &'a str,
+    pub error: &'a str,
 }
 
 /// One Image Collection's page.
@@ -115,6 +138,7 @@ pub struct ImageCollectionTemplate<'a> {
     pub collection: &'a CollectionItem,
     pub images: &'a [ImageItem],
     pub next_url: &'a str,
+    pub error: &'a str,
 }
 
 /// One Image's page.
@@ -123,6 +147,7 @@ pub struct ImageCollectionTemplate<'a> {
 pub struct ImageTemplate<'a> {
     pub csrf_token: &'a str,
     pub detail: &'a crate::admin_catalogue::ImageDetail,
+    pub error: &'a str,
 }
 
 use crate::admin_clients::{ClientItem, IssuedKeyItem};

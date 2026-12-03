@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+
+{% block content %}
+<nav><a href="/">Home</a> <a href="/admins">Admins</a> <a href="/audit">Audit log</a></nav>
+<h1>{{ source }}: failed {{ queue_label }}</h1>
+<form method="post" action="/sources/{{ source }}/failed/{{ queue }}/retry">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button type="submit">Retry all</button>
+</form>
+<table>
+<thead><tr><th>Unit</th><th>Attempts</th><th>Last error</th><th></th></tr></thead>
+<tbody>
+{% for unit in units %}
+<tr>
+<td>{{ unit.reference }}</td>
+<td>{{ unit.attempts }}</td>
+<td>{{ unit.last_error }}</td>
+<td>
+<form method="post" action="/sources/{{ source }}/failed/{{ queue }}/{{ unit.id }}/retry">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit">Retry</button>
+</form>
+</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+{% if !next_url.is_empty() %}
+<p><a href="{{ next_url }}">Older failures</a></p>
+{% endif %}
+{% endblock %}

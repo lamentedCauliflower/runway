@@ -17,6 +17,7 @@ use crate::admin_catalogue;
 use crate::admin_clients;
 use crate::admin_routes;
 use crate::auth;
+use crate::failed_work;
 use crate::openapi;
 use crate::routes;
 use crate::workers;
@@ -99,6 +100,27 @@ pub fn admin_router(
             post(admin_routes::disable_admin_form),
         )
         .route("/audit", get(admin_routes::audit_page))
+        .route("/sources/{source}/failed/{queue}", get(failed_work::page))
+        .route(
+            "/sources/{source}/failed/{queue}/retry",
+            post(failed_work::retry_all_form),
+        )
+        .route(
+            "/sources/{source}/failed/{queue}/{id}/retry",
+            post(failed_work::retry_one_form),
+        )
+        .route(
+            "/api/sources/{source}/failed/{queue}",
+            get(failed_work::list_json),
+        )
+        .route(
+            "/api/sources/{source}/failed/{queue}/retry",
+            post(failed_work::retry_all_json),
+        )
+        .route(
+            "/api/sources/{source}/failed/{queue}/{id}/retry",
+            post(failed_work::retry_one_json),
+        )
         .route(
             "/clients",
             get(admin_clients::clients_page).post(admin_clients::register_client_form),
@@ -154,24 +176,93 @@ pub fn admin_router(
         )
         .route("/designers", get(admin_catalogue::designers))
         .route("/designers/{id}", get(admin_catalogue::designer))
+        .route(
+            "/designers/{id}/merge",
+            post(admin_catalogue::merge_designer_form),
+        )
+        .route(
+            "/designers/{id}/hide",
+            post(admin_catalogue::hide_designer_form),
+        )
+        .route(
+            "/designers/{id}/unhide",
+            post(admin_catalogue::unhide_designer_form),
+        )
         .route("/collections/{id}", get(admin_catalogue::collection))
+        .route(
+            "/collections/{id}/hide",
+            post(admin_catalogue::hide_collection_form),
+        )
+        .route(
+            "/collections/{id}/unhide",
+            post(admin_catalogue::unhide_collection_form),
+        )
         .route(
             "/image-collections/{id}",
             get(admin_catalogue::image_collection),
         )
+        .route(
+            "/image-collections/{id}/hide",
+            post(admin_catalogue::hide_image_collection_form),
+        )
+        .route(
+            "/image-collections/{id}/unhide",
+            post(admin_catalogue::unhide_image_collection_form),
+        )
         .route("/images/{id}", get(admin_catalogue::image))
+        .route("/images/{id}/hide", post(admin_catalogue::hide_image_form))
+        .route(
+            "/images/{id}/unhide",
+            post(admin_catalogue::unhide_image_form),
+        )
         .route("/renditions/{sha256}", get(admin_catalogue::rendition))
         .route("/api/designers", get(admin_catalogue::designers_json))
         .route("/api/designers/{id}", get(admin_catalogue::designer_json))
+        .route(
+            "/api/designers/merge",
+            post(admin_catalogue::merge_designers_json),
+        )
+        .route(
+            "/api/designers/{id}/hide",
+            post(admin_catalogue::hide_designer_json),
+        )
+        .route(
+            "/api/designers/{id}/unhide",
+            post(admin_catalogue::unhide_designer_json),
+        )
         .route(
             "/api/collections/{id}",
             get(admin_catalogue::collection_json),
         )
         .route(
+            "/api/collections/{id}/hide",
+            post(admin_catalogue::hide_collection_json),
+        )
+        .route(
+            "/api/collections/{id}/unhide",
+            post(admin_catalogue::unhide_collection_json),
+        )
+        .route(
             "/api/image-collections/{id}",
             get(admin_catalogue::image_collection_json),
         )
+        .route(
+            "/api/image-collections/{id}/hide",
+            post(admin_catalogue::hide_image_collection_json),
+        )
+        .route(
+            "/api/image-collections/{id}/unhide",
+            post(admin_catalogue::unhide_image_collection_json),
+        )
         .route("/api/images/{id}", get(admin_catalogue::image_json))
+        .route(
+            "/api/images/{id}/hide",
+            post(admin_catalogue::hide_image_json),
+        )
+        .route(
+            "/api/images/{id}/unhide",
+            post(admin_catalogue::unhide_image_json),
+        )
         .route("/workers", get(workers::partial))
         .route("/api/workers", get(workers::json))
         .route("/sign-out", post(admin_routes::sign_out))

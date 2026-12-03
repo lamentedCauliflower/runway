@@ -4,8 +4,9 @@
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use sqlx::{AssertSqlSafe, PgConnection};
 
-use crate::Storage;
+use crate::{Storage, WorkQueue};
 
 /// An Admin as sign-in needs them: the row's id, login and argon2id PHC string,
 /// and whether they are disabled.
@@ -396,6 +397,55 @@ pub struct AdminActionPage {
     pub next: Option<i64>,
 }
 
+/// One failed unit of a work queue: its Source's name for it, its last error
+/// and the tries it used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedWorkUnit {
+    pub id: i64,
+    /// The listing's URL, the Image Collection's ref or the Image's ref.
+    pub reference: String,
+    pub attempts: i32,
+    pub last_error: String,
+}
+
+/// One page of a queue's failed units, newest first, and where the next page
+/// starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedWorkPage {
+    pub units: Vec<FailedWorkUnit>,
+    pub next: Option<i64>,
+}
+
+/// Why an Admin could not retry one failed unit.
+#[derive(Debug)]
+pub enum RetryFailedWorkError {
+    /// No failed unit of that queue has this id for the Source.
+    NotFound,
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for RetryFailedWorkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => write!(f, "no failed unit has that id"),
+            Self::Other(_) => write!(f, "retrying the failed unit failed"),
+        }
+    }
+}
+
+impl std::error::Error for RetryFailedWorkError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Other(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+fn retry_error(error: sqlx::Error) -> RetryFailedWorkError {
+    RetryFailedWorkError::Other(anyhow::Error::new(error))
+}
+
 /// Why an Admin could not disable another.
 #[derive(Debug)]
 pub enum DisableAdminError {
@@ -445,7 +495,55 @@ impl std::fmt::Display for SourceControlError {
     }
 }
 
+/// Why a manual Designer Merge was refused. Each has a message an Admin can
+/// act on, and a refusal changes neither the catalogue nor the audit log.
+#[derive(Debug)]
+pub enum DesignerMergeError {
+    /// No Designer has one of the ids.
+    NotFound(i64),
+    /// A Designer cannot be folded into itself.
+    SelfMerge,
+    /// The Designer to merge is already merged into another.
+    AlreadyMerged(i64),
+    /// Merging the two would make one Merge chain reach itself.
+    Cycle {
+        survivor: i64,
+        merged: i64,
+    },
+    /// Either Designer is Hidden, or under a Hidden record.
+    Hidden,
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for DesignerMergeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(id) => write!(f, "no Designer has the id {id}"),
+            Self::SelfMerge => write!(f, "a Designer cannot be merged into itself"),
+            Self::AlreadyMerged(id) => write!(f, "Designer {id} is already merged"),
+            Self::Cycle { survivor, merged } => write!(
+                f,
+                "merging Designer {merged} into Designer {survivor} would make its Merge chain reach itself"
+            ),
+            Self::Hidden => write!(
+                f,
+                "merging a Hidden Designer, or one under a Hidden record, is refused"
+            ),
+            Self::Other(_) => write!(f, "merging the Designers failed"),
+        }
+    }
+}
+
 impl std::error::Error for SourceControlError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Other(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+impl std::error::Error for DesignerMergeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Other(error) => Some(error.as_ref()),
@@ -456,6 +554,20 @@ impl std::error::Error for SourceControlError {
 
 fn source_control_error(error: sqlx::Error) -> SourceControlError {
     SourceControlError::Other(anyhow::Error::new(error))
+}
+
+fn designer_merge_error(error: sqlx::Error, survivor: i64, merged: i64) -> DesignerMergeError {
+    if let sqlx::Error::Database(database) = &error {
+        match database.constraint() {
+            Some("designer_not_merged_into_itself") => return DesignerMergeError::SelfMerge,
+            Some("merge_not_hidden") => return DesignerMergeError::Hidden,
+            _ => {}
+        }
+        if database.message().contains("reach itself") {
+            return DesignerMergeError::Cycle { survivor, merged };
+        }
+    }
+    DesignerMergeError::Other(anyhow::Error::new(error))
 }
 
 fn create_admin_error(login: &str, error: sqlx::Error) -> CreateAdminError {
@@ -729,6 +841,209 @@ impl Storage {
         tx.commit().await.context("committing the Storage Budget")
     }
 
+    /// Merge one Designer into another and cascade the loser's Collections
+    /// whose Season, Category and Gender match one of the survivor side's.
+    /// `survivor` and `merged` are both Designer ids; the loser's other
+    /// Collections stay where they are. The Merge, every Collection Merge and
+    /// their audit entries commit in one transaction, or not at all.
+    pub async fn merge_designers(
+        &self,
+        actor_id: i64,
+        survivor: i64,
+        merged: i64,
+    ) -> Result<(), DesignerMergeError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| designer_merge_error(error, survivor, merged))?;
+
+        let merged_parent: Option<Option<i64>> =
+            sqlx::query_scalar("SELECT merged_into_id FROM designer WHERE id = $1")
+                .bind(merged)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|error| designer_merge_error(error, survivor, merged))?;
+        let Some(merged_parent) = merged_parent else {
+            return Err(DesignerMergeError::NotFound(merged));
+        };
+        let survivor_parent: Option<Option<i64>> =
+            sqlx::query_scalar("SELECT merged_into_id FROM designer WHERE id = $1")
+                .bind(survivor)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|error| designer_merge_error(error, survivor, merged))?;
+        if survivor_parent.is_none() {
+            return Err(DesignerMergeError::NotFound(survivor));
+        }
+
+        if survivor == merged {
+            return Err(DesignerMergeError::SelfMerge);
+        }
+        if merged_parent.is_some() {
+            return Err(DesignerMergeError::AlreadyMerged(merged));
+        }
+
+        let visible: bool =
+            sqlx::query_scalar("SELECT designer_visible($1) AND designer_visible($2)")
+                .bind(survivor)
+                .bind(merged)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|error| designer_merge_error(error, survivor, merged))?;
+        if !visible {
+            return Err(DesignerMergeError::Hidden);
+        }
+
+        let cycle: bool = sqlx::query_scalar(
+            r#"
+            WITH RECURSIVE chain (id, merged_into_id) AS (
+                SELECT d.id, d.merged_into_id
+                  FROM designer d
+                 WHERE d.id = $1
+                UNION
+                SELECT d.id, d.merged_into_id
+                  FROM designer d
+                  JOIN chain ON d.id = chain.merged_into_id
+            )
+            SELECT EXISTS (SELECT 1 FROM chain WHERE id = $2)
+            "#,
+        )
+        .bind(survivor)
+        .bind(merged)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| designer_merge_error(error, survivor, merged))?;
+        if cycle {
+            return Err(DesignerMergeError::Cycle { survivor, merged });
+        }
+
+        // The loser side is the loser and every Designer merged into it; the
+        // survivor side is likewise the survivor and every Designer merged
+        // into it. A Collection Merge targets the survivor's own Collection
+        // when both sides have one. Read the sides before the loser points at
+        // the survivor, or the loser's side would grow to include the
+        // survivor.
+        let cascades = sqlx::query(
+            r#"
+            WITH RECURSIVE
+                loser_designers (id) AS (
+                    SELECT id FROM designer WHERE id = $2
+                    UNION
+                    SELECT d.id
+                      FROM designer d
+                      JOIN loser_designers l ON d.merged_into_id = l.id
+                ),
+                survivor_designers (id) AS (
+                    SELECT id FROM designer WHERE id = $1
+                    UNION
+                    SELECT d.id
+                      FROM designer d
+                      JOIN survivor_designers s ON d.merged_into_id = s.id
+                ),
+                survivor_collections AS (
+                    SELECT c.id, c.season_year, c.season_term, c.category, c.gender,
+                           row_number() OVER (
+                               PARTITION BY c.season_year, c.season_term,
+                                            c.category, c.gender
+                               ORDER BY (c.designer_id = $1) DESC, c.id
+                           ) AS rank
+                      FROM collection c
+                     WHERE c.designer_id IN (SELECT id FROM survivor_designers)
+                       AND c.merged_into_id IS NULL
+                ),
+                loser_collections AS (
+                    SELECT c.id, c.season_year, c.season_term, c.category, c.gender
+                      FROM collection c
+                     WHERE c.designer_id IN (SELECT id FROM loser_designers)
+                       AND c.merged_into_id IS NULL
+                )
+            SELECT l.id AS merged_id, s.id AS survivor_id
+              FROM loser_collections l
+              JOIN survivor_collections s
+                ON s.season_year = l.season_year
+               AND s.season_term = l.season_term
+               AND s.category = l.category
+               AND s.gender = l.gender
+             WHERE s.rank = 1
+             ORDER BY l.id
+            "#,
+        )
+        .bind(survivor)
+        .bind(merged)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|error| designer_merge_error(error, survivor, merged))?;
+
+        sqlx::query("UPDATE designer SET merged_into_id = $1 WHERE id = $2")
+            .bind(survivor)
+            .bind(merged)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| designer_merge_error(error, survivor, merged))?;
+
+        let designers_action: i64 = sqlx::query_scalar(
+            "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'designers_merged')
+             RETURNING id",
+        )
+        .bind(actor_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| designer_merge_error(error, survivor, merged))?;
+        sqlx::query(
+            "INSERT INTO admin_action_designer (action_id, designer_id, role)
+             VALUES ($1, $2, 'survivor'), ($1, $3, 'merged')",
+        )
+        .bind(designers_action)
+        .bind(survivor)
+        .bind(merged)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| designer_merge_error(error, survivor, merged))?;
+
+        for cascade in cascades {
+            use sqlx::Row;
+            let merged_collection: i64 = cascade.get("merged_id");
+            let survivor_collection: i64 = cascade.get("survivor_id");
+            let updated: Option<i64> = sqlx::query_scalar(
+                "UPDATE collection SET merged_into_id = $1
+                  WHERE id = $2 AND merged_into_id IS NULL
+                 RETURNING id",
+            )
+            .bind(survivor_collection)
+            .bind(merged_collection)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| designer_merge_error(error, survivor, merged))?;
+            if updated.is_none() {
+                continue;
+            }
+            let action: i64 = sqlx::query_scalar(
+                "INSERT INTO admin_action (admin_id, kind)
+                 VALUES ($1, 'collections_merged')
+                 RETURNING id",
+            )
+            .bind(actor_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| designer_merge_error(error, survivor, merged))?;
+            sqlx::query(
+                "INSERT INTO admin_action_collection (action_id, collection_id, role)
+                 VALUES ($1, $2, 'survivor'), ($1, $3, 'merged')",
+            )
+            .bind(action)
+            .bind(survivor_collection)
+            .bind(merged_collection)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| designer_merge_error(error, survivor, merged))?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|error| designer_merge_error(error, survivor, merged))
+    }
+
     /// Every Admin, enabled or disabled, oldest first.
     pub async fn admins(&self) -> Result<Vec<AdminRow>> {
         sqlx::query!(
@@ -908,6 +1223,325 @@ impl Storage {
     }
 }
 
+// ---- Failed work: list it and retry it ----
+
+impl Storage {
+    /// The id of the Source a name names, or `None` when there is none.
+    pub async fn source_id(&self, name: &str) -> Result<Option<i16>> {
+        sqlx::query_scalar!("SELECT id FROM source WHERE name = $1::text", name)
+            .fetch_optional(&self.pool)
+            .await
+            .with_context(|| format!("reading the Source {name}"))
+    }
+
+    /// One page of a queue's failed units for a Source, newest first, ending
+    /// before `before` when that is given.
+    pub async fn failed_work(
+        &self,
+        source_id: i16,
+        queue: WorkQueue,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<FailedWorkPage> {
+        let before = before.unwrap_or(i64::MAX);
+        let mut units: Vec<FailedWorkUnit> = match queue {
+            WorkQueue::ListingPage => sqlx::query!(
+                r#"
+                SELECT id AS "id!", url::text AS "reference!",
+                       attempts::integer AS "attempts!",
+                       last_error::text AS "last_error!"
+                  FROM listing_page_work
+                 WHERE source_id = $1::smallint AND state = 'failed'
+                   AND id < $2
+                 ORDER BY id DESC
+                 LIMIT $3
+                "#,
+                source_id,
+                before,
+                limit + 1
+            )
+            .fetch_all(&self.pool)
+            .await
+            .context("reading the failed listing pages")?
+            .into_iter()
+            .map(|row| FailedWorkUnit {
+                id: row.id,
+                reference: row.reference,
+                attempts: row.attempts,
+                last_error: row.last_error,
+            })
+            .collect(),
+            WorkQueue::ImageCollectionFetch => sqlx::query!(
+                r#"
+                SELECT id AS "id!", image_collection_ref::text AS "reference!",
+                       attempts::integer AS "attempts!",
+                       last_error::text AS "last_error!"
+                  FROM image_collection_fetch_work
+                 WHERE source_id = $1::smallint AND state = 'failed'
+                   AND id < $2
+                 ORDER BY id DESC
+                 LIMIT $3
+                "#,
+                source_id,
+                before,
+                limit + 1
+            )
+            .fetch_all(&self.pool)
+            .await
+            .context("reading the failed Fetches")?
+            .into_iter()
+            .map(|row| FailedWorkUnit {
+                id: row.id,
+                reference: row.reference,
+                attempts: row.attempts,
+                last_error: row.last_error,
+            })
+            .collect(),
+            WorkQueue::ImageDownload => sqlx::query!(
+                r#"
+                SELECT id AS "id!", image_ref::text AS "reference!",
+                       attempts::integer AS "attempts!",
+                       last_error::text AS "last_error!"
+                  FROM image_download_work
+                 WHERE source_id = $1::smallint AND state = 'failed'
+                   AND id < $2
+                 ORDER BY id DESC
+                 LIMIT $3
+                "#,
+                source_id,
+                before,
+                limit + 1
+            )
+            .fetch_all(&self.pool)
+            .await
+            .context("reading the failed Image downloads")?
+            .into_iter()
+            .map(|row| FailedWorkUnit {
+                id: row.id,
+                reference: row.reference,
+                attempts: row.attempts,
+                last_error: row.last_error,
+            })
+            .collect(),
+        };
+        let next = if units.len() as i64 > limit {
+            units.truncate(limit as usize);
+            units.last().map(|unit| unit.id)
+        } else {
+            None
+        };
+        Ok(FailedWorkPage { units, next })
+    }
+
+    /// Retry every failed unit of one queue for a Source, recording the
+    /// `failed_work_retried` action and its count in the same transaction.
+    /// Returns how many units became pending.
+    pub async fn retry_failed_work(
+        &self,
+        actor_id: i64,
+        source_id: i16,
+        queue: WorkQueue,
+    ) -> Result<usize> {
+        let mut tx = self.pool.begin().await.context("starting a retry")?;
+        let enqueued = match queue {
+            WorkQueue::ListingPage => {
+                crate::enqueue_failed_listing_pages(&mut tx, source_id).await?
+            }
+            WorkQueue::ImageCollectionFetch => {
+                crate::enqueue_failed_fetches(&mut tx, source_id).await?
+            }
+            WorkQueue::ImageDownload => crate::enqueue_failed_downloads(&mut tx, source_id).await?,
+        };
+        record_failed_work_retried(&mut tx, actor_id, source_id, queue, enqueued, None).await?;
+        tx.commit().await.context("committing a retry")?;
+        Ok(enqueued)
+    }
+
+    /// Retry one failed unit, recording the `failed_work_retried` action that
+    /// names it and its count in the same transaction. A unit already pending
+    /// is not enqueued twice, so its count is 0.
+    pub async fn retry_failed_work_unit(
+        &self,
+        actor_id: i64,
+        source_id: i16,
+        queue: WorkQueue,
+        work_id: i64,
+    ) -> Result<usize, RetryFailedWorkError> {
+        let mut tx = self.pool.begin().await.map_err(retry_error)?;
+        let enqueued = match queue {
+            WorkQueue::ListingPage => {
+                let failed = sqlx::query!(
+                    r#"
+                    SELECT url, order_key FROM listing_page_work
+                     WHERE id = $1 AND source_id = $2::smallint
+                       AND state = 'failed'
+                    "#,
+                    work_id,
+                    source_id
+                )
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(retry_error)?;
+                let Some(failed) = failed else {
+                    return Err(RetryFailedWorkError::NotFound);
+                };
+                let enqueued = sqlx::query_scalar!(
+                    "INSERT INTO listing_page_work (source_id, url, order_key)
+                     VALUES ($1::smallint, $2, $3)
+                     ON CONFLICT (source_id, url)
+                         WHERE state IN ('queued', 'running')
+                     DO NOTHING
+                     RETURNING id",
+                    source_id,
+                    failed.url,
+                    failed.order_key
+                )
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(retry_error)?;
+                enqueued.is_some() as usize
+            }
+            WorkQueue::ImageCollectionFetch => {
+                let failed = sqlx::query!(
+                    r#"
+                    SELECT image_collection_ref, order_key
+                      FROM image_collection_fetch_work
+                     WHERE id = $1 AND source_id = $2::smallint
+                       AND state = 'failed'
+                    "#,
+                    work_id,
+                    source_id
+                )
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(retry_error)?;
+                let Some(failed) = failed else {
+                    return Err(RetryFailedWorkError::NotFound);
+                };
+                let enqueued = sqlx::query_scalar!(
+                    "INSERT INTO image_collection_fetch_work
+                         (source_id, image_collection_ref, order_key)
+                     VALUES ($1::smallint, $2, $3)
+                     ON CONFLICT (source_id, image_collection_ref)
+                         WHERE state IN ('queued', 'running')
+                     DO NOTHING
+                     RETURNING id",
+                    source_id,
+                    failed.image_collection_ref,
+                    failed.order_key
+                )
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(retry_error)?;
+                enqueued.is_some() as usize
+            }
+            WorkQueue::ImageDownload => {
+                let failed = sqlx::query!(
+                    r#"
+                    SELECT image_ref, order_key FROM image_download_work
+                     WHERE id = $1 AND source_id = $2::smallint
+                       AND state = 'failed'
+                    "#,
+                    work_id,
+                    source_id
+                )
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(retry_error)?;
+                let Some(failed) = failed else {
+                    return Err(RetryFailedWorkError::NotFound);
+                };
+                let enqueued = sqlx::query_scalar!(
+                    "INSERT INTO image_download_work (source_id, image_ref, order_key)
+                     VALUES ($1::smallint, $2, $3)
+                     ON CONFLICT (source_id, image_ref)
+                         WHERE state IN ('queued', 'running')
+                     DO NOTHING
+                     RETURNING id",
+                    source_id,
+                    failed.image_ref,
+                    failed.order_key
+                )
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(retry_error)?;
+                enqueued.is_some() as usize
+            }
+        };
+        record_failed_work_retried(&mut tx, actor_id, source_id, queue, enqueued, Some(work_id))
+            .await
+            .map_err(RetryFailedWorkError::Other)?;
+        tx.commit().await.map_err(retry_error)?;
+        Ok(enqueued)
+    }
+}
+
+/// Write a `failed_work_retried` action and its Source, count and, for a
+/// one-unit retry, the unit it named, in the caller's transaction.
+async fn record_failed_work_retried(
+    conn: &mut PgConnection,
+    actor_id: i64,
+    source_id: i16,
+    queue: WorkQueue,
+    enqueued: usize,
+    work_id: Option<i64>,
+) -> Result<()> {
+    let action: i64 = sqlx::query_scalar!(
+        "INSERT INTO admin_action (admin_id, kind)
+         VALUES ($1, 'failed_work_retried')
+         RETURNING id",
+        actor_id
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .context("recording the retry action")?;
+    sqlx::query!(
+        "INSERT INTO admin_action_source (action_id, source_id) VALUES ($1, $2)",
+        action,
+        source_id
+    )
+    .execute(&mut *conn)
+    .await
+    .context("recording the retry's Source")?;
+    sqlx::query!(
+        "INSERT INTO admin_action_work_retry (action_id, queue, enqueued)
+         VALUES ($1, $2::text::work_queue, $3::bigint::tally)",
+        action,
+        queue.as_str(),
+        enqueued as i64
+    )
+    .execute(&mut *conn)
+    .await
+    .context("recording the retry's count")?;
+    if let Some(work_id) = work_id {
+        match queue {
+            WorkQueue::ListingPage => sqlx::query!(
+                "INSERT INTO admin_action_listing_page_work (action_id, work_id)
+                 VALUES ($1, $2)",
+                action,
+                work_id
+            ),
+            WorkQueue::ImageCollectionFetch => sqlx::query!(
+                "INSERT INTO admin_action_image_collection_fetch_work
+                     (action_id, work_id)
+                 VALUES ($1, $2)",
+                action,
+                work_id
+            ),
+            WorkQueue::ImageDownload => sqlx::query!(
+                "INSERT INTO admin_action_image_download_work (action_id, work_id)
+                 VALUES ($1, $2)",
+                action,
+                work_id
+            ),
+        }
+        .execute(&mut *conn)
+        .await
+        .context("recording the retried unit")?;
+    }
+    Ok(())
+}
+
 // ---- Browsing the catalogue from the Admin Console ----
 //
 // These reads differ from `catalogue.rs` in one way: they show every record,
@@ -925,6 +1559,7 @@ use crate::{Category, Designer, Gender, ImageCollectionKind, Season, SeasonTerm}
 struct HideRow {
     hidden_by: String,
     reason: Option<String>,
+    direct: bool,
 }
 
 /// Why a record is Hidden: the Admin who hid it, the reason when one was
@@ -935,6 +1570,8 @@ pub struct AdminHide {
     pub hidden: bool,
     pub hidden_by: String,
     pub reason: String,
+    /// The record itself has the Hidden row, not one above it.
+    pub direct: bool,
 }
 
 /// A Designer as the Console lists it, with its Merge pointer and Hide state.
@@ -1043,7 +1680,325 @@ pub struct AdminImageDetail {
     pub collection: AdminCollection,
 }
 
+/// The kind of catalogue record an Admin hides or unhides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordKind {
+    Designer,
+    Collection,
+    ImageCollection,
+    Image,
+}
+
+impl RecordKind {
+    /// The table name, which is also the kind's name in the audit log.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Designer => "designer",
+            Self::Collection => "collection",
+            Self::ImageCollection => "image_collection",
+            Self::Image => "image",
+        }
+    }
+
+    /// The record's name in a sentence, such as "Image Collection".
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Designer => "Designer",
+            Self::Collection => "Collection",
+            Self::ImageCollection => "Image Collection",
+            Self::Image => "Image",
+        }
+    }
+
+    fn id_column(self) -> &'static str {
+        match self {
+            Self::Designer => "designer_id",
+            Self::Collection => "collection_id",
+            Self::ImageCollection => "image_collection_id",
+            Self::Image => "image_id",
+        }
+    }
+}
+
+/// Why an Admin could not hide or unhide a record.
+#[derive(Debug)]
+pub enum HideRecordError {
+    /// No record of that kind has the id.
+    NotFound,
+    /// A merged record is hidden through the record it was merged into.
+    MergedInto {
+        kind: RecordKind,
+        id: i64,
+    },
+    /// A reason must be at most 2000 characters.
+    InvalidReason,
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for HideRecordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => write!(f, "no such record"),
+            Self::MergedInto { kind, id } => write!(
+                f,
+                "that {} is merged into {} {id}; hide {} {id} instead",
+                kind.label(),
+                kind.label(),
+                kind.label()
+            ),
+            Self::InvalidReason => write!(f, "the reason must be at most 2000 characters"),
+            Self::Other(_) => write!(f, "changing the record's Hidden state failed"),
+        }
+    }
+}
+
+impl std::error::Error for HideRecordError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Other(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
 impl Storage {
+    /// The Hide that applies to a record, itself or through what is above it.
+    pub async fn admin_hide(&self, kind: RecordKind, id: i64) -> Result<AdminHide> {
+        match kind {
+            RecordKind::Designer => self.designer_hide(id).await,
+            RecordKind::Collection => self.collection_hide(id).await,
+            RecordKind::ImageCollection => self.image_collection_hide(id).await,
+            RecordKind::Image => self.image_hide(id).await,
+        }
+    }
+
+    /// Hide a record on behalf of the signed-in Admin, with the
+    /// `record_hidden` audit entry naming it and the reason in the same
+    /// transaction. A record already Hidden is unchanged, and its current
+    /// state is answered.
+    pub async fn hide_record(
+        &self,
+        actor_id: i64,
+        kind: RecordKind,
+        id: i64,
+        reason: Option<&str>,
+    ) -> Result<AdminHide, HideRecordError> {
+        let reason = reason.map(str::trim).filter(|reason| !reason.is_empty());
+        if reason.is_some_and(|reason| reason.chars().count() > 2000) {
+            return Err(HideRecordError::InvalidReason);
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+
+        match kind {
+            RecordKind::Designer | RecordKind::Collection => {
+                let query = format!("SELECT merged_into_id FROM {} WHERE id = $1", kind.as_str());
+                let merged: Option<Option<i64>> = sqlx::query_scalar(AssertSqlSafe(query))
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+                let Some(merged) = merged else {
+                    return Err(HideRecordError::NotFound);
+                };
+                if let Some(survivor) = merged {
+                    return Err(HideRecordError::MergedInto { kind, id: survivor });
+                }
+            }
+            RecordKind::ImageCollection | RecordKind::Image => {
+                let query = format!(
+                    "SELECT EXISTS (SELECT 1 FROM {} WHERE id = $1)",
+                    kind.as_str()
+                );
+                let exists: bool = sqlx::query_scalar(AssertSqlSafe(query))
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+                if !exists {
+                    return Err(HideRecordError::NotFound);
+                }
+            }
+        }
+
+        let hidden_query = format!(
+            "SELECT EXISTS (SELECT 1 FROM {}_hidden WHERE {} = $1)",
+            kind.as_str(),
+            kind.id_column()
+        );
+        let hidden: bool = sqlx::query_scalar(AssertSqlSafe(hidden_query))
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        if hidden {
+            tx.rollback()
+                .await
+                .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+            return self
+                .admin_hide(kind, id)
+                .await
+                .map_err(HideRecordError::Other);
+        }
+
+        let hide_query = format!(
+            "INSERT INTO {}_hidden ({}, hidden_by) VALUES ($1, $2)",
+            kind.as_str(),
+            kind.id_column()
+        );
+        sqlx::query(AssertSqlSafe(hide_query))
+            .bind(id)
+            .bind(actor_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        if let Some(reason) = reason {
+            let reason_query = format!(
+                "INSERT INTO {}_hidden_reason ({}, reason) VALUES ($1, $2)",
+                kind.as_str(),
+                kind.id_column()
+            );
+            sqlx::query(AssertSqlSafe(reason_query))
+                .bind(id)
+                .bind(reason)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        }
+
+        let action: i64 = sqlx::query_scalar(
+            "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'record_hidden')
+             RETURNING id",
+        )
+        .bind(actor_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        let target_query = if matches!(kind, RecordKind::Designer | RecordKind::Collection) {
+            format!(
+                "INSERT INTO admin_action_{} (action_id, {}, role)
+                 VALUES ($1, $2, 'subject')",
+                kind.as_str(),
+                kind.id_column()
+            )
+        } else {
+            format!(
+                "INSERT INTO admin_action_{} (action_id, {}) VALUES ($1, $2)",
+                kind.as_str(),
+                kind.id_column()
+            )
+        };
+        sqlx::query(AssertSqlSafe(target_query))
+            .bind(action)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        if let Some(reason) = reason {
+            sqlx::query("INSERT INTO admin_action_hide_reason (action_id, reason) VALUES ($1, $2)")
+                .bind(action)
+                .bind(reason)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        self.admin_hide(kind, id)
+            .await
+            .map_err(HideRecordError::Other)
+    }
+
+    /// Unhide a record on behalf of the signed-in Admin, deleting its Hidden
+    /// row and the reason with it, and writing `record_unhidden` in the same
+    /// transaction. A record with no Hidden row of its own is unchanged.
+    pub async fn unhide_record(
+        &self,
+        actor_id: i64,
+        kind: RecordKind,
+        id: i64,
+    ) -> Result<AdminHide, HideRecordError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        let exists_query = format!(
+            "SELECT EXISTS (SELECT 1 FROM {} WHERE id = $1)",
+            kind.as_str()
+        );
+        let exists: bool = sqlx::query_scalar(AssertSqlSafe(exists_query))
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        if !exists {
+            return Err(HideRecordError::NotFound);
+        }
+
+        let unhide_query = format!(
+            "DELETE FROM {}_hidden WHERE {} = $1 RETURNING {}",
+            kind.as_str(),
+            kind.id_column(),
+            kind.id_column()
+        );
+        let deleted: Option<i64> = sqlx::query_scalar(AssertSqlSafe(unhide_query))
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        if deleted.is_none() {
+            tx.rollback()
+                .await
+                .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+            return self
+                .admin_hide(kind, id)
+                .await
+                .map_err(HideRecordError::Other);
+        }
+
+        let action: i64 = sqlx::query_scalar(
+            "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'record_unhidden')
+             RETURNING id",
+        )
+        .bind(actor_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        let target_query = if matches!(kind, RecordKind::Designer | RecordKind::Collection) {
+            format!(
+                "INSERT INTO admin_action_{} (action_id, {}, role)
+                 VALUES ($1, $2, 'subject')",
+                kind.as_str(),
+                kind.id_column()
+            )
+        } else {
+            format!(
+                "INSERT INTO admin_action_{} (action_id, {}) VALUES ($1, $2)",
+                kind.as_str(),
+                kind.id_column()
+            )
+        };
+        sqlx::query(AssertSqlSafe(target_query))
+            .bind(action)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+
+        tx.commit()
+            .await
+            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        self.admin_hide(kind, id)
+            .await
+            .map_err(HideRecordError::Other)
+    }
+
     /// The Hide that applies to a Designer: its own or its Merge survivor's.
     async fn designer_hide(&self, id: i64) -> Result<AdminHide> {
         let row = sqlx::query_as!(
@@ -1059,7 +2014,10 @@ impl Storage {
                   JOIN chain ON d.id = chain.merged_into_id
             )
             SELECT a.login::text AS "hidden_by!",
-                   r.reason::text AS "reason"
+                   r.reason::text AS "reason",
+                   EXISTS (
+                     SELECT 1 FROM designer_hidden d WHERE d.designer_id = $1
+                   ) AS "direct!"
               FROM chain
               JOIN designer_hidden h ON h.designer_id = chain.id
               JOIN admin a ON a.id = h.hidden_by
@@ -1099,7 +2057,10 @@ impl Storage {
                   JOIN designer_chain dc ON d.id = dc.merged_into_id
             )
             SELECT a.login::text AS "hidden_by!",
-                   hide.reason::text AS "reason"
+                   hide.reason::text AS "reason",
+                   EXISTS (
+                     SELECT 1 FROM collection_hidden d WHERE d.collection_id = $1
+                   ) AS "direct!"
               FROM (
                     SELECT ch.id AS hidden_id, 'collection'::text AS kind
                       FROM chain ch
@@ -1161,7 +2122,11 @@ impl Storage {
                   JOIN designer_chain dc ON d.id = dc.merged_into_id
             )
             SELECT a.login::text AS "hidden_by!",
-                   hide.reason::text AS "reason"
+                   hide.reason::text AS "reason",
+                   EXISTS (
+                     SELECT 1 FROM image_collection_hidden d
+                      WHERE d.image_collection_id = $1
+                   ) AS "direct!"
               FROM (
                     SELECT $1::bigint AS hidden_id,
                            'image_collection'::text AS kind
@@ -1242,7 +2207,10 @@ impl Storage {
                   JOIN designer_chain dc ON d.id = dc.merged_into_id
             )
             SELECT a.login::text AS "hidden_by!",
-                   hide.reason::text AS "reason"
+                   hide.reason::text AS "reason",
+                   EXISTS (
+                     SELECT 1 FROM image_hidden d WHERE d.image_id = $1
+                   ) AS "direct!"
               FROM (
                     SELECT $1::bigint AS hidden_id, 'image'::text AS kind
                     UNION ALL
@@ -1860,6 +2828,7 @@ fn hide_from(row: Option<HideRow>) -> AdminHide {
             hidden: true,
             hidden_by: row.hidden_by.to_string(),
             reason: row.reason.unwrap_or_default(),
+            direct: row.direct,
         },
         None => AdminHide::default(),
     }

@@ -5,8 +5,8 @@ use utoipa::openapi::OpenApi as Document;
 
 use crate::admin_catalogue::{
     CityItem, CollectionDetail, CollectionItem, DesignerDetail, DesignerItem, DesignerList,
-    HideState, ImageCollectionDetail, ImageCollectionItem, ImageDetail, ImageItem, RenditionItem,
-    SourceLinkItem,
+    DesignerMergeRequest, HideRequest, HideState, ImageCollectionDetail, ImageCollectionItem,
+    ImageDetail, ImageItem, RenditionItem, SourceLinkItem,
 };
 use crate::admin_clients::{
     ApiKeyItem, ClientItem, ClientList, IssuedKeyItem, RegisterClientRequest,
@@ -16,6 +16,7 @@ use crate::admin_routes::{
     SessionInfo, SessionToken, SetStorageBudgetRequest, SignInRequest,
 };
 use crate::error::{ErrorBody, ErrorDetail};
+use crate::failed_work::{FailedWorkItem, FailedWorkList, RetryResult};
 use crate::workers::{
     Dashboard, HeartbeatQueue, HeartbeatQueues, SourceQueues, SourceView, WorkQueue, WorkerView,
 };
@@ -35,6 +36,9 @@ use crate::workers::{
         crate::admin_routes::post_admin,
         crate::admin_routes::post_disable_admin,
         crate::admin_routes::get_audit,
+        crate::failed_work::list_json,
+        crate::failed_work::retry_all_json,
+        crate::failed_work::retry_one_json,
         crate::admin_clients::get_clients,
         crate::admin_clients::post_client,
         crate::admin_clients::post_client_key,
@@ -45,9 +49,18 @@ use crate::workers::{
         crate::admin_routes::delete_storage_budget,
         crate::admin_catalogue::designers_json,
         crate::admin_catalogue::designer_json,
+        crate::admin_catalogue::merge_designers_json,
         crate::admin_catalogue::collection_json,
         crate::admin_catalogue::image_collection_json,
         crate::admin_catalogue::image_json,
+        crate::admin_catalogue::hide_designer_json,
+        crate::admin_catalogue::unhide_designer_json,
+        crate::admin_catalogue::hide_collection_json,
+        crate::admin_catalogue::unhide_collection_json,
+        crate::admin_catalogue::hide_image_collection_json,
+        crate::admin_catalogue::unhide_image_collection_json,
+        crate::admin_catalogue::hide_image_json,
+        crate::admin_catalogue::unhide_image_json,
         crate::workers::json,
     ),
     components(schemas(
@@ -62,6 +75,9 @@ use crate::workers::{
         AuditEntry,
         AuditTarget,
         AuditPage,
+        FailedWorkItem,
+        FailedWorkList,
+        RetryResult,
         RegisterClientRequest,
         IssuedKeyItem,
         ApiKeyItem,
@@ -70,12 +86,14 @@ use crate::workers::{
         ErrorBody,
         ErrorDetail,
         HideState,
+        HideRequest,
         DesignerItem,
         DesignerList,
         SourceLinkItem,
         CityItem,
         CollectionItem,
         DesignerDetail,
+        DesignerMergeRequest,
         ImageCollectionItem,
         CollectionDetail,
         RenditionItem,

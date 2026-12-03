@@ -2,9 +2,23 @@
 
 {% block content %}
 <p><a href="/image-collections/{{ detail.image_collection.id }}">{{ detail.image_collection.kind }} images</a></p>
+{% if !error.is_empty() %}<p class="error">{{ error }}</p>{% endif %}
 <h1>Image {{ detail.image.id }}</h1>
 {% if detail.image.hidden.hidden %}
 <p class="hidden">Hidden by {{ detail.image.hidden.hidden_by }}{% if !detail.image.hidden.reason.is_empty() %} — reason: {{ detail.image.hidden.reason }}{% endif %}</p>
+{% endif %}
+{% if detail.image.hidden.direct %}
+<form method="post" action="/images/{{ detail.image.id }}/unhide">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button type="submit">Unhide</button>
+</form>
+{% else %}
+<form method="post" action="/images/{{ detail.image.id }}/hide">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label for="reason">Reason (optional)</label>
+<input id="reason" name="reason">
+<button type="submit">Hide</button>
+</form>
 {% endif %}
 {% if detail.image.full.is_some() %}
 <p><a href="/renditions/{{ detail.image.full.as_ref().unwrap().sha256 }}"><img src="/renditions/{{ detail.image.full.as_ref().unwrap().sha256 }}" alt="Image {{ detail.image.id }}"></a></p>

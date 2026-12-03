@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO admin_action_work_retry (action_id, queue, enqueued)\n         VALUES ($1, $2::text::work_queue, $3::bigint::tally)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e215b2bd886df807b659393f3f506b9b92c697679c32d776ca8d16d5d2d53596"
+}

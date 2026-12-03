@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                    SELECT image_collection_ref, order_key\n                      FROM image_collection_fetch_work\n                     WHERE id = $1 AND source_id = $2::smallint\n                       AND state = 'failed'\n                    ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "image_collection_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "image_collection_fetch_work",
+            "name": "image_collection_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "order_key",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "image_collection_fetch_work",
+            "name": "order_key"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int2"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "50eff25514e44d0796a47724ed97e090631a168b13f3fe260790ea1e850fbbb6"
+}

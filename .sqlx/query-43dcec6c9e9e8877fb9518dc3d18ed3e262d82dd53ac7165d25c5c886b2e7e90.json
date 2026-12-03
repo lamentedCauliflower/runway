@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                    SELECT url, order_key FROM listing_page_work\n                     WHERE id = $1 AND source_id = $2::smallint\n                       AND state = 'failed'\n                    ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "listing_page_work",
+            "name": "url"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "order_key",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "listing_page_work",
+            "name": "order_key"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int2"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "43dcec6c9e9e8877fb9518dc3d18ed3e262d82dd53ac7165d25c5c886b2e7e90"
+}
