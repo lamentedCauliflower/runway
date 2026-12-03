@@ -103,6 +103,21 @@ async fn all_ids(api: &Api, token: &str, query: &str) -> Vec<i64> {
     panic!("paging did not end: {seen:?}");
 }
 
+/// The Collection ids a page links to, in the order it lists them.
+fn listed(page: &str) -> Vec<i64> {
+    const HREF: &str = "href=\"/collections/";
+    page.match_indices(HREF)
+        .map(|(at, _)| {
+            page[at + HREF.len()..]
+                .split('"')
+                .next()
+                .expect("the link's id")
+                .parse()
+                .expect("a Collection id")
+        })
+        .collect()
+}
+
 /// The seeded Collections, one per Designer and Season, so every filter has
 /// something only it matches.
 struct Seeded {
@@ -352,6 +367,58 @@ async fn filters_narrow_the_list_alone_and_combined_newest_season_first() {
         .await
         .expect("GET an invalid filter");
     assert_eq!(unknown_term.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn the_filter_form_accepts_its_fields_left_unset() {
+    let env = fresh_env().await;
+    let seeded = seed(&env).await;
+    let api = start(&env).await;
+    let cookie = sign_in_cookie(&api, "alice", "a password").await;
+
+    // Exactly what the page's own form sends when nothing is chosen: every
+    // control arrives, the unset ones as "".
+    let everything = html(
+        &api,
+        &cookie,
+        "/collections?designer=&season_year=&season_term=&category=&gender=&city=&page_size=100",
+    )
+    .await;
+    assert_eq!(
+        listed(&everything),
+        newest_first(&seeded),
+        "an unset filter is no filter, not an invalid one"
+    );
+
+    // One filter filled in, the other five left unset.
+    let by_year = html(
+        &api,
+        &cookie,
+        "/collections?designer=&season_year=2027&season_term=&category=&gender=&city=",
+    )
+    .await;
+    assert_eq!(
+        listed(&by_year),
+        [
+            seeded.hidden_designer_collection,
+            seeded.b_first,
+            seeded.a_first,
+        ],
+        "season_year alone, the other fields left unset"
+    );
+
+    // A field sent as whitespace is unset too.
+    let whitespace = html(
+        &api,
+        &cookie,
+        "/collections?designer=+&season_year=&season_term=+&category=&gender=&city=&page_size=100",
+    )
+    .await;
+    assert_eq!(
+        listed(&whitespace),
+        newest_first(&seeded),
+        "a whitespace-only value is unset"
+    );
 }
 
 #[tokio::test]

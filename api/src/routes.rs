@@ -986,19 +986,27 @@ pub struct CollectionQuery {
 impl CollectionQuery {
     pub(crate) fn filter(&self) -> Result<CollectionFilter, ApiError> {
         Ok(CollectionFilter {
-            designer: number("designer", self.designer.as_deref())?,
-            season_year: number("season_year", self.season_year.as_deref())?,
+            designer: number("designer", asked(self.designer.as_deref()))?,
+            season_year: number("season_year", asked(self.season_year.as_deref()))?,
             season_term: value(
                 "season_term",
-                self.season_term.as_deref(),
+                asked(self.season_term.as_deref()),
                 SeasonTerm::parse,
             )?
             .map(Into::into),
-            category: value("category", self.category.as_deref(), Category::parse)?.map(Into::into),
-            gender: value("gender", self.gender.as_deref(), Gender::parse)?.map(Into::into),
-            city: number("city", self.city.as_deref())?,
+            category: value("category", asked(self.category.as_deref()), Category::parse)?
+                .map(Into::into),
+            gender: value("gender", asked(self.gender.as_deref()), Gender::parse)?.map(Into::into),
+            city: number("city", asked(self.city.as_deref()))?,
         })
     }
+}
+
+/// One filter's value, or `None` when it is empty or whitespace: a GET filter
+/// form submits every control, the ones left unset as `""`, so an empty value
+/// is a filter left unset rather than a malformed one.
+fn asked(value: Option<&str>) -> Option<&str> {
+    value.filter(|value| !value.trim().is_empty())
 }
 
 /// One filter's whole number, or `None` when absent.
