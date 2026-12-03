@@ -190,6 +190,10 @@ pub fn admin_router(
         )
         .route("/collections/{id}", get(admin_catalogue::collection))
         .route(
+            "/collections/{id}/merge",
+            post(admin_catalogue::merge_collection_form),
+        )
+        .route(
             "/collections/{id}/hide",
             post(admin_catalogue::hide_collection_form),
         )
@@ -233,6 +237,10 @@ pub fn admin_router(
         .route(
             "/api/collections/{id}",
             get(admin_catalogue::collection_json),
+        )
+        .route(
+            "/api/collections/merge",
+            post(admin_catalogue::merge_collections_json),
         )
         .route(
             "/api/collections/{id}/hide",
