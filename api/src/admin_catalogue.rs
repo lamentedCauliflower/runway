@@ -10,7 +10,7 @@ use axum::http::header::{self, HeaderValue};
 use axum::response::{Html, IntoResponse, Response};
 use runway_storage::admin::{
     AdminCollection, AdminDesigner, AdminImage, AdminImageCollection, CollectionMergeError,
-    DesignerMergeError, HideRecordError, RecordKind,
+    DesignerMergeError, HideRecordError, MergeCandidate, RecordKind, RejectMergeCandidateError,
 };
 use runway_storage::catalogue::CatalogueCity;
 use runway_storage::{Season, SeasonTerm};
@@ -22,7 +22,8 @@ use crate::app::AdminState;
 use crate::cursor;
 use crate::error::{ApiError, ErrorBody};
 use crate::templates::{
-    CollectionTemplate, DesignerTemplate, DesignersTemplate, ImageCollectionTemplate, ImageTemplate,
+    CollectionTemplate, DesignerTemplate, DesignersTemplate, ImageCollectionTemplate,
+    ImageTemplate, MergeCandidatesTemplate,
 };
 
 /// The default page size when `page_size` is absent.
@@ -101,6 +102,9 @@ pub struct DesignerDetail {
     pub next_cursor: Option<String>,
 }
 
+/// The default similarity threshold for Merge Candidates.
+const DEFAULT_SIMILARITY_THRESHOLD: f32 = 0.5;
+
 /// The two Designers a manual Merge chooses between.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct DesignerMergeRequest {
@@ -116,6 +120,71 @@ pub struct DesignerMergeForm {
     pub other_designer_id: i64,
     /// `current` when this page's Designer survives, `other` when it is merged.
     pub survivor: String,
+}
+
+/// One Designer of a Merge Candidate, as the Console shows it.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct CandidateSideItem {
+    pub id: i64,
+    pub name: String,
+    /// The names the Designer's Sources give it.
+    pub source_names: Vec<String>,
+    pub collection_count: i64,
+    /// Sample thumbnail sha256 digests, for the Console's Rendition route.
+    pub thumbnails: Vec<String>,
+}
+
+/// Two Designers whose names may be one house.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct MergeCandidateItem {
+    pub similarity: f32,
+    pub designer: CandidateSideItem,
+    pub other: CandidateSideItem,
+}
+
+/// A page of Merge Candidates and where to continue.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MergeCandidateList {
+    pub items: Vec<MergeCandidateItem>,
+    pub next_cursor: Option<String>,
+}
+
+/// The survivor an Admin keeps when approving a Merge Candidate.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ApproveMergeCandidateRequest {
+    /// The Designer that survives the Merge.
+    pub survivor_id: i64,
+    /// The Designer folded into the survivor.
+    pub merged_id: i64,
+}
+
+/// The unordered pair an Admin rejects.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RejectMergeCandidateRequest {
+    pub designer_id: i64,
+    pub other_designer_id: i64,
+}
+
+/// A Merge Candidate's Approve form.
+#[derive(Debug, Deserialize)]
+pub struct ApproveMergeCandidateForm {
+    pub designer_id: i64,
+    pub other_designer_id: i64,
+    pub survivor_id: i64,
+}
+
+/// A Merge Candidate's Reject form.
+#[derive(Debug, Deserialize)]
+pub struct RejectMergeCandidateForm {
+    pub designer_id: i64,
+    pub other_designer_id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MergeCandidatesQuery {
+    pub threshold: Option<String>,
+    pub page_size: Option<String>,
+    pub cursor: Option<String>,
 }
 
 /// The Collection page's Merge form, with the current Collection as one side.
@@ -649,6 +718,308 @@ pub async fn merge_designers_json(
         .await
         .map(|()| StatusCode::NO_CONTENT)
         .map_err(designer_merge_api_error)
+}
+
+/// The similarity threshold from the query, 0.5 when absent.
+fn similarity_threshold(value: Option<&str>) -> Result<f32, ApiError> {
+    let Some(value) = value.map(str::trim).filter(|text| !text.is_empty()) else {
+        return Ok(DEFAULT_SIMILARITY_THRESHOLD);
+    };
+    let invalid = || {
+        ApiError::bad_request(
+            "invalid_threshold",
+            format!("threshold must be a number from 0 to 1: {value:?}"),
+        )
+    };
+    let Ok(threshold) = value.parse::<f32>() else {
+        return Err(invalid());
+    };
+    if !(0.0..=1.0).contains(&threshold) {
+        return Err(invalid());
+    }
+    Ok(threshold)
+}
+
+fn candidate_side_item(side: runway_storage::admin::MergeCandidateSide) -> CandidateSideItem {
+    CandidateSideItem {
+        id: side.id,
+        name: side.name,
+        source_names: side.source_names,
+        collection_count: side.collection_count,
+        thumbnails: side.thumbnails,
+    }
+}
+
+fn candidate_item(candidate: MergeCandidate) -> MergeCandidateItem {
+    MergeCandidateItem {
+        similarity: candidate.similarity,
+        designer: candidate_side_item(candidate.designer),
+        other: candidate_side_item(candidate.other),
+    }
+}
+
+async fn merge_candidates_for(
+    state: &AdminState,
+    query: &MergeCandidatesQuery,
+) -> Result<(Vec<MergeCandidateItem>, Option<String>, f32), ApiError> {
+    let threshold = similarity_threshold(query.threshold.as_deref())?;
+    let page_size = page_size(query.page_size.as_deref())?;
+    let after = query
+        .cursor
+        .as_deref()
+        .map(cursor::decode_merge_candidate)
+        .transpose()?;
+    let page = state
+        .storage
+        .merge_candidates(threshold, after.as_ref(), page_size)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok((
+        page.candidates.into_iter().map(candidate_item).collect(),
+        page.next.as_ref().map(cursor::encode_merge_candidate),
+        threshold,
+    ))
+}
+
+fn merge_candidates_url(threshold: f32, page_size: Option<&str>, cursor: &str) -> String {
+    let mut params: Vec<(&str, String)> = vec![("threshold", threshold.to_string())];
+    if let Some(page_size) = page_size {
+        params.push(("page_size", page_size.to_string()));
+    }
+    params.push(("cursor", cursor.to_string()));
+    format!(
+        "/merge-candidates?{}",
+        serde_urlencoded::to_string(params).expect("a page URL encodes")
+    )
+}
+
+async fn merge_candidates_page(
+    state: &AdminState,
+    session: &AdminSession,
+    query: &MergeCandidatesQuery,
+    error: &str,
+    status: StatusCode,
+) -> Result<Response, ApiError> {
+    let (candidates, next_cursor, threshold) = merge_candidates_for(state, query).await?;
+    let next_url = next_cursor
+        .as_deref()
+        .map(|next| merge_candidates_url(threshold, query.page_size.as_deref(), next))
+        .unwrap_or_default();
+    let csrf = admin::csrf_token(&session.token);
+    render(
+        &MergeCandidatesTemplate {
+            csrf_token: &csrf,
+            threshold,
+            candidates: &candidates,
+            next_url: &next_url,
+            error,
+        },
+        status,
+    )
+}
+
+/// The Merge Candidates page.
+pub async fn merge_candidates(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Query(query): Query<MergeCandidatesQuery>,
+) -> Result<Response, ApiError> {
+    merge_candidates_page(&state, &session, &query, "", StatusCode::OK).await
+}
+
+fn empty_merge_candidates_query() -> MergeCandidatesQuery {
+    MergeCandidatesQuery {
+        threshold: None,
+        page_size: None,
+        cursor: None,
+    }
+}
+
+/// Approve a Merge Candidate from the page: the chosen survivor keeps the
+/// other Designer's Collections.
+pub async fn approve_merge_candidate_form(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Form(form): Form<ApproveMergeCandidateForm>,
+) -> Response {
+    if form.survivor_id != form.designer_id && form.survivor_id != form.other_designer_id {
+        return ApiError::bad_request(
+            "invalid_survivor",
+            "the survivor must be one of the two Designers",
+        )
+        .into_response();
+    }
+    let merged = if form.survivor_id == form.designer_id {
+        form.other_designer_id
+    } else {
+        form.designer_id
+    };
+    match state
+        .storage
+        .approve_merge_candidate(session.id, form.survivor_id, merged)
+        .await
+    {
+        Ok(()) => redirect_to(&format!("/designers/{}", form.survivor_id)),
+        Err(error) => {
+            if let DesignerMergeError::Other(ref err) = error {
+                tracing::error!(
+                    error = format!("{err:#}"),
+                    "approving a Merge Candidate failed"
+                );
+            }
+            let status = match &error {
+                DesignerMergeError::NotFound(_) => StatusCode::NOT_FOUND,
+                DesignerMergeError::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                _ => StatusCode::CONFLICT,
+            };
+            let message = error.to_string();
+            match merge_candidates_page(
+                &state,
+                &session,
+                &empty_merge_candidates_query(),
+                &message,
+                status,
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(error) => error.into_response(),
+            }
+        }
+    }
+}
+
+fn reject_merge_candidate_api_error(error: RejectMergeCandidateError) -> ApiError {
+    let message = error.to_string();
+    match error {
+        RejectMergeCandidateError::NotFound(_) => ApiError::not_found(),
+        RejectMergeCandidateError::SameDesigner => {
+            ApiError::new(StatusCode::CONFLICT, "invalid_pair", message)
+        }
+        RejectMergeCandidateError::Other(error) => ApiError::internal(error),
+    }
+}
+
+/// Reject a Merge Candidate from the page, so it is never suggested again.
+pub async fn reject_merge_candidate_form(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Form(form): Form<RejectMergeCandidateForm>,
+) -> Response {
+    match state
+        .storage
+        .reject_merge_candidate(session.id, form.designer_id, form.other_designer_id)
+        .await
+    {
+        Ok(()) => redirect_to("/merge-candidates"),
+        Err(error) => {
+            if let RejectMergeCandidateError::Other(ref err) = error {
+                tracing::error!(
+                    error = format!("{err:#}"),
+                    "rejecting a Merge Candidate failed"
+                );
+            }
+            let status = match &error {
+                RejectMergeCandidateError::NotFound(_) => StatusCode::NOT_FOUND,
+                RejectMergeCandidateError::SameDesigner => StatusCode::CONFLICT,
+                RejectMergeCandidateError::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            let message = error.to_string();
+            match merge_candidates_page(
+                &state,
+                &session,
+                &empty_merge_candidates_query(),
+                &message,
+                status,
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(error) => error.into_response(),
+            }
+        }
+    }
+}
+
+/// `GET /api/merge-candidates`: pairs of Designers whose names may be one
+/// house, highest similarity first.
+#[utoipa::path(
+    get,
+    path = "/api/merge-candidates",
+    params(
+        ("threshold" = Option<f64>, Query, description = "The least normalised-name similarity, 0 to 1; 0.5 when absent."),
+        ("page_size" = Option<i64>, Query, description = "The most items to return, 1 to 100; 25 when absent."),
+        ("cursor" = Option<String>, Query, description = "The previous page's next_cursor."),
+    ),
+    responses(
+        (status = 200, body = MergeCandidateList),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn merge_candidates_json(
+    State(state): State<AdminState>,
+    Query(query): Query<MergeCandidatesQuery>,
+) -> Result<Json<MergeCandidateList>, ApiError> {
+    let (items, next_cursor, _) = merge_candidates_for(&state, &query).await?;
+    Ok(Json(MergeCandidateList { items, next_cursor }))
+}
+
+/// `POST /api/merge-candidates/approve`: keep one Designer, with the Collection
+/// cascade and the `merge_candidate_approved` audit entry in one transaction.
+#[utoipa::path(
+    post,
+    path = "/api/merge-candidates/approve",
+    request_body = ApproveMergeCandidateRequest,
+    responses(
+        (status = 204, description = "the candidate is approved and its Designers merged"),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn approve_merge_candidate_json(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Json(request): Json<ApproveMergeCandidateRequest>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .storage
+        .approve_merge_candidate(session.id, request.survivor_id, request.merged_id)
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(designer_merge_api_error)
+}
+
+/// `POST /api/merge-candidates/reject`: never suggest the pair again, with the
+/// `merge_candidate_rejected` audit entry in one transaction.
+#[utoipa::path(
+    post,
+    path = "/api/merge-candidates/reject",
+    request_body = RejectMergeCandidateRequest,
+    responses(
+        (status = 204, description = "the pair is rejected, or was already"),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn reject_merge_candidate_json(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Json(request): Json<RejectMergeCandidateRequest>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .storage
+        .reject_merge_candidate(session.id, request.designer_id, request.other_designer_id)
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(reject_merge_candidate_api_error)
 }
 
 async fn designer_detail(

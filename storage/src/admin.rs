@@ -5,6 +5,7 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use sqlx::{AssertSqlSafe, PgConnection};
+use std::collections::HashMap;
 
 use crate::{Storage, WorkQueue};
 
@@ -395,6 +396,71 @@ pub struct AdminAction {
 pub struct AdminActionPage {
     pub actions: Vec<AdminAction>,
     pub next: Option<i64>,
+}
+
+/// One Designer of a Merge Candidate, with what the Console shows for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergeCandidateSide {
+    pub id: i64,
+    pub name: String,
+    /// The names the Designer's Sources give it.
+    pub source_names: Vec<String>,
+    /// Its unmerged Collections.
+    pub collection_count: i64,
+    /// Sample thumbnail sha256 digests, as lowercase hex.
+    pub thumbnails: Vec<String>,
+}
+
+/// Two Designers whose names may be one house.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergeCandidate {
+    pub similarity: f32,
+    pub designer: MergeCandidateSide,
+    pub other: MergeCandidateSide,
+}
+
+/// One page of Merge Candidates, highest similarity first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergeCandidatePage {
+    pub candidates: Vec<MergeCandidate>,
+    pub next: Option<MergeCandidatePosition>,
+}
+
+/// Where the next page of Merge Candidates starts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MergeCandidatePosition {
+    pub similarity: f32,
+    pub designer_id: i64,
+    pub other_designer_id: i64,
+}
+
+/// Why an Admin could not reject a Merge Candidate.
+#[derive(Debug)]
+pub enum RejectMergeCandidateError {
+    /// No Designer has one of the ids.
+    NotFound(i64),
+    /// A Designer cannot be paired with itself.
+    SameDesigner,
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for RejectMergeCandidateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(id) => write!(f, "no Designer has the id {id}"),
+            Self::SameDesigner => write!(f, "a Designer cannot be paired with itself"),
+            Self::Other(_) => write!(f, "rejecting the Merge Candidate failed"),
+        }
+    }
+}
+
+impl std::error::Error for RejectMergeCandidateError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Other(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
 }
 
 /// One failed unit of a work queue: its Source's name for it, its last error
@@ -921,6 +987,29 @@ impl Storage {
         survivor: i64,
         merged: i64,
     ) -> Result<(), DesignerMergeError> {
+        self.merge_designers_as(actor_id, survivor, merged, "designers_merged")
+            .await
+    }
+
+    /// Approve a Merge Candidate: the same Merge as a manual one, with the
+    /// `merge_candidate_approved` audit entry in place of `designers_merged`.
+    pub async fn approve_merge_candidate(
+        &self,
+        actor_id: i64,
+        survivor: i64,
+        merged: i64,
+    ) -> Result<(), DesignerMergeError> {
+        self.merge_designers_as(actor_id, survivor, merged, "merge_candidate_approved")
+            .await
+    }
+
+    async fn merge_designers_as(
+        &self,
+        actor_id: i64,
+        survivor: i64,
+        merged: i64,
+        kind: &str,
+    ) -> Result<(), DesignerMergeError> {
         let mut tx = self
             .pool
             .begin()
@@ -1052,10 +1141,12 @@ impl Storage {
             .map_err(|error| designer_merge_error(error, survivor, merged))?;
 
         let designers_action: i64 = sqlx::query_scalar(
-            "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'designers_merged')
+            "INSERT INTO admin_action (admin_id, kind)
+             VALUES ($1, $2::admin_action_kind)
              RETURNING id",
         )
         .bind(actor_id)
+        .bind(kind)
         .fetch_one(&mut *tx)
         .await
         .map_err(|error| designer_merge_error(error, survivor, merged))?;
@@ -1111,6 +1202,256 @@ impl Storage {
         tx.commit()
             .await
             .map_err(|error| designer_merge_error(error, survivor, merged))
+    }
+
+    /// One page of Merge Candidates: pairs of surviving, visible Designers
+    /// whose normalised names are at least `threshold` similar, highest
+    /// similarity first. Rejected pairs are left out.
+    pub async fn merge_candidates(
+        &self,
+        threshold: f32,
+        after: Option<&MergeCandidatePosition>,
+        limit: i64,
+    ) -> Result<MergeCandidatePage> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("reading Merge Candidates")?;
+        sqlx::query("SELECT set_config('pg_trgm.similarity_threshold', $1::text, true)")
+            .bind(threshold.to_string())
+            .execute(&mut *tx)
+            .await
+            .context("setting the Merge Candidate threshold")?;
+        let mut rows = sqlx::query!(
+            r#"
+            WITH candidates AS (
+              SELECT a.id AS designer_id,
+                     b.id AS other_designer_id,
+                     similarity(normalise_name(a.name), normalise_name(b.name))::real
+                       AS similarity
+                FROM designer a
+                JOIN designer b
+                  ON normalise_name(a.name) % normalise_name(b.name)
+                 AND a.id < b.id
+               WHERE a.merged_into_id IS NULL
+                 AND b.merged_into_id IS NULL
+                 AND designer_visible(a.id)
+                 AND designer_visible(b.id)
+                 AND NOT EXISTS (
+                   SELECT 1
+                     FROM merge_candidate_rejection r
+                    WHERE r.designer_id = a.id
+                      AND r.other_designer_id = b.id
+                 )
+            )
+            SELECT c.designer_id AS "designer_id!",
+                   c.other_designer_id AS "other_designer_id!",
+                   c.similarity AS "similarity!",
+                   a.name::text AS "designer_name!",
+                   b.name::text AS "other_name!"
+              FROM candidates c
+              JOIN designer a ON a.id = c.designer_id
+              JOIN designer b ON b.id = c.other_designer_id
+             WHERE ($1::real IS NULL
+                    OR c.similarity < $1
+                    OR (c.similarity = $1
+                        AND (c.designer_id > $2
+                             OR (c.designer_id = $2
+                                 AND c.other_designer_id > $3))))
+             ORDER BY c.similarity DESC, c.designer_id, c.other_designer_id
+             LIMIT $4
+            "#,
+            after.map(|position| position.similarity),
+            after.map(|position| position.designer_id),
+            after.map(|position| position.other_designer_id),
+            limit + 1
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .context("reading Merge Candidates")?;
+        tx.commit().await.context("reading Merge Candidates")?;
+
+        let has_more = rows.len() as i64 > limit;
+        if has_more {
+            rows.truncate(limit as usize);
+        }
+        let next = if has_more {
+            rows.last().map(|row| MergeCandidatePosition {
+                similarity: row.similarity,
+                designer_id: row.designer_id,
+                other_designer_id: row.other_designer_id,
+            })
+        } else {
+            None
+        };
+
+        let ids: Vec<i64> = rows
+            .iter()
+            .flat_map(|row| [row.designer_id, row.other_designer_id])
+            .collect();
+        let mut source_names: HashMap<i64, Vec<String>> = HashMap::new();
+        let mut collection_counts: HashMap<i64, i64> = HashMap::new();
+        let mut thumbnails: HashMap<i64, Vec<String>> = HashMap::new();
+        if !ids.is_empty() {
+            for link in sqlx::query!(
+                r#"
+                SELECT designer_id AS "designer_id!", name::text AS "name!"
+                  FROM designer_source_link
+                 WHERE designer_id = ANY($1)
+                 ORDER BY designer_id, source_id
+                "#,
+                &ids
+            )
+            .fetch_all(&self.pool)
+            .await
+            .context("reading Merge Candidates' Source Links")?
+            {
+                source_names
+                    .entry(link.designer_id)
+                    .or_default()
+                    .push(link.name);
+            }
+            for count in sqlx::query!(
+                r#"
+                SELECT designer_id AS "designer_id!", count(*) AS "count!"
+                  FROM collection
+                 WHERE designer_id = ANY($1)
+                   AND merged_into_id IS NULL
+                 GROUP BY designer_id
+                "#,
+                &ids
+            )
+            .fetch_all(&self.pool)
+            .await
+            .context("counting Merge Candidates' Collections")?
+            {
+                collection_counts.insert(count.designer_id, count.count);
+            }
+            for thumbnail in sqlx::query!(
+                r#"
+                SELECT designer_id AS "designer_id!",
+                       encode(sha256, 'hex') AS "sha256!"
+                  FROM (
+                    SELECT c.designer_id, r.sha256,
+                           row_number() OVER (
+                               PARTITION BY c.designer_id ORDER BY i.id
+                           ) AS rank
+                      FROM image i
+                      JOIN image_collection ic
+                        ON ic.source_id = i.source_id
+                       AND ic.ref = i.image_collection_ref
+                      JOIN collection c ON c.id = ic.collection_id
+                      JOIN rendition r
+                        ON r.image_id = i.id
+                       AND r.kind = 'thumbnail'::rendition_kind
+                     WHERE c.designer_id = ANY($1)
+                       AND c.merged_into_id IS NULL
+                  ) ranked
+                 WHERE rank <= 4
+                 ORDER BY designer_id, rank
+                "#,
+                &ids
+            )
+            .fetch_all(&self.pool)
+            .await
+            .context("reading Merge Candidates' thumbnails")?
+            {
+                thumbnails
+                    .entry(thumbnail.designer_id)
+                    .or_default()
+                    .push(thumbnail.sha256);
+            }
+        }
+
+        let mut side = |id: i64, name: String| MergeCandidateSide {
+            id,
+            name,
+            source_names: source_names.remove(&id).unwrap_or_default(),
+            collection_count: collection_counts.get(&id).copied().unwrap_or(0),
+            thumbnails: thumbnails.remove(&id).unwrap_or_default(),
+        };
+        let candidates = rows
+            .into_iter()
+            .map(|row| MergeCandidate {
+                similarity: row.similarity,
+                designer: side(row.designer_id, row.designer_name),
+                other: side(row.other_designer_id, row.other_name),
+            })
+            .collect();
+        Ok(MergeCandidatePage { candidates, next })
+    }
+
+    /// Reject a Merge Candidate on behalf of the signed-in Admin, with the
+    /// `merge_candidate_rejected` audit entry naming both Designers in the same
+    /// transaction. The pair is stored once, lower id first, so rejecting it
+    /// again in either order changes nothing.
+    pub async fn reject_merge_candidate(
+        &self,
+        actor_id: i64,
+        designer: i64,
+        other: i64,
+    ) -> Result<(), RejectMergeCandidateError> {
+        if designer == other {
+            return Err(RejectMergeCandidateError::SameDesigner);
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| RejectMergeCandidateError::Other(anyhow::Error::new(error)))?;
+        let found: Vec<i64> = sqlx::query_scalar("SELECT id FROM designer WHERE id = ANY($1)")
+            .bind(vec![designer, other])
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|error| RejectMergeCandidateError::Other(anyhow::Error::new(error)))?;
+        for id in [designer, other] {
+            if !found.contains(&id) {
+                return Err(RejectMergeCandidateError::NotFound(id));
+            }
+        }
+        let (lower, higher) = (designer.min(other), designer.max(other));
+        let inserted: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO merge_candidate_rejection
+                    (designer_id, other_designer_id, rejected_by)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (designer_id, other_designer_id) DO NOTHING
+             RETURNING designer_id",
+        )
+        .bind(lower)
+        .bind(higher)
+        .bind(actor_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| RejectMergeCandidateError::Other(anyhow::Error::new(error)))?;
+        if inserted.is_none() {
+            tx.commit()
+                .await
+                .map_err(|error| RejectMergeCandidateError::Other(anyhow::Error::new(error)))?;
+            return Ok(());
+        }
+        let action: i64 = sqlx::query_scalar(
+            "INSERT INTO admin_action (admin_id, kind)
+             VALUES ($1, 'merge_candidate_rejected')
+             RETURNING id",
+        )
+        .bind(actor_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| RejectMergeCandidateError::Other(anyhow::Error::new(error)))?;
+        sqlx::query(
+            "INSERT INTO admin_action_designer (action_id, designer_id, role)
+             VALUES ($1, $2, 'subject'), ($1, $3, 'subject')",
+        )
+        .bind(action)
+        .bind(lower)
+        .bind(higher)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| RejectMergeCandidateError::Other(anyhow::Error::new(error)))?;
+        tx.commit()
+            .await
+            .map_err(|error| RejectMergeCandidateError::Other(anyhow::Error::new(error)))
     }
 
     /// Merge one Collection into another by hand, setting the loser's Merge

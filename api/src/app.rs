@@ -175,6 +175,15 @@ pub fn admin_router(
                 .delete(admin_routes::delete_storage_budget),
         )
         .route("/designers", get(admin_catalogue::designers))
+        .route("/merge-candidates", get(admin_catalogue::merge_candidates))
+        .route(
+            "/merge-candidates/approve",
+            post(admin_catalogue::approve_merge_candidate_form),
+        )
+        .route(
+            "/merge-candidates/reject",
+            post(admin_catalogue::reject_merge_candidate_form),
+        )
         .route("/designers/{id}", get(admin_catalogue::designer))
         .route(
             "/designers/{id}/merge",
@@ -221,6 +230,18 @@ pub fn admin_router(
         )
         .route("/renditions/{sha256}", get(admin_catalogue::rendition))
         .route("/api/designers", get(admin_catalogue::designers_json))
+        .route(
+            "/api/merge-candidates",
+            get(admin_catalogue::merge_candidates_json),
+        )
+        .route(
+            "/api/merge-candidates/approve",
+            post(admin_catalogue::approve_merge_candidate_json),
+        )
+        .route(
+            "/api/merge-candidates/reject",
+            post(admin_catalogue::reject_merge_candidate_json),
+        )
         .route("/api/designers/{id}", get(admin_catalogue::designer_json))
         .route(
             "/api/designers/merge",

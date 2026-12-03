@@ -4,9 +4,10 @@ use utoipa::OpenApi;
 use utoipa::openapi::OpenApi as Document;
 
 use crate::admin_catalogue::{
-    CityItem, CollectionDetail, CollectionItem, CollectionMergeRequest, DesignerDetail,
-    DesignerItem, DesignerList, DesignerMergeRequest, HideRequest, HideState,
-    ImageCollectionDetail, ImageCollectionItem, ImageDetail, ImageItem, RenditionItem,
+    ApproveMergeCandidateRequest, CandidateSideItem, CityItem, CollectionDetail, CollectionItem,
+    CollectionMergeRequest, DesignerDetail, DesignerItem, DesignerList, DesignerMergeRequest,
+    HideRequest, HideState, ImageCollectionDetail, ImageCollectionItem, ImageDetail, ImageItem,
+    MergeCandidateItem, MergeCandidateList, RejectMergeCandidateRequest, RenditionItem,
     SourceLinkItem,
 };
 use crate::admin_clients::{
@@ -51,6 +52,9 @@ use crate::workers::{
         crate::admin_catalogue::designers_json,
         crate::admin_catalogue::designer_json,
         crate::admin_catalogue::merge_designers_json,
+        crate::admin_catalogue::merge_candidates_json,
+        crate::admin_catalogue::approve_merge_candidate_json,
+        crate::admin_catalogue::reject_merge_candidate_json,
         crate::admin_catalogue::collection_json,
         crate::admin_catalogue::merge_collections_json,
         crate::admin_catalogue::image_collection_json,
@@ -96,6 +100,11 @@ use crate::workers::{
         CollectionItem,
         DesignerDetail,
         DesignerMergeRequest,
+        MergeCandidateItem,
+        CandidateSideItem,
+        MergeCandidateList,
+        ApproveMergeCandidateRequest,
+        RejectMergeCandidateRequest,
         CollectionMergeRequest,
         ImageCollectionItem,
         CollectionDetail,

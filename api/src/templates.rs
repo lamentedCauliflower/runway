@@ -92,8 +92,20 @@ pub struct FailedWorkTemplate<'a> {
 pub const HTMX: &str = include_str!("../static/htmx.min.js");
 
 use crate::admin_catalogue::{
-    CollectionItem, DesignerItem, ImageCollectionItem, ImageItem, SourceLinkItem,
+    CollectionItem, DesignerItem, ImageCollectionItem, ImageItem, MergeCandidateItem,
+    SourceLinkItem,
 };
+
+/// The Merge Candidates page: the threshold form and each pair's actions.
+#[derive(Template)]
+#[template(path = "merge_candidates.html")]
+pub struct MergeCandidatesTemplate<'a> {
+    pub csrf_token: &'a str,
+    pub threshold: f32,
+    pub candidates: &'a [MergeCandidateItem],
+    pub next_url: &'a str,
+    pub error: &'a str,
+}
 
 /// The Designers list, with its search box.
 #[derive(Template)]
