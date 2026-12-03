@@ -21,9 +21,10 @@ use crate::admin::{self, AdminSession};
 use crate::app::AdminState;
 use crate::cursor;
 use crate::error::{ApiError, ErrorBody};
+use crate::routes::CollectionQuery;
 use crate::templates::{
-    CollectionTemplate, DesignerTemplate, DesignersTemplate, ImageCollectionTemplate,
-    ImageTemplate, MergeCandidatesTemplate,
+    CityOption, CollectionFilterView, CollectionTemplate, CollectionsTemplate, DesignerTemplate,
+    DesignersTemplate, ImageCollectionTemplate, ImageTemplate, MergeCandidatesTemplate,
 };
 
 /// The default page size when `page_size` is absent.
@@ -58,6 +59,13 @@ pub struct DesignerItem {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct DesignerList {
     pub items: Vec<DesignerItem>,
+    pub next_cursor: Option<String>,
+}
+
+/// A page of Collections and where to continue.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CollectionList {
+    pub items: Vec<CollectionItem>,
     pub next_cursor: Option<String>,
 }
 
@@ -531,6 +539,128 @@ pub async fn designers(
             next_url: &next_url,
         },
         StatusCode::OK,
+    )
+}
+
+/// Up to a page of Collections matching the filters, Hidden and merged ones
+/// listed and marked, and where to continue.
+async fn collections_for(
+    state: &AdminState,
+    query: &CollectionQuery,
+) -> Result<(Vec<CollectionItem>, Option<String>), ApiError> {
+    let page_size = page_size(query.page_size.as_deref())?;
+    let filter = query.filter()?;
+    let after = query
+        .cursor
+        .as_deref()
+        .map(cursor::decode_collection)
+        .transpose()?;
+    let page = state
+        .storage
+        .admin_collections(&filter, after.as_ref(), page_size)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok((
+        page.collections.into_iter().map(collection_item).collect(),
+        page.next.as_ref().map(cursor::encode_collection),
+    ))
+}
+
+/// The Collections list, newest Season first, with filters for Designer,
+/// Season, Category, Gender and City. Hidden and merged Collections are
+/// listed and marked.
+#[utoipa::path(
+    get,
+    path = "/api/collections",
+    params(
+        ("page_size" = Option<i64>, Query, description = "The most items to return, 1 to 100; 25 when absent."),
+        ("cursor" = Option<String>, Query, description = "The previous page's next_cursor."),
+        ("designer" = Option<i64>, Query, description = "A Designer's id; the Collections of Designers merged into it count too."),
+        ("season_year" = Option<i16>, Query, description = "The Season's year."),
+        ("season_term" = Option<String>, Query, description = "The Season's term, such as `spring_summer`."),
+        ("category" = Option<String>, Query, description = "The Category, such as `ready_to_wear`."),
+        ("gender" = Option<String>, Query, description = "The Gender: `women` or `men`."),
+        ("city" = Option<i32>, Query, description = "A City's id."),
+    ),
+    responses(
+        (status = 200, body = CollectionList),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn collections_json(
+    State(state): State<AdminState>,
+    Query(query): Query<CollectionQuery>,
+) -> Result<Json<CollectionList>, ApiError> {
+    let (items, next_cursor) = collections_for(&state, &query).await?;
+    Ok(Json(CollectionList { items, next_cursor }))
+}
+
+/// The Collections page, with its filters, and the Cities to pick from.
+pub async fn collections(
+    State(state): State<AdminState>,
+    Extension(session): Extension<AdminSession>,
+    Query(query): Query<CollectionQuery>,
+) -> Result<Response, ApiError> {
+    let (collections, next_cursor) = collections_for(&state, &query).await?;
+    let next_url = next_cursor
+        .as_deref()
+        .map(|next| collections_page_url(&query, next))
+        .unwrap_or_default();
+    let cities = state
+        .storage
+        .catalogue_cities()
+        .await
+        .map_err(ApiError::internal)?;
+    let cities: Vec<CityOption> = cities
+        .into_iter()
+        .map(|city| CityOption {
+            selected: query.city.as_deref().and_then(|id| id.parse().ok()) == Some(city.id),
+            label: format!("{}, {}", city.name, city.country),
+            id: city.id,
+        })
+        .collect();
+    let filter = CollectionFilterView {
+        designer: query.designer.clone().unwrap_or_default(),
+        season_year: query.season_year.clone().unwrap_or_default(),
+        season_term: query.season_term.clone().unwrap_or_default(),
+        category: query.category.clone().unwrap_or_default(),
+        gender: query.gender.clone().unwrap_or_default(),
+    };
+    let csrf = admin::csrf_token(&session.token);
+    render(
+        &CollectionsTemplate {
+            csrf_token: &csrf,
+            filter: &filter,
+            cities: &cities,
+            collections: &collections,
+            next_url: &next_url,
+        },
+        StatusCode::OK,
+    )
+}
+
+/// A Collections page's URL, keeping the filters and moving to `cursor`.
+fn collections_page_url(query: &CollectionQuery, cursor: &str) -> String {
+    let mut params: Vec<(&str, &str)> = Vec::new();
+    for (name, value) in [
+        ("designer", &query.designer),
+        ("season_year", &query.season_year),
+        ("season_term", &query.season_term),
+        ("category", &query.category),
+        ("gender", &query.gender),
+        ("city", &query.city),
+        ("page_size", &query.page_size),
+    ] {
+        if let Some(value) = value.as_deref().filter(|value| !value.is_empty()) {
+            params.push((name, value));
+        }
+    }
+    params.push(("cursor", cursor));
+    format!(
+        "/collections?{}",
+        serde_urlencoded::to_string(params).expect("a page URL encodes")
     )
 }
 

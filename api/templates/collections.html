@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+
+{% block content %}
+<p><a href="/">Admin home</a></p>
+<h1>Collections</h1>
+<form method="get" action="/collections">
+  <label for="designer">Designer id</label>
+  <input id="designer" name="designer" type="number" value="{{ filter.designer }}">
+  <label for="season_year">Season year</label>
+  <input id="season_year" name="season_year" type="number" value="{{ filter.season_year }}">
+  <label for="season_term">Season term</label>
+  <select id="season_term" name="season_term">
+    <option value="">Any</option>
+    <option value="year_only"{% if filter.season_term == "year_only" %} selected{% endif %}>Year only</option>
+    <option value="cruise"{% if filter.season_term == "cruise" %} selected{% endif %}>Cruise</option>
+    <option value="spring_summer"{% if filter.season_term == "spring_summer" %} selected{% endif %}>Spring / Summer</option>
+    <option value="prefall"{% if filter.season_term == "prefall" %} selected{% endif %}>Prefall</option>
+    <option value="fall_winter"{% if filter.season_term == "fall_winter" %} selected{% endif %}>Fall / Winter</option>
+  </select>
+  <label for="category">Category</label>
+  <select id="category" name="category">
+    <option value="">Any</option>
+    <option value="ready_to_wear"{% if filter.category == "ready_to_wear" %} selected{% endif %}>Ready-to-wear</option>
+    <option value="haute_couture"{% if filter.category == "haute_couture" %} selected{% endif %}>Haute couture</option>
+    <option value="swim"{% if filter.category == "swim" %} selected{% endif %}>Swim</option>
+    <option value="bridal"{% if filter.category == "bridal" %} selected{% endif %}>Bridal</option>
+  </select>
+  <label for="gender">Gender</label>
+  <select id="gender" name="gender">
+    <option value="">Any</option>
+    <option value="women"{% if filter.gender == "women" %} selected{% endif %}>Women</option>
+    <option value="men"{% if filter.gender == "men" %} selected{% endif %}>Men</option>
+  </select>
+  <label for="city">City</label>
+  <select id="city" name="city">
+    <option value="">Any</option>
+    {% for city in cities %}
+    <option value="{{ city.id }}"{% if city.selected %} selected{% endif %}>{{ city.label }}</option>
+    {% endfor %}
+  </select>
+  <button type="submit">Filter</button>
+</form>
+{% if collections.is_empty() %}
+<p>No Collections found.</p>
+{% else %}
+<ul>
+{% for collection in collections %}
+  <li>
+    <a href="/collections/{{ collection.id }}">{{ collection.season }}, {{ collection.category }}, {{ collection.gender }}</a>
+    by <a href="/designers/{{ collection.designer_id }}">{{ collection.designer_name }}</a>
+    {% if let Some(city) = collection.city.as_ref() %}in {{ city.name }}, {{ city.country }}{% endif %}
+    {% if collection.merged_into.is_some() %}
+      <span class="merged">Merged into Collection {{ collection.merged_into.as_ref().unwrap() }}</span>
+    {% endif %}
+    {% if collection.hidden.hidden %}
+      <span class="hidden">Hidden by {{ collection.hidden.hidden_by }}{% if !collection.hidden.reason.is_empty() %} — reason: {{ collection.hidden.reason }}{% endif %}</span>
+    {% endif %}
+  </li>
+{% endfor %}
+</ul>
+{% endif %}
+{% if !next_url.is_empty() %}
+<p><a href="{{ next_url }}">Next page</a></p>
+{% endif %}
+{% endblock %}

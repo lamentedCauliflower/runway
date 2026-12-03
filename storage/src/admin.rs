@@ -2123,7 +2123,8 @@ async fn record_failed_work_retried(
 // any stored object, without 0017's visibility check.
 
 use crate::catalogue::{
-    CatalogueCity, CollectionPosition, DesignerPosition, DesignerSearchPosition, ImagePosition,
+    CatalogueCity, CollectionFilter, CollectionPosition, DesignerPosition, DesignerSearchPosition,
+    ImagePosition,
 };
 use crate::{Category, Designer, Gender, ImageCollectionKind, Season, SeasonTerm};
 
@@ -3003,46 +3004,125 @@ impl Storage {
     }
 
     /// Up to `limit` Collections of a Designer, newest Season first, Hidden and
-    /// merged ones included.
+    /// merged ones included, and only its own: the Collections of Designers
+    /// merged into it are not listed here.
     pub async fn admin_designer_collections(
         &self,
         designer: i64,
         after: Option<&CollectionPosition>,
         limit: i64,
     ) -> Result<AdminCollectionPage> {
+        let filter = CollectionFilter {
+            designer: Some(designer),
+            ..CollectionFilter::default()
+        };
+        self.admin_collection_page(&filter, after, limit, false)
+            .await
+    }
+
+    /// Up to `limit` Collections matching `filter`, newest Season first (year,
+    /// then term, then id, descending), after `after`. Hidden and merged ones
+    /// are listed as they are, each carrying the Hide that applies to it. The
+    /// filters mean what they mean in the Catalogue API's Collection list: a
+    /// Designer filter resolves to its survivor and counts the Designers merged
+    /// into it too.
+    pub async fn admin_collections(
+        &self,
+        filter: &CollectionFilter,
+        after: Option<&CollectionPosition>,
+        limit: i64,
+    ) -> Result<AdminCollectionPage> {
+        self.admin_collection_page(filter, after, limit, true).await
+    }
+
+    async fn admin_collection_page(
+        &self,
+        filter: &CollectionFilter,
+        after: Option<&CollectionPosition>,
+        limit: i64,
+        include_merged_designers: bool,
+    ) -> Result<AdminCollectionPage> {
         let mut rows = sqlx::query!(
             r#"
-            SELECT c.id AS "id!",
-                   c.merged_into_id,
-                   c.season_year::smallint AS "season_year!",
-                   c.season_term AS "season_term!: SeasonTerm",
-                   c.category AS "category!: Category",
-                   c.gender AS "gender!: Gender",
+            WITH RECURSIVE
+                designer_up (id, merged_into_id) AS (
+                    SELECT d.id, d.merged_into_id
+                      FROM designer d
+                     WHERE d.id = $1::bigint
+                    UNION ALL
+                    SELECT d.id, d.merged_into_id
+                      FROM designer d
+                      JOIN designer_up s ON d.id = s.merged_into_id
+                ),
+                designer_down (id) AS (
+                    SELECT d.id
+                      FROM designer d
+                     WHERE d.id = $1::bigint
+                       AND NOT $11
+                    UNION ALL
+                    SELECT id FROM designer_up
+                     WHERE merged_into_id IS NULL
+                       AND $11
+                    UNION ALL
+                    SELECT d.id
+                      FROM designer d
+                      JOIN designer_down s ON d.merged_into_id = s.id
+                     WHERE $11
+                ),
+                page (id, designer_id, season_year, season_term, category, gender,
+                      merged_into_id) AS (
+                    SELECT c.id, c.designer_id, c.season_year, c.season_term,
+                           c.category, c.gender, c.merged_into_id
+                      FROM collection c
+                     WHERE ($1::bigint IS NULL
+                            OR c.designer_id IN (SELECT id FROM designer_down))
+                       AND ($2::smallint IS NULL OR c.season_year = $2)
+                       AND ($3::text IS NULL OR c.season_term = $3::text::season_term)
+                       AND ($4::text IS NULL OR c.category = $4::text::category)
+                       AND ($5::text IS NULL OR c.gender = $5::text::gender)
+                       AND ($6::integer IS NULL OR EXISTS (
+                               SELECT 1 FROM collection_city cc
+                                WHERE cc.collection_id = c.id
+                                  AND cc.city_id = $6
+                           ))
+                       AND ($7::smallint IS NULL
+                            OR (c.season_year, c.season_term, c.id)
+                               < ($7::smallint, $8::text::season_term, $9::bigint))
+                     ORDER BY c.season_year DESC, c.season_term DESC, c.id DESC
+                     LIMIT $10
+                )
+            SELECT p.id AS "id!",
+                   p.merged_into_id,
+                   p.season_year::smallint AS "season_year!",
+                   p.season_term AS "season_term!: SeasonTerm",
+                   p.category AS "category!: Category",
+                   p.gender AS "gender!: Gender",
                    d.id AS "designer_id!",
                    d.name AS "designer_name!",
                    ct.id AS "city_id?",
                    ct.name::text AS "city_name",
                    ct.country::text AS "city_country"
-              FROM collection c
-              JOIN designer d ON d.id = c.designer_id
-              LEFT JOIN collection_city cc ON cc.collection_id = c.id
+              FROM page p
+              JOIN designer d ON d.id = p.designer_id
+              LEFT JOIN collection_city cc ON cc.collection_id = p.id
               LEFT JOIN city ct ON ct.id = cc.city_id
-             WHERE c.designer_id = $1
-               AND ($2::smallint IS NULL
-                    OR (c.season_year, c.season_term, c.id)
-                       < ($2::smallint, $3::text::season_term, $4::bigint))
-             ORDER BY c.season_year DESC, c.season_term DESC, c.id DESC
-             LIMIT $5
+             ORDER BY p.season_year DESC, p.season_term DESC, p.id DESC
             "#,
-            designer,
+            filter.designer,
+            filter.season_year,
+            filter.season_term.map(SeasonTerm::as_str),
+            filter.category.map(Category::as_str),
+            filter.gender.map(Gender::as_str),
+            filter.city,
             after.map(|position| position.season_year),
             after.map(|position| position.season_term.as_str()),
             after.map(|position| position.id),
-            limit + 1
+            limit + 1,
+            include_merged_designers
         )
         .fetch_all(&self.pool)
         .await
-        .with_context(|| format!("reading Designer {designer}'s Collections for the Console"))?;
+        .context("reading a page of the Collections for the Console")?;
         let has_more = rows.len() as i64 > limit;
         if has_more {
             rows.truncate(limit as usize);

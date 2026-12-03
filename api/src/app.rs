@@ -176,6 +176,7 @@ pub fn admin_router(
                 .delete(admin_routes::delete_storage_budget),
         )
         .route("/designers", get(admin_catalogue::designers))
+        .route("/collections", get(admin_catalogue::collections))
         .route("/merge-candidates", get(admin_catalogue::merge_candidates))
         .route(
             "/merge-candidates/approve",
@@ -256,6 +257,7 @@ pub fn admin_router(
             "/api/designers/{id}/unhide",
             post(admin_catalogue::unhide_designer_json),
         )
+        .route("/api/collections", get(admin_catalogue::collections_json))
         .route(
             "/api/collections/{id}",
             get(admin_catalogue::collection_json),
