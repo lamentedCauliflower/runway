@@ -3378,6 +3378,31 @@ impl Storage {
         }))
     }
 
+    /// Every Image with a Rendition of one stored object, in Image id order,
+    /// Hidden and unlisted Images included. 0016's rendition_sha256_idx serves
+    /// the lookup.
+    pub async fn admin_images_by_rendition(&self, sha256: &[u8]) -> Result<Vec<AdminImage>> {
+        let ids = sqlx::query_scalar!(
+            r#"
+            SELECT image_id AS "image_id!"
+              FROM rendition
+             WHERE sha256 = $1::bytea::sha256_digest
+             ORDER BY image_id
+            "#,
+            sha256
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("reading the Images with a stored object for the Console")?;
+        let mut images = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(detail) = self.admin_image(id).await? {
+                images.push(detail.image);
+            }
+        }
+        Ok(images)
+    }
+
     /// A stored object's Content-Type, Hidden or not, or `None` when no object
     /// has that sha256. The Console serves its bytes without 0017's check.
     pub async fn admin_stored_object(&self, sha256: &[u8]) -> Result<Option<String>> {

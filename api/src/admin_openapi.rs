@@ -19,6 +19,7 @@ use crate::admin_routes::{
 };
 use crate::error::{ErrorBody, ErrorDetail};
 use crate::failed_work::{FailedWorkItem, FailedWorkList, RetryResult};
+use crate::find::{FindRecord, FindResult};
 use crate::workers::{
     Dashboard, HeartbeatQueue, HeartbeatQueues, SourceQueues, SourceView, WorkQueue, WorkerView,
 };
@@ -67,6 +68,7 @@ use crate::workers::{
         crate::admin_catalogue::unhide_image_collection_json,
         crate::admin_catalogue::hide_image_json,
         crate::admin_catalogue::unhide_image_json,
+        crate::find::find_json,
         crate::workers::json,
     ),
     components(schemas(
@@ -112,6 +114,8 @@ use crate::workers::{
         ImageItem,
         ImageCollectionDetail,
         ImageDetail,
+        FindRecord,
+        FindResult,
         Dashboard,
         WorkerView,
         HeartbeatQueues,

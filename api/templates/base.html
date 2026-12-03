@@ -7,6 +7,13 @@
 <script src="/static/htmx.min.js" defer></script>
 </head>
 <body hx-headers='{"X-CSRF-Token":"{{ csrf_token }}"}'>
+<nav>
+<form method="get" action="/find">
+  <label for="find">Find</label>
+  <input id="find" name="q" placeholder="Rendition URL, Catalogue API URL, or image 42">
+  <button type="submit">Find</button>
+</form>
+</nav>
 <main>
 {% block content %}{% endblock %}
 </main>

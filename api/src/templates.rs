@@ -162,6 +162,16 @@ pub struct ImageTemplate<'a> {
     pub error: &'a str,
 }
 
+/// The Find page: a Rendition's Images, or why the lookup found nothing.
+#[derive(Template)]
+#[template(path = "find.html")]
+pub struct FindTemplate<'a> {
+    pub csrf_token: &'a str,
+    pub message: &'a str,
+    pub sha256: &'a str,
+    pub images: &'a [ImageItem],
+}
+
 use crate::admin_clients::{ClientItem, IssuedKeyItem};
 
 /// The Clients page: every Client, its keys, and the forms that change them.

@@ -91,6 +91,7 @@ pub fn admin_router(
     };
     let protected = Router::new()
         .route("/", get(admin_routes::home))
+        .route("/find", get(crate::find::find_page))
         .route(
             "/admins",
             get(admin_routes::admins_page).post(admin_routes::create_admin_form),
@@ -296,6 +297,7 @@ pub fn admin_router(
         .route("/api/workers", get(workers::json))
         .route("/sign-out", post(admin_routes::sign_out))
         .route("/api/session", get(admin_routes::get_session))
+        .route("/api/find", get(crate::find::find_json))
         .route(
             "/api/sessions/current",
             delete(admin_routes::delete_session),

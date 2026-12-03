@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+
+{% block content %}
+<h1>Find</h1>
+{% if !message.is_empty() %}<p class="error">{{ message }}</p>{% endif %}
+{% if !sha256.is_empty() %}
+<p>Images with a Rendition of sha256 {{ sha256 }}:</p>
+<ul>
+{% for image in images %}
+  <li>
+    <a href="/images/{{ image.id }}">
+    {% if image.thumbnail.is_some() %}
+      <img src="/renditions/{{ image.thumbnail.as_ref().unwrap().sha256 }}" alt="Image {{ image.id }} thumbnail">
+    {% else %}
+      Image {{ image.id }}
+    {% endif %}
+    </a>
+    {% if image.hidden.hidden %}
+      <span class="hidden">Hidden by {{ image.hidden.hidden_by }}{% if !image.hidden.reason.is_empty() %} — reason: {{ image.hidden.reason }}{% endif %}</span>
+    {% endif %}
+  </li>
+{% endfor %}
+</ul>
+{% endif %}
+{% endblock %}
