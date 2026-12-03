@@ -72,9 +72,9 @@
           <button type="submit" formaction="/sources/{{ source.source }}/resume">Resume</button>
         </form>
       </td>
-      <td>{{ source.queues.listing_pages.queued }} / {{ source.queues.listing_pages.running }} / {{ source.queues.listing_pages.failed }}</td>
-      <td>{{ source.queues.image_collection_fetches.queued }} / {{ source.queues.image_collection_fetches.running }} / {{ source.queues.image_collection_fetches.failed }}</td>
-      <td>{{ source.queues.image_downloads.queued }} / {{ source.queues.image_downloads.running }} / {{ source.queues.image_downloads.failed }}</td>
+      <td>{{ source.queues.listing_pages.queued }} / {{ source.queues.listing_pages.running }} / <a href="/sources/{{ source.source }}/failed/listing_page">{{ source.queues.listing_pages.failed }}</a></td>
+      <td>{{ source.queues.image_collection_fetches.queued }} / {{ source.queues.image_collection_fetches.running }} / <a href="/sources/{{ source.source }}/failed/image_collection_fetch">{{ source.queues.image_collection_fetches.failed }}</a></td>
+      <td>{{ source.queues.image_downloads.queued }} / {{ source.queues.image_downloads.running }} / <a href="/sources/{{ source.source }}/failed/image_download">{{ source.queues.image_downloads.failed }}</a></td>
     </tr>
     {% endfor %}
   </tbody>

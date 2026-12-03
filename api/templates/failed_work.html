@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 
 {% block content %}
-<nav><a href="/">Home</a> <a href="/admins">Admins</a> <a href="/audit">Audit log</a></nav>
+<nav><a href="/">Workers dashboard</a> <a href="/admins">Admins</a> <a href="/audit">Audit log</a></nav>
 <h1>{{ source }}: failed {{ queue_label }}</h1>
 <form method="post" action="/sources/{{ source }}/failed/{{ queue }}/retry">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
