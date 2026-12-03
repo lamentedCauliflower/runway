@@ -117,6 +117,33 @@ pub struct DesignersTemplate<'a> {
     pub next_url: &'a str,
 }
 
+/// The Collections page's filter form, as the page echoes it back.
+pub struct CollectionFilterView {
+    pub designer: String,
+    pub season_year: String,
+    pub season_term: String,
+    pub category: String,
+    pub gender: String,
+}
+
+/// One City in the Collections page's City picker.
+pub struct CityOption {
+    pub id: i32,
+    pub label: String,
+    pub selected: bool,
+}
+
+/// The Collections list, newest Season first, with its filters.
+#[derive(Template)]
+#[template(path = "collections.html")]
+pub struct CollectionsTemplate<'a> {
+    pub csrf_token: &'a str,
+    pub filter: &'a CollectionFilterView,
+    pub cities: &'a [CityOption],
+    pub collections: &'a [CollectionItem],
+    pub next_url: &'a str,
+}
+
 /// One Designer's page.
 #[derive(Template)]
 #[template(path = "designer.html")]

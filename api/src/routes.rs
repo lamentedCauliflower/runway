@@ -984,7 +984,7 @@ pub struct CollectionQuery {
 }
 
 impl CollectionQuery {
-    fn filter(&self) -> Result<CollectionFilter, ApiError> {
+    pub(crate) fn filter(&self) -> Result<CollectionFilter, ApiError> {
         Ok(CollectionFilter {
             designer: number("designer", self.designer.as_deref())?,
             season_year: number("season_year", self.season_year.as_deref())?,

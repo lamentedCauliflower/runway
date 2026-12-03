@@ -5,10 +5,10 @@ use utoipa::openapi::OpenApi as Document;
 
 use crate::admin_catalogue::{
     ApproveMergeCandidateRequest, CandidateSideItem, CityItem, CollectionDetail, CollectionItem,
-    CollectionMergeRequest, DesignerDetail, DesignerItem, DesignerList, DesignerMergeRequest,
-    HideRequest, HideState, ImageCollectionDetail, ImageCollectionItem, ImageDetail, ImageItem,
-    MergeCandidateItem, MergeCandidateList, RejectMergeCandidateRequest, RenditionItem,
-    SourceLinkItem,
+    CollectionList, CollectionMergeRequest, DesignerDetail, DesignerItem, DesignerList,
+    DesignerMergeRequest, HideRequest, HideState, ImageCollectionDetail, ImageCollectionItem,
+    ImageDetail, ImageItem, MergeCandidateItem, MergeCandidateList, RejectMergeCandidateRequest,
+    RenditionItem, SourceLinkItem,
 };
 use crate::admin_clients::{
     ApiKeyItem, ClientItem, ClientList, IssuedKeyItem, RegisterClientRequest,
@@ -50,6 +50,7 @@ use crate::workers::{
         crate::admin_routes::put_storage_budget,
         crate::admin_routes::delete_storage_budget,
         crate::admin_catalogue::designers_json,
+        crate::admin_catalogue::collections_json,
         crate::admin_catalogue::designer_json,
         crate::admin_catalogue::merge_designers_json,
         crate::admin_catalogue::merge_candidates_json,
@@ -95,6 +96,7 @@ use crate::workers::{
         HideRequest,
         DesignerItem,
         DesignerList,
+        CollectionList,
         SourceLinkItem,
         CityItem,
         CollectionItem,
