@@ -2,7 +2,7 @@
 //!
 //! `RUNWAY_STORAGE_BUDGET` is a whole number of bytes, or a number with a
 //! suffix: `KB`, `MB`, `GB`, `TB` are powers of 1000, and `KiB`, `MiB`, `GiB`,
-//! `TiB` are powers of 1024. Unset means no limit.
+//! `TiB` are powers of 1024. Unset means no limit. The Admin Console's budget form and JSON API parse with [`parse`], so an Admin can set exactly what the Worker accepts in its environment.
 
 use anyhow::{Context, Result};
 
@@ -17,6 +17,9 @@ const UNITS: [(&str, u64); 8] = [
     ("TB", 1_000_000_000_000),
 ];
 
+/// The environment variable the budget comes from.
+pub const VARIABLE: &str = "RUNWAY_STORAGE_BUDGET";
+
 /// The budget from `RUNWAY_STORAGE_BUDGET`, in bytes; `None` when unset.
 pub fn from_env() -> Result<Option<i64>> {
     from_value(std::env::var("RUNWAY_STORAGE_BUDGET"))
@@ -26,14 +29,14 @@ fn from_value(value: std::result::Result<String, std::env::VarError>) -> Result<
     match value {
         Ok(value) => parse(&value)
             .map(Some)
-            .with_context(|| format!("RUNWAY_STORAGE_BUDGET is not a byte size: {value}")),
+            .with_context(|| format!("{VARIABLE} is not a byte size: {value}")),
         Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(err) => Err(err).with_context(|| "reading RUNWAY_STORAGE_BUDGET"),
+        Err(err) => Err(err).with_context(|| format!("reading {VARIABLE}")),
     }
 }
 
 /// A whole number, then an optional unit; no unit means bytes.
-fn parse(value: &str) -> Result<i64> {
+pub fn parse(value: &str) -> Result<i64> {
     let (digits, unit) = UNITS
         .iter()
         .find_map(|(suffix, unit)| Some((value.strip_suffix(suffix)?, *unit)))

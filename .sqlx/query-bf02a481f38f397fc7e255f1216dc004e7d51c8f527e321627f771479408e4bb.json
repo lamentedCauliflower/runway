@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO admin_action_storage_budget (action_id, budget)\n             VALUES ($1, $2::bigint::byte_budget)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bf02a481f38f397fc7e255f1216dc004e7d51c8f527e321627f771479408e4bb"
+}

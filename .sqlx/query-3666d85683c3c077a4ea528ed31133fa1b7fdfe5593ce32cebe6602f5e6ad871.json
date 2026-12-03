@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO storage_budget_override (budget, set_by)\n             VALUES ($1::bigint::byte_budget, $2)\n             ON CONFLICT ((true)) DO UPDATE\n                SET budget = EXCLUDED.budget,\n                    set_by = EXCLUDED.set_by,\n                    set_at = EXCLUDED.set_at",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3666d85683c3c077a4ea528ed31133fa1b7fdfe5593ce32cebe6602f5e6ad871"
+}
