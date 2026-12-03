@@ -160,11 +160,12 @@ fn parse_lookup(query: &str) -> Result<Parsed, LookupError> {
             ["collections", id] => record(RecordKind::Collection, id),
             ["image-collections", id, "images"] => record(RecordKind::ImageCollection, id),
             ["images", id] => record(RecordKind::Image, id),
-            ["renditions", sha256] if sha256.len() == 64 => {
-                let digest = crate::admin_catalogue::decode_hex(sha256)
-                    .expect("64 hex digits decode to a sha256");
-                Ok(Parsed::Rendition(digest))
-            }
+            ["renditions", sha256] => match crate::admin_catalogue::decode_hex(sha256) {
+                Some(digest) if digest.len() == 32 => Ok(Parsed::Rendition(digest)),
+                _ => Err(LookupError::invalid(format!(
+                    "{text:?} does not name a record."
+                ))),
+            },
             _ => Err(LookupError::invalid(format!(
                 "{text:?} does not name a record."
             ))),
@@ -395,6 +396,13 @@ mod tests {
                 .unwrap_err()
                 .message()
                 .contains("does not name a record")
+        );
+        assert!(
+            parse_lookup(&format!("/v1/renditions/{}", "z".repeat(64)))
+                .unwrap_err()
+                .message()
+                .contains("does not name a record"),
+            "a sha256 URL of 64 non-hex characters is unparsable, not a panic"
         );
     }
 }

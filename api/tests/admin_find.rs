@@ -6,7 +6,7 @@ mod harness;
 
 use harness::{
     Api, SeededImage, TestEnv, create_admin, error_code, fresh_env, hide_designer, hide_image,
-    seed_client, seed_designer, seed_image,
+    seed_client, seed_designer, seed_image, seed_image_at,
 };
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
@@ -371,6 +371,10 @@ async fn an_unknown_id_an_unknown_sha256_and_unparsable_input_say_so() {
             format!("/v1/renditions/{unknown_sha}"),
             "No Rendition has that sha256",
         ),
+        (
+            format!("/v1/renditions/{}", "z".repeat(64)),
+            "does not name a record",
+        ),
         ("what is this".to_string(), "does not name a record"),
         ("12345".to_string(), "Say which kind"),
     ];
@@ -449,5 +453,41 @@ async fn the_json_lookup_returns_the_record_and_is_in_the_admin_openapi_document
     assert!(
         document["paths"]["/api/find"]["get"].is_object(),
         "the JSON lookup is documented: {document}"
+    );
+}
+
+#[tokio::test]
+async fn an_unlisted_image_with_the_object_is_listed() {
+    let env = fresh_env().await;
+    assert!(
+        create_admin(&env, "alice", "alice password")
+            .await
+            .status
+            .success()
+    );
+    let listed = seed_image(&env, "Balenciaga", "balenciaga-look", "balenciaga-image").await;
+    let unlisted =
+        seed_image_at(&env, listed.image_collection_id, "unlisted-image", 9, false).await;
+    let shared = store_shared_full(&env, &listed, "the shared full image").await;
+    env.storage
+        .store_rendition(
+            unlisted,
+            RenditionKind::Full,
+            &bytes("the shared full image"),
+            1200,
+            800,
+            "image/jpeg",
+        )
+        .await
+        .expect("store the unlisted Image's full Rendition");
+    let api = Api::start(&env, &[]).await;
+    let cookie = sign_in_cookie(&api, "alice", "alice password").await;
+
+    let response = find(&api, &cookie, &format!("/v1/renditions/{shared}")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = response.text().await.expect("the Find page");
+    assert!(
+        page.contains(&format!("href=\"/images/{unlisted}\"")),
+        "an unlisted Image with the object is listed too: {page}"
     );
 }
