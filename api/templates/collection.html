@@ -10,6 +10,18 @@
 {% if collection.hidden.hidden %}
 <p class="hidden">Hidden by {{ collection.hidden.hidden_by }}{% if !collection.hidden.reason.is_empty() %} — reason: {{ collection.hidden.reason }}{% endif %}</p>
 {% endif %}
+<h2>Merge</h2>
+<form method="post" action="/collections/{{ collection.id }}/merge" onsubmit="return confirm('Merge these Collections? This cannot be undone.')">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label for="other_collection_id">Other Collection id</label>
+<input id="other_collection_id" name="other_collection_id" type="number" required>
+<fieldset>
+  <legend>Survivor</legend>
+  <label><input type="radio" name="survivor" value="current" checked> this Collection</label>
+  <label><input type="radio" name="survivor" value="other"> the other Collection</label>
+</fieldset>
+<button type="submit">Merge</button>
+</form>
 {% if collection.hidden.direct %}
 <form method="post" action="/collections/{{ collection.id }}/unhide">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

@@ -544,6 +544,23 @@ impl std::error::Error for DisableAdminError {
     }
 }
 
+/// Why a Source control action failed.
+#[derive(Debug)]
+pub enum SourceControlError {
+    /// No Source has this name.
+    NotFound(String),
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for SourceControlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(name) => write!(f, "there is no Source named {name:?}"),
+            Self::Other(_) => write!(f, "the Source action failed"),
+        }
+    }
+}
+
 /// Why a manual Designer Merge was refused. Each has a message an Admin can
 /// act on, and a refusal changes neither the catalogue nor the audit log.
 #[derive(Debug)]
@@ -583,6 +600,15 @@ impl std::fmt::Display for DesignerMergeError {
     }
 }
 
+impl std::error::Error for SourceControlError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Other(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
 impl std::error::Error for DesignerMergeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -590,6 +616,79 @@ impl std::error::Error for DesignerMergeError {
             _ => None,
         }
     }
+}
+
+fn source_control_error(error: sqlx::Error) -> SourceControlError {
+    SourceControlError::Other(anyhow::Error::new(error))
+}
+
+/// Why a manual Collection Merge was refused. Each has a message an Admin can
+/// act on, and a refusal changes neither the catalogue nor the audit log.
+#[derive(Debug)]
+pub enum CollectionMergeError {
+    /// No Collection has one of the ids.
+    NotFound(i64),
+    /// A Collection cannot be folded into itself.
+    SelfMerge,
+    /// The Collection to merge is already merged into another.
+    AlreadyMerged(i64),
+    /// Merging the two would make one Merge chain reach itself.
+    Cycle {
+        survivor: i64,
+        merged: i64,
+    },
+    /// Either Collection is Hidden, or under a Hidden record.
+    Hidden,
+    /// The two Collections differ in this part of their identity.
+    Mismatch(&'static str),
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for CollectionMergeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(id) => write!(f, "no Collection has the id {id}"),
+            Self::SelfMerge => write!(f, "a Collection cannot be merged into itself"),
+            Self::AlreadyMerged(id) => write!(f, "Collection {id} is already merged"),
+            Self::Cycle { survivor, merged } => write!(
+                f,
+                "merging Collection {merged} into Collection {survivor} would make its Merge chain reach itself"
+            ),
+            Self::Hidden => write!(
+                f,
+                "merging a Hidden Collection, or one under a Hidden record, is refused"
+            ),
+            Self::Mismatch(field) => {
+                write!(f, "the two Collections differ in {field}")
+            }
+            Self::Other(_) => write!(f, "merging the Collections failed"),
+        }
+    }
+}
+
+impl std::error::Error for CollectionMergeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Other(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+fn collection_merge_error(error: sqlx::Error, survivor: i64, merged: i64) -> CollectionMergeError {
+    if let sqlx::Error::Database(database) = &error {
+        match database.constraint() {
+            Some("collection_not_merged_into_itself") => {
+                return CollectionMergeError::SelfMerge;
+            }
+            Some("merge_not_hidden") => return CollectionMergeError::Hidden,
+            _ => {}
+        }
+        if database.message().contains("reach itself") {
+            return CollectionMergeError::Cycle { survivor, merged };
+        }
+    }
+    CollectionMergeError::Other(anyhow::Error::new(error))
 }
 
 fn designer_merge_error(error: sqlx::Error, survivor: i64, merged: i64) -> DesignerMergeError {
@@ -729,6 +828,152 @@ impl Storage {
             .await
             .map_err(|error| DisableAdminError::Other(anyhow::Error::new(error)))?;
         Ok(())
+    }
+
+    /// Pause a Source's crawl on behalf of the signed-in Admin, with the
+    /// `source_paused` audit entry naming the Source in the same transaction.
+    /// An already paused Source stays paused and nothing is logged, because
+    /// the action changed nothing.
+    pub async fn pause_source(&self, actor_id: i64, name: &str) -> Result<(), SourceControlError> {
+        self.set_source_pause(actor_id, name, true).await
+    }
+
+    /// Resume a Source's crawl on behalf of the signed-in Admin, with the
+    /// `source_resumed` audit entry naming the Source in the same transaction.
+    /// A Source that was not paused stays as it is and nothing is logged,
+    /// because there was nothing to resume.
+    pub async fn resume_source(&self, actor_id: i64, name: &str) -> Result<(), SourceControlError> {
+        self.set_source_pause(actor_id, name, false).await
+    }
+
+    /// Pause or resume a Source in one transaction with its audit entry, and
+    /// write neither when the Source was already in that state.
+    async fn set_source_pause(
+        &self,
+        actor_id: i64,
+        name: &str,
+        pause: bool,
+    ) -> Result<(), SourceControlError> {
+        let mut tx = self.pool.begin().await.map_err(source_control_error)?;
+        let source: i16 = sqlx::query_scalar!("SELECT id FROM source WHERE name = $1::text", name)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(source_control_error)?
+            .ok_or_else(|| SourceControlError::NotFound(name.to_string()))?;
+        let changed = if pause {
+            sqlx::query!(
+                "INSERT INTO source_pause (source_id, paused_by) VALUES ($1, $2)
+             ON CONFLICT (source_id) DO NOTHING",
+                source,
+                actor_id
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(source_control_error)?
+            .rows_affected()
+        } else {
+            sqlx::query!("DELETE FROM source_pause WHERE source_id = $1", source)
+                .execute(&mut *tx)
+                .await
+                .map_err(source_control_error)?
+                .rows_affected()
+        };
+        if changed == 0 {
+            return Ok(());
+        }
+        let action: i64 = if pause {
+            sqlx::query_scalar!(
+                "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'source_paused')
+             RETURNING id",
+                actor_id
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(source_control_error)?
+        } else {
+            sqlx::query_scalar!(
+                "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'source_resumed')
+             RETURNING id",
+                actor_id
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(source_control_error)?
+        };
+        sqlx::query!(
+            "INSERT INTO admin_action_source (action_id, source_id) VALUES ($1, $2)",
+            action,
+            source
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(source_control_error)?;
+        tx.commit().await.map_err(source_control_error)
+    }
+
+    /// Set the Storage Budget on behalf of the signed-in Admin, with the
+    /// `storage_budget_set` audit entry recording the budget in bytes in the
+    /// same transaction. The override replaces any earlier one.
+    pub async fn set_storage_budget(&self, actor_id: i64, budget: i64) -> Result<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("starting the Storage Budget transaction")?;
+        sqlx::query!(
+            "INSERT INTO storage_budget_override (budget, set_by)
+             VALUES ($1::bigint::byte_budget, $2)
+             ON CONFLICT ((true)) DO UPDATE
+                SET budget = EXCLUDED.budget,
+                    set_by = EXCLUDED.set_by,
+                    set_at = EXCLUDED.set_at",
+            budget,
+            actor_id
+        )
+        .execute(&mut *tx)
+        .await
+        .context("writing the Storage Budget override")?;
+        let action: i64 = sqlx::query_scalar!(
+            "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'storage_budget_set')
+             RETURNING id",
+            actor_id
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .context("recording the storage_budget_set action")?;
+        sqlx::query!(
+            "INSERT INTO admin_action_storage_budget (action_id, budget)
+             VALUES ($1, $2::bigint::byte_budget)",
+            action,
+            budget
+        )
+        .execute(&mut *tx)
+        .await
+        .context("recording the Storage Budget parameter")?;
+        tx.commit().await.context("committing the Storage Budget")
+    }
+
+    /// Clear the Storage Budget override on behalf of the signed-in Admin,
+    /// with the `storage_budget_cleared` audit entry in the same transaction.
+    /// `RUNWAY_STORAGE_BUDGET` applies again.
+    pub async fn clear_storage_budget(&self, actor_id: i64) -> Result<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("starting the Storage Budget transaction")?;
+        sqlx::query!("DELETE FROM storage_budget_override")
+            .execute(&mut *tx)
+            .await
+            .context("clearing the Storage Budget override")?;
+        sqlx::query!(
+            "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'storage_budget_cleared')",
+            actor_id
+        )
+        .execute(&mut *tx)
+        .await
+        .context("recording the storage_budget_cleared action")?;
+        tx.commit().await.context("committing the Storage Budget")
     }
 
     /// Merge one Designer into another and cascade the loser's Collections
@@ -1207,6 +1452,169 @@ impl Storage {
         tx.commit()
             .await
             .map_err(|error| RejectMergeCandidateError::Other(anyhow::Error::new(error)))
+    }
+
+    /// Merge one Collection into another by hand, setting the loser's Merge
+    /// pointer and writing the `collections_merged` audit entry in the same
+    /// transaction. Both must be visible, share Season, Category and Gender,
+    /// and have the same Designer once both Designer Merge chains are resolved.
+    pub async fn merge_collections(
+        &self,
+        actor_id: i64,
+        survivor: i64,
+        merged: i64,
+    ) -> Result<(), CollectionMergeError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| collection_merge_error(error, survivor, merged))?;
+
+        let merged_parent: Option<Option<i64>> =
+            sqlx::query_scalar("SELECT merged_into_id FROM collection WHERE id = $1")
+                .bind(merged)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|error| collection_merge_error(error, survivor, merged))?;
+        let Some(merged_parent) = merged_parent else {
+            return Err(CollectionMergeError::NotFound(merged));
+        };
+        let survivor_parent: Option<Option<i64>> =
+            sqlx::query_scalar("SELECT merged_into_id FROM collection WHERE id = $1")
+                .bind(survivor)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|error| collection_merge_error(error, survivor, merged))?;
+        if survivor_parent.is_none() {
+            return Err(CollectionMergeError::NotFound(survivor));
+        }
+
+        if survivor == merged {
+            return Err(CollectionMergeError::SelfMerge);
+        }
+        if merged_parent.is_some() {
+            return Err(CollectionMergeError::AlreadyMerged(merged));
+        }
+
+        let visible: bool =
+            sqlx::query_scalar("SELECT collection_visible($1) AND collection_visible($2)")
+                .bind(survivor)
+                .bind(merged)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|error| collection_merge_error(error, survivor, merged))?;
+        if !visible {
+            return Err(CollectionMergeError::Hidden);
+        }
+
+        let cycle: bool = sqlx::query_scalar(
+            r#"
+            WITH RECURSIVE chain (id, merged_into_id) AS (
+                SELECT c.id, c.merged_into_id
+                  FROM collection c
+                 WHERE c.id = $1
+                UNION
+                SELECT c.id, c.merged_into_id
+                  FROM collection c
+                  JOIN chain ON c.id = chain.merged_into_id
+            )
+            SELECT EXISTS (SELECT 1 FROM chain WHERE id = $2)
+            "#,
+        )
+        .bind(survivor)
+        .bind(merged)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| collection_merge_error(error, survivor, merged))?;
+        if cycle {
+            return Err(CollectionMergeError::Cycle { survivor, merged });
+        }
+
+        let row = sqlx::query(
+            r#"
+            WITH RECURSIVE
+                survivor_chain (id, merged_into_id) AS (
+                    SELECT d.id, d.merged_into_id
+                      FROM designer d
+                     WHERE d.id = (SELECT designer_id FROM collection WHERE id = $1)
+                    UNION
+                    SELECT d.id, d.merged_into_id
+                      FROM designer d
+                      JOIN survivor_chain c ON d.id = c.merged_into_id
+                ),
+                merged_chain (id, merged_into_id) AS (
+                    SELECT d.id, d.merged_into_id
+                      FROM designer d
+                     WHERE d.id = (SELECT designer_id FROM collection WHERE id = $2)
+                    UNION
+                    SELECT d.id, d.merged_into_id
+                      FROM designer d
+                      JOIN merged_chain c ON d.id = c.merged_into_id
+                )
+            SELECT s.season_year = m.season_year
+                   AND s.season_term = m.season_term AS same_season,
+                   s.category = m.category AS same_category,
+                   s.gender = m.gender AS same_gender,
+                   (SELECT id FROM survivor_chain WHERE merged_into_id IS NULL)
+                     = (SELECT id FROM merged_chain WHERE merged_into_id IS NULL)
+                     AS same_designer
+              FROM collection s, collection m
+             WHERE s.id = $1 AND m.id = $2
+            "#,
+        )
+        .bind(survivor)
+        .bind(merged)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| collection_merge_error(error, survivor, merged))?;
+        use sqlx::Row;
+        for (field, same) in [
+            ("Season", row.get::<bool, _>("same_season")),
+            ("Category", row.get::<bool, _>("same_category")),
+            ("Gender", row.get::<bool, _>("same_gender")),
+            ("the Designer", row.get::<bool, _>("same_designer")),
+        ] {
+            if !same {
+                return Err(CollectionMergeError::Mismatch(field));
+            }
+        }
+
+        let updated: Option<i64> = sqlx::query_scalar(
+            "UPDATE collection SET merged_into_id = $1
+              WHERE id = $2 AND merged_into_id IS NULL
+             RETURNING id",
+        )
+        .bind(survivor)
+        .bind(merged)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| collection_merge_error(error, survivor, merged))?;
+        if updated.is_none() {
+            return Err(CollectionMergeError::AlreadyMerged(merged));
+        }
+
+        let action: i64 = sqlx::query_scalar(
+            "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'collections_merged')
+             RETURNING id",
+        )
+        .bind(actor_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| collection_merge_error(error, survivor, merged))?;
+        sqlx::query(
+            "INSERT INTO admin_action_collection (action_id, collection_id, role)
+             VALUES ($1, $2, 'survivor'), ($1, $3, 'merged')",
+        )
+        .bind(action)
+        .bind(survivor)
+        .bind(merged)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| collection_merge_error(error, survivor, merged))?;
+
+        tx.commit()
+            .await
+            .map_err(|error| collection_merge_error(error, survivor, merged))
     }
 
     /// Every Admin, enabled or disabled, oldest first.

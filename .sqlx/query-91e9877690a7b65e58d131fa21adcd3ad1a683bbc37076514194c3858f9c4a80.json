@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO source_pause (source_id, paused_by) VALUES ($1, $2)\n             ON CONFLICT (source_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int2",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "91e9877690a7b65e58d131fa21adcd3ad1a683bbc37076514194c3858f9c4a80"
+}

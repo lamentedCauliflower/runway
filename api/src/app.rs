@@ -140,6 +140,19 @@ pub fn admin_router(
             post(admin_clients::post_revoke_key),
         )
         .route(
+            "/sources/{name}/pause",
+            post(admin_routes::pause_source_form),
+        )
+        .route(
+            "/sources/{name}/resume",
+            post(admin_routes::resume_source_form),
+        )
+        .route("/storage-budget", post(admin_routes::set_budget_form))
+        .route(
+            "/storage-budget/clear",
+            post(admin_routes::clear_budget_form),
+        )
+        .route(
             "/api/admins",
             get(admin_routes::get_admins).post(admin_routes::post_admin),
         )
@@ -148,6 +161,19 @@ pub fn admin_router(
             post(admin_routes::post_disable_admin),
         )
         .route("/api/audit", get(admin_routes::get_audit))
+        .route(
+            "/api/sources/{name}/pause",
+            post(admin_routes::post_pause_source),
+        )
+        .route(
+            "/api/sources/{name}/resume",
+            post(admin_routes::post_resume_source),
+        )
+        .route(
+            "/api/storage-budget",
+            axum::routing::put(admin_routes::put_storage_budget)
+                .delete(admin_routes::delete_storage_budget),
+        )
         .route("/designers", get(admin_catalogue::designers))
         .route("/merge-candidates", get(admin_catalogue::merge_candidates))
         .route(
@@ -172,6 +198,10 @@ pub fn admin_router(
             post(admin_catalogue::unhide_designer_form),
         )
         .route("/collections/{id}", get(admin_catalogue::collection))
+        .route(
+            "/collections/{id}/merge",
+            post(admin_catalogue::merge_collection_form),
+        )
         .route(
             "/collections/{id}/hide",
             post(admin_catalogue::hide_collection_form),
@@ -228,6 +258,10 @@ pub fn admin_router(
         .route(
             "/api/collections/{id}",
             get(admin_catalogue::collection_json),
+        )
+        .route(
+            "/api/collections/merge",
+            post(admin_catalogue::merge_collections_json),
         )
         .route(
             "/api/collections/{id}/hide",
