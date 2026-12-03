@@ -444,20 +444,17 @@ async fn each_queues_failed_count_links_to_its_failed_work_page() {
     let image_collection =
         seed_image_collection(&env, collection, "runway", "failed-collection").await;
     seed_image_at(&env, image_collection, "failed-image", 0, true).await;
-    seed_listing_page(
-        &env,
-        firstview,
-        "https://firstview.example/women",
-        "failed",
-    )
-    .await;
+    seed_listing_page(&env, firstview, "https://firstview.example/women", "failed").await;
     seed_fetch_work(&env, firstview, "failed-collection", "failed").await;
     seed_download_work(&env, firstview, "failed-image", "failed").await;
 
     let api = Api::start(&env, &[]).await;
     let token = json_api_token(&env, &api, "links", "a password").await;
 
-    for dashboard in [get_home(&api, &token).await, get_partial(&api, &token).await] {
+    for dashboard in [
+        get_home(&api, &token).await,
+        get_partial(&api, &token).await,
+    ] {
         for path in [
             "/sources/firstview/failed/listing_page",
             "/sources/firstview/failed/image_collection_fetch",
