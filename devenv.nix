@@ -110,6 +110,7 @@ in
     cargo fmt --check
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace --lib --bins
+    nix run .#schema-test
     nixfmt --check $(git ls-files '*.nix')
     statix check .
     deadnix --fail .
