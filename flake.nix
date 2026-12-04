@@ -18,6 +18,8 @@
         runway = final.callPackage ./package.nix { };
       };
 
+      nixosModules.default = import ./nix/module.nix { inherit self; };
+
       packages = forEachSystem (
         pkgs: _system:
         let
@@ -27,6 +29,13 @@
           inherit runway;
           default = runway;
           schema-test = pkgs.callPackage ./schema-test.nix { };
+        }
+      );
+
+      checks = forEachSystem (
+        pkgs: _system: {
+          nixos-worker = import ./nix/vm-test.nix { inherit pkgs self; };
+          module-import = import ./nix/module-import-test.nix { inherit lib pkgs self; };
         }
       );
 
