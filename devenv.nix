@@ -79,6 +79,15 @@ in
     };
   };
 
+  # The migrations are what `query!` reads: `cargo build`, `cargo clippy` and
+  # `cargo sqlx prepare` compile against the database, so it holds the schema
+  # whenever Postgres is up, not only after the Worker has started.
+  tasks."runway:migrate" = {
+    exec = "sqlx migrate run";
+    after = [ "devenv:processes:postgres" ];
+    wantedBy = [ "devenv:processes:postgres" ];
+  };
+
   enterTest = ''
     cargo fmt --check
     cargo clippy --workspace --all-targets -- -D warnings
