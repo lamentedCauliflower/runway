@@ -1,6 +1,6 @@
-# The NixOS module: the Worker as a hardened systemd service, with, on the
-# same host by default, Postgres 18 and RustFS. The API joins it in the next
-# ticket, and services.runway.admins and services.runway.clients after that.
+# The NixOS module: the Worker and the API as hardened systemd services, with,
+# on the same host by default, Postgres 18 and RustFS, and a command to create
+# an Admin. services.runway.admins and services.runway.clients join it later.
 { self }:
 {
   config,
@@ -12,6 +12,13 @@ let
   cfg = config.services.runway;
 
   databaseName = "runway";
+
+  # Either service brings the local stack it needs.
+  stackEnabled = cfg.worker.enable || cfg.api.enable;
+
+  localServices =
+    lib.optional cfg.database.createLocally "postgresql.service"
+    ++ lib.optional cfg.s3.createLocally "rustfs.service";
 
   # A humantime duration, such as `30s`, `6h`, `7d`, `1h30m` or `1h 30m`: one
   # or more integer spans of a unit humantime knows, at least one non-zero.
@@ -54,15 +61,110 @@ let
     RUNWAY_S3_ACCESS_KEY_ID = cfg.s3.accessKeyId;
   };
 
-  # The binaries read secrets only from the environment, so the unit runs this
-  # wrapper, which exports them from the credentials systemd hands over and
-  # execs the Worker. It holds no secret itself.
-  workerStart = pkgs.writeShellApplication {
-    name = "runway-worker-start";
+  # Locally both services connect over Postgres's Unix socket with peer
+  # authentication, as the OS user `runway`: no password, no secret.
+  databaseEnvironment = {
+    DATABASE_URL = "postgres:///${databaseName}?host=/run/postgresql&user=${databaseName}";
+  };
+
+  # The README's `runway-api` settings that belong to the API alone. Unlike
+  # the binary, the module listens on loopback by default.
+  apiEnvironment = {
+    RUNWAY_API_LISTEN = cfg.api.listen;
+    RUNWAY_API_PUBLIC_URL = cfg.api.publicUrl;
+    RUNWAY_API_CORS_ORIGINS = lib.concatStringsSep "," cfg.api.corsOrigins;
+    RUNWAY_ADMIN_LISTEN = cfg.api.adminListen;
+    RUNWAY_ADMIN_SESSION_LIFETIME = cfg.api.sessionLifetime;
+    RUNWAY_WORKER_DOWN_AFTER = cfg.api.workerDownAfter;
+    RUST_LOG = cfg.api.logLevel;
+  };
+
+  apiServiceEnvironment = databaseEnvironment // apiEnvironment // s3Environment;
+
+  # The hardening shared by both units and the transient `create-admin` unit.
+  hardening = {
+    NoNewPrivileges = true;
+    ProtectSystem = "strict";
+    ProtectHome = true;
+    PrivateTmp = true;
+    PrivateDevices = true;
+    ProtectClock = true;
+    ProtectKernelTunables = true;
+    ProtectKernelModules = true;
+    ProtectControlGroups = true;
+    RestrictSUIDSGID = true;
+    RestrictRealtime = true;
+    LockPersonality = true;
+    RestrictNamespaces = true;
+  };
+
+  # The binaries read secrets only from the environment, so each unit and the
+  # administrative command run this wrapper, which exports them from the
+  # credentials systemd hands over and execs the binary. It holds no secret.
+  credentialedStart =
+    binary:
+    pkgs.writeShellApplication {
+      name = "runway-${binary}-start";
+      runtimeInputs = [ pkgs.coreutils ];
+      text = ''
+        export RUNWAY_S3_SECRET_ACCESS_KEY
+        RUNWAY_S3_SECRET_ACCESS_KEY="$(cat "$CREDENTIALS_DIRECTORY/s3-secret")"
+        exec ${lib.getExe' cfg.package binary} "$@"
+      '';
+    };
+
+  workerStart = credentialedStart "runway-worker";
+  apiStart = credentialedStart "runway-api";
+
+  systemdValue =
+    value:
+    if value == true then
+      "yes"
+    else if value == false then
+      "no"
+    else
+      toString value;
+
+  systemdProperties =
+    properties:
+    lib.concatMapStringsSep " " (
+      name: "--property=${lib.escapeShellArg "${name}=${systemdValue properties.${name}}"}"
+    ) (lib.attrNames properties);
+
+  environmentFlags =
+    environment:
+    lib.concatMapStringsSep " " (
+      name: "--setenv=${lib.escapeShellArg "${name}=${toString environment.${name}}"}"
+    ) (lib.attrNames environment);
+
+  # `runway-api create-admin` reads the API's settings, connects as the OS
+  # user `runway` for peer authentication and needs the S3 credential, so the
+  # command runs it as a transient service with the same user, environment,
+  # credential and hardening. `--pipe` gives it the password on stdin.
+  createAdmin = pkgs.writeShellApplication {
+    name = "runway-create-admin";
+    runtimeInputs = [ pkgs.coreutils ];
     text = ''
-      export RUNWAY_S3_SECRET_ACCESS_KEY
-      RUNWAY_S3_SECRET_ACCESS_KEY="$(cat "$CREDENTIALS_DIRECTORY/s3-secret")"
-      exec ${lib.getExe cfg.package}
+      if [ "$(id -u)" -ne 0 ]; then
+        echo "runway-create-admin must run as root" >&2
+        exit 1
+      fi
+      exec ${config.systemd.package}/bin/systemd-run \
+        --quiet --pipe --wait --collect \
+        --description=${lib.escapeShellArg "Runway: create an Admin"} \
+        ${
+          systemdProperties (
+            {
+              DynamicUser = true;
+              User = databaseName;
+              Group = databaseName;
+              LoadCredential = "s3-secret:${cfg.s3.secretAccessKeyFile}";
+            }
+            // hardening
+          )
+        } \
+        ${environmentFlags apiServiceEnvironment} \
+        ${lib.getExe apiStart} create-admin "$@"
     '';
   };
 
@@ -274,10 +376,64 @@ in
         description = "`RUST_LOG`: the log filter, in `EnvFilter` syntax, such as `warn` or `runway_worker=debug`.";
       };
     };
+
+    api = {
+      enable = lib.mkEnableOption "the runway API as a hardened systemd service";
+
+      listen = lib.mkOption {
+        type = lib.types.str;
+        default = "127.0.0.1:8080";
+        description = ''
+          `RUNWAY_API_LISTEN`: `host:port` the Catalogue API listens on. The
+          module, unlike the binary, listens on loopback only by default; no
+          option opens the firewall.
+        '';
+        example = "0.0.0.0:8080";
+      };
+
+      publicUrl = lib.mkOption {
+        type = lib.types.str;
+        default = "http://127.0.0.1:8080";
+        description = "`RUNWAY_API_PUBLIC_URL`: the absolute URL Clients reach the Catalogue API at. Set it in production.";
+        example = "https://api.example.com";
+      };
+
+      corsOrigins = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "`RUNWAY_API_CORS_ORIGINS`: the `http` or `https` origins a browser may call the Catalogue API from, with no credentials.";
+        example = [ "https://app.example.com" ];
+      };
+
+      adminListen = lib.mkOption {
+        type = lib.types.str;
+        default = "127.0.0.1:8081";
+        description = "`RUNWAY_ADMIN_LISTEN`: `host:port` the Admin Console listens on. The module, unlike the binary, listens on loopback only by default.";
+        example = "0.0.0.0:8081";
+      };
+
+      sessionLifetime = lib.mkOption {
+        type = durationType;
+        default = "12h";
+        description = "`RUNWAY_ADMIN_SESSION_LIFETIME`: how long an Admin's session stays live after sign-in.";
+      };
+
+      workerDownAfter = lib.mkOption {
+        type = durationType;
+        default = "30s";
+        description = "`RUNWAY_WORKER_DOWN_AFTER`: how old a Worker's last Heartbeat may be before the Console marks it down. Keep it longer than the Worker's `heartbeatInterval`.";
+      };
+
+      logLevel = lib.mkOption {
+        type = lib.types.str;
+        default = "info";
+        description = "`RUST_LOG`: the log filter, in `EnvFilter` syntax, such as `warn` or `runway_api=debug`.";
+      };
+    };
   };
 
   config = lib.mkMerge [
-    (lib.mkIf cfg.worker.enable {
+    (lib.mkIf stackEnabled {
       assertions = [
         {
           assertion = cfg.s3.secretAccessKeyFile != null;
@@ -301,9 +457,9 @@ in
       ];
     })
 
-    # The local services are the Worker's defaults; importing the module alone
+    # The local services are the services' defaults; importing the module alone
     # turns none of them on.
-    (lib.mkIf (cfg.worker.enable && cfg.database.createLocally) {
+    (lib.mkIf (stackEnabled && cfg.database.createLocally) {
       services.postgresql = {
         enable = true;
         package = pkgs.postgresql_18;
@@ -317,7 +473,7 @@ in
       };
     })
 
-    (lib.mkIf (cfg.worker.enable && cfg.s3.createLocally) {
+    (lib.mkIf (stackEnabled && cfg.s3.createLocally) {
       services.runway.s3.endpoint = lib.mkDefault "http://127.0.0.1:${toString cfg.s3.port}";
 
       services.rustfs = {
@@ -347,24 +503,10 @@ in
       systemd.services.runway-worker = {
         description = "Runway Worker";
         wantedBy = [ "multi-user.target" ];
-        wants = [
-          "network-online.target"
-        ]
-        ++ lib.optional cfg.database.createLocally "postgresql.service"
-        ++ lib.optional cfg.s3.createLocally "rustfs.service";
-        after = [
-          "network-online.target"
-        ]
-        ++ lib.optional cfg.database.createLocally "postgresql.service"
-        ++ lib.optional cfg.s3.createLocally "rustfs.service";
+        wants = [ "network-online.target" ] ++ localServices;
+        after = [ "network-online.target" ] ++ localServices;
 
-        environment = {
-          # Locally the Worker connects over Postgres's Unix socket with peer
-          # authentication, as the OS user `runway`: no password, no secret.
-          DATABASE_URL = "postgres:///${databaseName}?host=/run/postgresql&user=${databaseName}";
-        }
-        // workerEnvironment
-        // s3Environment;
+        environment = databaseEnvironment // workerEnvironment // s3Environment;
 
         serviceConfig = {
           Type = "simple";
@@ -377,21 +519,33 @@ in
           LoadCredential = [ "s3-secret:${cfg.s3.secretAccessKeyFile}" ];
           Restart = "on-failure";
           RestartSec = "5s";
+        }
+        // hardening;
+      };
+    })
 
-          NoNewPrivileges = true;
-          ProtectSystem = "strict";
-          ProtectHome = true;
-          PrivateTmp = true;
-          PrivateDevices = true;
-          ProtectClock = true;
-          ProtectKernelTunables = true;
-          ProtectKernelModules = true;
-          ProtectControlGroups = true;
-          RestrictSUIDSGID = true;
-          RestrictRealtime = true;
-          LockPersonality = true;
-          RestrictNamespaces = true;
-        };
+    (lib.mkIf cfg.api.enable {
+      environment.systemPackages = [ createAdmin ];
+
+      systemd.services.runway-api = {
+        description = "Runway API";
+        wantedBy = [ "multi-user.target" ];
+        wants = [ "network-online.target" ] ++ localServices;
+        after = [ "network-online.target" ] ++ localServices;
+
+        environment = apiServiceEnvironment;
+
+        serviceConfig = {
+          Type = "simple";
+          DynamicUser = true;
+          User = databaseName;
+          Group = databaseName;
+          ExecStart = lib.getExe apiStart;
+          LoadCredential = [ "s3-secret:${cfg.s3.secretAccessKeyFile}" ];
+          Restart = "on-failure";
+          RestartSec = "5s";
+        }
+        // hardening;
       };
     })
   ];
