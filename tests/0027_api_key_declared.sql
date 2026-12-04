@@ -179,13 +179,16 @@ END
 $$;
 
 -- Undeclaring a Client that still has Declared keys is refused by the FK, and
--- works once its keys are undeclared, in the same transaction.
+-- works once its keys are undeclared, in the same transaction. The FK is ON
+-- DELETE RESTRICT, and PostgreSQL reports RESTRICT as restrict_violation
+-- (23001), not foreign_key_violation (23503): the referenced row is never
+-- touched. The constraint name is the FK's.
 DO $$
 BEGIN
   PERFORM pg_temp.refused(
     format('DELETE FROM client_declared WHERE client_id = %s',
            pg_temp.cid('declared-client')),
-    '23503', 'api_key_declared_client_id_fkey');
+    '23001', 'api_key_declared_client_id_fkey');
 END
 $$;
 
