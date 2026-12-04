@@ -1044,10 +1044,16 @@ async fn fresh_worker_migrates_creates_the_bucket_and_registers_firstview() {
 async fn a_database_with_a_newer_migration_still_starts_and_crawls() {
     let env = fresh_env().await;
     apply_migrations(&env.settings, None).await;
+    let newer = embedded_versions()
+        .into_iter()
+        .max()
+        .expect("an embedded migration")
+        + 1;
     sqlx::query(
         "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
-         VALUES (24, 'a migration newer than any this binary embeds', true, ''::bytea, 0)",
+         VALUES ($1, 'a migration newer than any this binary embeds', true, ''::bytea, 0)",
     )
+    .bind(newer)
     .execute(&mut connection(&env.settings).await)
     .await
     .expect("record a migration newer than any this binary embeds");
@@ -1064,7 +1070,7 @@ async fn a_database_with_a_newer_migration_still_starts_and_crawls() {
     assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
 
     let mut expected = embedded_versions();
-    expected.push(24);
+    expected.push(newer);
     assert_eq!(
         migrated_versions(&env.settings).await,
         expected,
