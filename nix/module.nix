@@ -13,8 +13,13 @@ let
 
   databaseName = "runway";
 
-  # A humantime duration, such as `30s`, `6h`, `7d` or `1h 30m`.
-  durationType = lib.types.strMatching "[0-9]+(ns|us|ms|s|m|h|d)( [0-9]+(ns|us|ms|s|m|h|d))*";
+  # A humantime duration, such as `30s`, `6h`, `7d`, `1h30m` or `1h 30m`: one
+  # or more integer spans of a unit humantime knows, at least one non-zero.
+  # Fractions and the long unit names (`seconds`) are left to the Worker.
+  durationType =
+    lib.types.addCheck
+      (lib.types.strMatching "[0-9]+(ns|us|ms|s|m|h|d|w)( *[0-9]+(ns|us|ms|s|m|h|d|w))*")
+      (value: builtins.match ".*[1-9].*" value != null);
 
   # The Storage Budget: a whole number of bytes, or one with a suffix.
   storageBudgetType = lib.types.strMatching "[0-9]+(KB|MB|GB|TB|KiB|MiB|GiB|TiB)?";
@@ -334,15 +339,16 @@ in
       systemd.services.runway-worker = {
         description = "Runway Worker";
         wantedBy = [ "multi-user.target" ];
-        wants = [ "network-online.target" ];
+        wants = [
+          "network-online.target"
+        ]
+        ++ lib.optional cfg.database.createLocally "postgresql.service"
+        ++ lib.optional cfg.s3.createLocally "rustfs.service";
         after = [
           "network-online.target"
         ]
         ++ lib.optional cfg.database.createLocally "postgresql.service"
         ++ lib.optional cfg.s3.createLocally "rustfs.service";
-        requires =
-          lib.optional cfg.database.createLocally "postgresql.service"
-          ++ lib.optional cfg.s3.createLocally "rustfs.service";
 
         environment = {
           # Locally the Worker connects over Postgres's Unix socket with peer
