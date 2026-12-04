@@ -35,6 +35,7 @@
       checks = forEachSystem (
         pkgs: _system: {
           nixos-worker = import ./nix/vm-test.nix { inherit pkgs self; };
+          module-import = import ./nix/module-import-test.nix { inherit lib pkgs self; };
         }
       );
 

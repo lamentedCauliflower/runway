@@ -95,7 +95,9 @@ in
       description = ''
         Set up Postgres 18 on this host, with a `runway` database and role,
         and let the Worker connect over its Unix socket with peer
-        authentication. Turn it off to use a Postgres elsewhere.
+        authentication. The Worker's `DATABASE_URL` is always this host's
+        socket: there is no option yet to point it at a Postgres elsewhere,
+        so turning this off leaves the Worker without a database.
       '';
     };
 
@@ -186,7 +188,11 @@ in
       crawlSeed = lib.mkOption {
         type = lib.types.ints.unsigned;
         default = 0;
-        description = "`RUNWAY_CRAWL_SEED`: the seed of the `random` Crawl Order. `oldest` ignores it.";
+        description = ''
+          `RUNWAY_CRAWL_SEED`: the seed of the `random` Crawl Order. `oldest`
+          ignores it. Nix integers stop at 2^63-1, so the README's upper half
+          of the seed's range cannot be written here.
+        '';
       };
 
       concurrency = lib.mkOption {
@@ -271,7 +277,7 @@ in
   };
 
   config = lib.mkMerge [
-    {
+    (lib.mkIf cfg.worker.enable {
       assertions = [
         {
           assertion = cfg.s3.secretAccessKeyFile != null;
@@ -293,9 +299,11 @@ in
           '';
         }
       ];
-    }
+    })
 
-    (lib.mkIf cfg.database.createLocally {
+    # The local services are the Worker's defaults; importing the module alone
+    # turns none of them on.
+    (lib.mkIf (cfg.worker.enable && cfg.database.createLocally) {
       services.postgresql = {
         enable = true;
         package = pkgs.postgresql_18;
@@ -309,7 +317,7 @@ in
       };
     })
 
-    (lib.mkIf cfg.s3.createLocally {
+    (lib.mkIf (cfg.worker.enable && cfg.s3.createLocally) {
       services.runway.s3.endpoint = lib.mkDefault "http://127.0.0.1:${toString cfg.s3.port}";
 
       services.rustfs = {
