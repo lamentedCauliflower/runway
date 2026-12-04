@@ -109,7 +109,7 @@ in
     sqlx migrate run
     cargo fmt --check
     cargo clippy --workspace --all-targets -- -D warnings
-    cargo test --workspace --lib --bins
+    cargo test --workspace
     nixfmt --check $(git ls-files '*.nix')
     statix check .
     deadnix --fail .
