@@ -1,5 +1,6 @@
 {
   aws-lc,
+  cacert,
   lib,
   pkg-config,
   rustPlatform,
@@ -40,10 +41,13 @@ rustPlatform.buildRustPackage {
   nativeBuildInputs = [ pkg-config ];
   buildInputs = [ aws-lc ];
 
-  # The sqlx::query! macros read .sqlx, so the build needs no database.
+  # The sqlx::query! macros read .sqlx, so the build needs no database. The
+  # Worker's unit tests build an HTTP client, which reads the system's CA
+  # certificates; the sandbox has none, so point it at cacert's bundle.
   env = {
     SQLX_OFFLINE = "true";
     AWS_LC_SYS_USE_SYSTEM = "1";
+    SSL_CERT_FILE = "${cacert}/etc/ssl/certs/ca-bundle.crt";
   };
 
   # Only the unit tests: the end-to-end tests need Postgres and S3 and run in
