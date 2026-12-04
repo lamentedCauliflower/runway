@@ -604,7 +604,10 @@ fn worker_command_with_options(
     budget: Option<i64>,
 ) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_runway-worker"));
+    // A clean environment, so a `RUNWAY_*` setting the runner exports
+    // (`devenv test` exports three) cannot stand in for the Worker's defaults.
     command
+        .env_clear()
         .env("DATABASE_URL", &settings.database_url)
         .env("RUNWAY_S3_ENDPOINT", &settings.s3_endpoint)
         .env("RUNWAY_S3_REGION", &settings.s3_region)
@@ -972,7 +975,7 @@ async fn a_database_with_a_newer_migration_still_starts_and_crawls() {
     apply_migrations(&env.settings, None).await;
     sqlx::query(
         "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
-         VALUES (24, 'a migration newer than any this binary embeds', true, ''::bytea, 0)",
+         VALUES (28, 'a migration newer than any this binary embeds', true, ''::bytea, 0)",
     )
     .execute(&mut connection(&env.settings).await)
     .await
@@ -990,7 +993,7 @@ async fn a_database_with_a_newer_migration_still_starts_and_crawls() {
     assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
 
     let mut expected = embedded_versions();
-    expected.push(24);
+    expected.push(28);
     assert_eq!(
         migrated_versions(&env.settings).await,
         expected,

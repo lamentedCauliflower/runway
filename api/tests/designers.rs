@@ -370,7 +370,7 @@ async fn it_starts_on_a_database_holding_a_migration_newer_than_itself() {
     let env = fresh_env().await;
     seed_client(&env, "browser", KEY).await;
     seed_designer(&env, "Chanel").await;
-    record_newer_migration(&env, 24).await;
+    record_newer_migration(&env, 28).await;
 
     let api = Api::start(&env, &[]).await;
     let page = designers_page(&client(), &api, KEY, 25, None).await;
@@ -378,12 +378,12 @@ async fn it_starts_on_a_database_holding_a_migration_newer_than_itself() {
 
     let versions = migrated_versions(&env).await;
     assert_eq!(
-        versions.iter().filter(|version| **version == 24).count(),
+        versions.iter().filter(|version| **version == 28).count(),
         1,
         "the newer migration is left alone: {versions:?}"
     );
     assert!(
-        versions.iter().all(|version| *version <= 24),
+        versions.iter().all(|version| *version <= 28),
         "no migration beyond the newer one appears: {versions:?}"
     );
 }

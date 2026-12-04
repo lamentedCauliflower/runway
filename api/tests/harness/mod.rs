@@ -120,10 +120,13 @@ async fn admin_connection() -> sqlx::PgConnection {
 }
 
 /// The binary with the storage settings and JSON logs, and nothing else: a
-/// test adds the API settings it cares about.
+/// test adds the API settings it cares about. It starts with a clean
+/// environment, so a `RUNWAY_*` setting the runner exports (`devenv test`
+/// exports three) cannot reach it.
 pub fn command(env: &TestEnv) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_runway-api"));
     command
+        .env_clear()
         .env("DATABASE_URL", &env.settings.database_url)
         .env("RUNWAY_S3_ENDPOINT", &env.settings.s3_endpoint)
         .env("RUNWAY_S3_REGION", &env.settings.s3_region)
