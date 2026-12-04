@@ -286,8 +286,9 @@ SELECT pg_temp.refused(
          pg_temp.sha('ada after disable'), pg_temp.aid('ada'), '1 hour'),
   '23514', 'admin_session_admin_enabled');
 
--- A disable is final: a second disable row is refused by the key, and the row
--- is neither updated nor deleted.
+-- A disable lasts until the Admin is declared (0024): a second disable row is
+-- refused by the key, and the row is neither updated nor deleted, because no
+-- Admin is Declared here.
 SELECT pg_temp.refused(
   format('INSERT INTO admin_disabled (admin_id, disabled_at) VALUES (%s, %L)',
          pg_temp.aid('ada'), '2026-02-01 00:00:00+00'),
@@ -296,11 +297,11 @@ SELECT pg_temp.refused(
 SELECT pg_temp.refused(
   format('UPDATE admin_disabled SET disabled_at = %L WHERE admin_id = %s',
          '2026-02-01 00:00:00+00', pg_temp.aid('ada')),
-  '23514', 'admin_disabled_final');
+  '23514', 'admin_disabled_until_declared');
 
 SELECT pg_temp.refused(
   format('DELETE FROM admin_disabled WHERE admin_id = %s', pg_temp.aid('ada')),
-  '23514', 'admin_disabled_final');
+  '23514', 'admin_disabled_until_declared');
 
 -- A disable names an Admin who exists.
 SELECT pg_temp.refused(
