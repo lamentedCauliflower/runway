@@ -93,8 +93,8 @@ in
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace --lib --bins
     nixfmt --check $(git ls-files '*.nix')
-    statix check $(git ls-files '*.nix')
-    deadnix --fail $(git ls-files '*.nix')
+    statix check .
+    deadnix --fail .
     nix flake check
   '';
 }
