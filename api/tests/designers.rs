@@ -7,8 +7,9 @@ mod harness;
 use std::collections::HashSet;
 
 use harness::{
-    Api, command, designers_page, error_code, fresh_env, migrated_versions, record_newer_migration,
-    revoke_key, seed_client, seed_designer, seed_hidden_designer, seed_merged_designer,
+    Api, command, designers_page, error_code, fresh_env, migrated_versions,
+    newer_migration_version, record_newer_migration, revoke_key, seed_client, seed_designer,
+    seed_hidden_designer, seed_merged_designer,
 };
 use reqwest::StatusCode;
 use serde_json::Value;
@@ -370,12 +371,7 @@ async fn it_starts_on_a_database_holding_a_migration_newer_than_itself() {
     let env = fresh_env().await;
     seed_client(&env, "browser", KEY).await;
     seed_designer(&env, "Chanel").await;
-    let newer = migrated_versions(&env)
-        .await
-        .into_iter()
-        .max()
-        .expect("an applied migration")
-        + 1;
+    let newer = newer_migration_version();
     record_newer_migration(&env, newer).await;
 
     let api = Api::start(&env, &[]).await;

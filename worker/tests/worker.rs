@@ -1044,7 +1044,11 @@ async fn fresh_worker_migrates_creates_the_bucket_and_registers_firstview() {
 async fn a_database_with_a_newer_migration_still_starts_and_crawls() {
     let env = fresh_env().await;
     apply_migrations(&env.settings, None).await;
-    let newer = embedded_versions().into_iter().max().expect("an embedded migration") + 1;
+    let newer = embedded_versions()
+        .into_iter()
+        .max()
+        .expect("an embedded migration")
+        + 1;
     sqlx::query(
         "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
          VALUES ($1, 'a migration newer than any this binary embeds', true, ''::bytea, 0)",

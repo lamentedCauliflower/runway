@@ -15,6 +15,7 @@ use reqwest::StatusCode;
 use runway_storage::{Settings, Storage};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use testcontainers::core::IntoContainerPort;
 use testcontainers::runners::AsyncRunner;
@@ -26,6 +27,9 @@ use tokio::sync::OnceCell;
 const PASSWORD: &str = "runway";
 const ACCESS_KEY: &str = "runway";
 const SECRET_KEY: &str = "runway-secret";
+
+/// The migrations this test binary embeds, beside the API binary's own.
+static MIGRATIONS: Migrator = sqlx::migrate!("../migrations");
 
 /// A password hash the `argon2id_phc` domain accepts; tests never sign in.
 const PASSWORD_HASH: &str =
@@ -705,6 +709,17 @@ pub async fn migrated_versions(env: &TestEnv) -> Vec<i64> {
         .fetch_all(&env.pool)
         .await
         .expect("read _sqlx_migrations")
+}
+
+/// The version a newer release's migration would have: one above every
+/// migration this binary embeds.
+pub fn newer_migration_version() -> i64 {
+    MIGRATIONS
+        .iter()
+        .map(|migration| migration.version)
+        .max()
+        .expect("the binary embeds at least one migration")
+        + 1
 }
 
 /// Record a migration newer than any the binary embeds, as a newer release
