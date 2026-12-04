@@ -106,6 +106,10 @@ _Avoid_: operator, moderator, superuser, user
 The HTML interface where Admins watch the Workers and administer the catalogue.
 _Avoid_: dashboard, back office, admin panel
 
+**Declared**:
+Set by the Nix configuration of the host rather than in the Admin Console, and read-only there. Admins, Clients and API keys can be Declared.
+_Avoid_: managed, provisioned, static
+
 **Merge Candidate**:
 Two Designers whose names are close enough that they may be one, waiting for an Admin to approve them as a Merge or reject them.
 _Avoid_: duplicate, suggestion, match

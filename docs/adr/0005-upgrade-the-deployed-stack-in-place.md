@@ -1,3 +1,7 @@
+---
+status: superseded by ADR-0012
+---
+
 # Every change upgrades the deployed stack in place
 
 The Worker, its Postgres and its S3 bucket are deployed and hold the live catalogue (Operator, 2026-11-29), so no change may break them.
