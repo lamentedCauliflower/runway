@@ -17,12 +17,17 @@
         pkgs: _system: rec {
           schema-test = pkgs.writeShellApplication {
             name = "schema-test";
-            runtimeInputs = [ pkgs.sqlx-cli pkgs.coreutils pkgs.diffutils ];
+            runtimeInputs = [
+              pkgs.sqlx-cli
+              pkgs.coreutils
+              pkgs.diffutils
+            ];
             text = ''
               export RUNWAY_MIGRATIONS="${./migrations}"
               export RUNWAY_TESTS="${./tests}"
               export RUNWAY_UPGRADE="${./scripts/upgrade}"
-            '' + builtins.readFile ./scripts/schema-test.sh;
+            ''
+            + builtins.readFile ./scripts/schema-test.sh;
           };
           default = schema-test;
         }
@@ -33,20 +38,6 @@
           default = {
             type = "app";
             program = "${self.packages.${system}.default}/bin/schema-test";
-          };
-        }
-      );
-
-      devShells = forEachSystem (
-        pkgs: _system: {
-          default = pkgs.mkShell {
-            packages = [
-              pkgs.cargo
-              pkgs.clippy
-              pkgs.rustc
-              pkgs.rustfmt
-              pkgs.sqlx-cli
-            ];
           };
         }
       );
