@@ -17,11 +17,21 @@ CREATE EXTENSION IF NOT EXISTS dblink;
 
 -- The claim query the migration's header documents. Both sessions run it in
 -- their own transaction, and session a's FOR UPDATE holds its rows, so
--- session b skips them with SKIP LOCKED.
-SELECT dblink_connect('a',
-  format('dbname=%s user=%s', quote_ident(current_database()), quote_ident(current_user)));
-SELECT dblink_connect('b',
-  format('dbname=%s user=%s', quote_ident(current_database()), quote_ident(current_user)));
+-- session b skips them with SKIP LOCKED. A dblink session connects through the
+-- server's own socket and port, not libpq's defaults: devenv's Postgres runs
+-- its socket outside /run/postgresql and on an allocated port.
+CREATE FUNCTION pg_temp.session(cname text) RETURNS void
+  LANGUAGE sql
+AS $$
+  SELECT dblink_connect(cname,
+    format('host=%s port=%s dbname=%s user=%s',
+           quote_literal(current_setting('unix_socket_directories')),
+           quote_literal(current_setting('port')),
+           quote_literal(current_database()),
+           quote_literal(current_user)))
+$$;
+SELECT pg_temp.session('a');
+SELECT pg_temp.session('b');
 
 -- Session a installs ten pending units of work, order keys 10 to 100, and
 -- commits them so that session b can see them. It first removes any fixture a
