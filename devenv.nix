@@ -63,8 +63,8 @@ in
   };
 
   # The `sqlx::query!` macros need the schema when they compile, so the
-  # migrations run before either binary is built. `enterTest` migrates too:
-  # there the binaries' own `migrate()` runs after they have compiled.
+  # migrations run before either binary is built. `enterTest` migrates for the
+  # same reason: clippy and the tests expand the same macros.
   tasks."runway:migrate" = {
     exec = "sqlx migrate run";
     after = [ "devenv:processes:postgres" ];
