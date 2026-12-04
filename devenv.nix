@@ -12,11 +12,18 @@ let
   # The services export how to reach them: Postgres as a Unix socket and
   # RustFS as an address. Nothing below repeats a port or a socket path.
   databaseUrl = "postgres:///${database}?host=${config.env.PGHOST}&port=${toString config.env.PGPORT}&user=${database}";
+
+  inherit (pkgs)
+    deadnix
+    nixfmt
+    sqlx-cli
+    statix
+    ;
 in
 {
   languages.rust.enable = true;
 
-  packages = with pkgs; [
+  packages = [
     deadnix
     nixfmt
     sqlx-cli

@@ -1227,9 +1227,9 @@ async fn a_listing_page_that_is_not_utf8_is_walked_anyway() {
     assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
 }
 
-/// docker-compose starts the Worker alongside Postgres and RustFS, and its
-/// `service_healthy` gate needs systemd timers this engine has none of, so the
-/// Worker waits for them itself, and a stop during that wait still exits 0.
+/// devenv starts the Worker `after` Postgres and RustFS, but a service can
+/// still be unreachable when the Worker starts, so the Worker waits for them
+/// itself, and a stop during that wait still exits 0.
 #[tokio::test]
 async fn a_worker_started_before_postgres_waits_and_stops_cleanly() {
     let mut worker = Worker::start(&settings_without_postgres()).await;

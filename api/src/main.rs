@@ -69,8 +69,8 @@ async fn run() -> Result<()> {
     let mut shutdown = shutdown::install();
 
     tracing::info!(step = "connect", "connecting to Postgres and S3");
-    // Compose starts the API beside Postgres and RustFS, so wait for them here
-    // instead of exiting into a restart loop.
+    // The stack starts the API beside Postgres and RustFS, so wait for them
+    // here instead of exiting into a restart loop.
     let storage = loop {
         let attempt = tokio::select! {
             attempt = open_storage(&settings) => attempt,
