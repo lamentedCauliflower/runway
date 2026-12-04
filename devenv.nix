@@ -62,6 +62,15 @@ in
     RUNWAY_CRAWL_SEED = "2026";
   };
 
+  # The `sqlx::query!` macros need the schema when they compile, so the
+  # migrations run before either binary is built. `enterTest` migrates too:
+  # there the binaries' own `migrate()` runs after they have compiled.
+  tasks."runway:migrate" = {
+    exec = "sqlx migrate run";
+    after = [ "devenv:processes:postgres" ];
+    wantedBy = [ "devenv:processes:postgres" ];
+  };
+
   # Neither binary runs under `devenv test`: the tests start their own, and a
   # test run must never crawl the real firstVIEW.
   processes = lib.optionalAttrs (!config.devenv.isTesting) {
@@ -70,6 +79,7 @@ in
       after = [
         "devenv:processes:postgres"
         "devenv:processes:rustfs"
+        "runway:migrate"
       ];
     };
 
@@ -85,6 +95,7 @@ in
       after = [
         "devenv:processes:postgres"
         "devenv:processes:rustfs"
+        "runway:migrate"
       ];
       ready.http.get = {
         host = "127.0.0.1";
