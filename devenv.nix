@@ -11,7 +11,7 @@ let
 
   # The services export how to reach them: Postgres as a Unix socket and
   # RustFS as an address. Nothing below repeats a port or a socket path.
-  databaseUrl = "postgres:///${database}?host=${config.env.PGHOST}&port=${toString config.env.PGPORT}";
+  databaseUrl = "postgres:///${database}?host=${config.env.PGHOST}&port=${toString config.env.PGPORT}&user=${database}";
 in
 {
   languages.rust.enable = true;
@@ -26,7 +26,15 @@ in
   services.postgres = {
     enable = true;
     package = pkgs.postgresql_18;
-    initialDatabases = [ { name = database; } ];
+    # A plain `runway` role owns the database, so the URL names it instead of
+    # whatever user the shell runs as; it creates each test's own database.
+    initialDatabases = [
+      {
+        name = database;
+        user = database;
+      }
+    ];
+    initialScript = "ALTER ROLE ${database} CREATEDB;";
   };
 
   services.rustfs = {
@@ -79,16 +87,8 @@ in
     };
   };
 
-  # The migrations are what `query!` reads: `cargo build`, `cargo clippy` and
-  # `cargo sqlx prepare` compile against the database, so it holds the schema
-  # whenever Postgres is up, not only after the Worker has started.
-  tasks."runway:migrate" = {
-    exec = "sqlx migrate run";
-    after = [ "devenv:processes:postgres" ];
-    wantedBy = [ "devenv:processes:postgres" ];
-  };
-
   enterTest = ''
+    sqlx migrate run
     cargo fmt --check
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace --lib --bins
