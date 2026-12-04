@@ -7,7 +7,7 @@ use std::io::Cursor;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aws_sdk_s3::Client as S3;
 use aws_sdk_s3::config::{Credentials, Region};
@@ -550,10 +550,12 @@ struct TestEnv {
 
 async fn fresh_env() -> TestEnv {
     let services = services();
-    // The process id keeps two test binaries from naming the same database.
+    // The run token keeps a later run from naming an earlier run's database,
+    // and the process id the two test binaries apart.
     let process = std::process::id();
     let id = unique();
-    let database = format!("runway_test_{process}_{id}");
+    let run = run_token();
+    let database = format!("runway_test_{run}_{process}_{id}");
 
     let mut admin = admin_connection().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
@@ -566,7 +568,7 @@ async fn fresh_env() -> TestEnv {
             database_url: database_url(services, &database),
             s3_endpoint: services.s3_endpoint.clone(),
             s3_region: "us-east-1".to_string(),
-            s3_bucket: format!("runway-test-{process}-{id}"),
+            s3_bucket: format!("runway-test-{run}-{process}-{id}"),
             s3_access_key_id: services.access_key.clone(),
             s3_secret_access_key: services.secret_key.clone(),
         },
@@ -576,6 +578,19 @@ async fn fresh_env() -> TestEnv {
 fn unique() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// A token no other run picks: nanoseconds since the Unix epoch. devenv's
+/// Postgres and RustFS keep every database and bucket a run gives them and
+/// process ids restart, so the name needs this to stay new across runs.
+fn run_token() -> u128 {
+    static TOKEN: OnceLock<u128> = OnceLock::new();
+    *TOKEN.get_or_init(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the clock reads past the Unix epoch")
+            .as_nanos()
+    })
 }
 
 async fn admin_connection() -> sqlx::PgConnection {
@@ -973,10 +988,16 @@ async fn fresh_worker_migrates_creates_the_bucket_and_registers_firstview() {
 async fn a_database_with_a_newer_migration_still_starts_and_crawls() {
     let env = fresh_env().await;
     apply_migrations(&env.settings, None).await;
+    let newer = embedded_versions()
+        .into_iter()
+        .max()
+        .expect("an embedded migration")
+        + 1;
     sqlx::query(
         "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
-         VALUES (28, 'a migration newer than any this binary embeds', true, ''::bytea, 0)",
+         VALUES ($1, 'a migration newer than any this binary embeds', true, ''::bytea, 0)",
     )
+    .bind(newer)
     .execute(&mut connection(&env.settings).await)
     .await
     .expect("record a migration newer than any this binary embeds");
@@ -993,7 +1014,7 @@ async fn a_database_with_a_newer_migration_still_starts_and_crawls() {
     assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
 
     let mut expected = embedded_versions();
-    expected.push(28);
+    expected.push(newer);
     assert_eq!(
         migrated_versions(&env.settings).await,
         expected,
@@ -1129,8 +1150,8 @@ fn settings_without_postgres() -> Settings {
         s3_endpoint: "http://127.0.0.1:1".to_string(),
         s3_region: "us-east-1".to_string(),
         s3_bucket: "runway".to_string(),
-        s3_access_key_id: services().access_key.clone(),
-        s3_secret_access_key: services().secret_key.clone(),
+        s3_access_key_id: "runway".to_string(),
+        s3_secret_access_key: "runway-secret".to_string(),
     }
 }
 

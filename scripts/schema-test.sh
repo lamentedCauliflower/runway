@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The schema test harness.
 #
-#   nix run .            (from the repository root; supplies sqlx-cli)
+#   nix run .#schema-test  (from the repository root; supplies sqlx-cli)
 #   ./scripts/schema-test.sh  (with sqlx and docker already on PATH)
 #
 # It starts a fresh postgres:18 container and runs two databases in it.
@@ -60,7 +60,7 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 command -v docker >/dev/null || fail "docker is not on PATH"
-command -v sqlx >/dev/null || fail "sqlx is not on PATH; run 'nix run .' from the repository root instead"
+command -v sqlx >/dev/null || fail "sqlx is not on PATH; run 'nix run .#schema-test' from the repository root instead"
 
 migration_files=("$MIGRATIONS_DIR"/*.sql)
 [ "${#migration_files[@]}" -gt 0 ] || fail "no migrations in $MIGRATIONS_DIR"

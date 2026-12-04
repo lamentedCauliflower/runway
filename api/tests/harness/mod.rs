@@ -10,18 +10,22 @@
 use std::process::{ExitStatus, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::StatusCode;
 use runway_storage::{Settings, Storage};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use tokio::process::{Child, Command};
 
 /// The role devenv's Postgres creates, which owns the database and may create
 /// each test's own.
 const DATABASE_USER: &str = "runway";
+
+/// The migrations this test binary embeds, beside the API binary's own.
+static MIGRATIONS: Migrator = sqlx::migrate!("../migrations");
 
 /// A password hash the `argon2id_phc` domain accepts; tests never sign in.
 const PASSWORD_HASH: &str =
@@ -72,10 +76,12 @@ pub struct TestEnv {
 
 pub async fn fresh_env() -> TestEnv {
     let services = services();
-    // The process id keeps two test binaries from naming the same database.
+    // The run token keeps a later run from naming an earlier run's database,
+    // and the process id the two test binaries apart.
     let process = std::process::id();
     let id = unique();
-    let database = format!("runway_api_test_{process}_{id}");
+    let run = run_token();
+    let database = format!("runway_api_test_{run}_{process}_{id}");
 
     let mut admin = admin_connection().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
@@ -87,7 +93,7 @@ pub async fn fresh_env() -> TestEnv {
         database_url: database_url(services, &database),
         s3_endpoint: services.s3_endpoint.clone(),
         s3_region: "us-east-1".to_string(),
-        s3_bucket: format!("runway-api-test-{process}-{id}"),
+        s3_bucket: format!("runway-api-test-{run}-{process}-{id}"),
         s3_access_key_id: services.access_key.clone(),
         s3_secret_access_key: services.secret_key.clone(),
     };
@@ -113,6 +119,19 @@ fn unique() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// A token no other run picks: nanoseconds since the Unix epoch. devenv's
+/// Postgres and RustFS keep every database and bucket a run gives them and
+/// process ids restart, so the name needs this to stay new across runs.
+fn run_token() -> u128 {
+    static TOKEN: OnceLock<u128> = OnceLock::new();
+    *TOKEN.get_or_init(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the clock reads past the Unix epoch")
+            .as_nanos()
+    })
+}
+
 async fn admin_connection() -> sqlx::PgConnection {
     <sqlx::PgConnection as sqlx::Connection>::connect(&database_url(services(), "runway"))
         .await
@@ -123,18 +142,21 @@ async fn admin_connection() -> sqlx::PgConnection {
 /// test adds the API settings it cares about. It starts with a clean
 /// environment, so a `RUNWAY_*` setting the runner exports (`devenv test`
 /// exports three) cannot reach it.
-pub fn command(env: &TestEnv) -> Command {
+pub fn command(test_env: &TestEnv) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_runway-api"));
     command
         .env_clear()
-        .env("DATABASE_URL", &env.settings.database_url)
-        .env("RUNWAY_S3_ENDPOINT", &env.settings.s3_endpoint)
-        .env("RUNWAY_S3_REGION", &env.settings.s3_region)
-        .env("RUNWAY_S3_BUCKET", &env.settings.s3_bucket)
-        .env("RUNWAY_S3_ACCESS_KEY_ID", &env.settings.s3_access_key_id)
+        .env("DATABASE_URL", &test_env.settings.database_url)
+        .env("RUNWAY_S3_ENDPOINT", &test_env.settings.s3_endpoint)
+        .env("RUNWAY_S3_REGION", &test_env.settings.s3_region)
+        .env("RUNWAY_S3_BUCKET", &test_env.settings.s3_bucket)
+        .env(
+            "RUNWAY_S3_ACCESS_KEY_ID",
+            &test_env.settings.s3_access_key_id,
+        )
         .env(
             "RUNWAY_S3_SECRET_ACCESS_KEY",
-            &env.settings.s3_secret_access_key,
+            &test_env.settings.s3_secret_access_key,
         )
         .env("RUST_LOG", "info");
     command
@@ -635,6 +657,17 @@ pub async fn migrated_versions(env: &TestEnv) -> Vec<i64> {
         .fetch_all(&env.pool)
         .await
         .expect("read _sqlx_migrations")
+}
+
+/// The version a newer release's migration would have: one above every
+/// migration this binary embeds.
+pub fn newer_migration_version() -> i64 {
+    MIGRATIONS
+        .iter()
+        .map(|migration| migration.version)
+        .max()
+        .expect("the binary embeds at least one migration")
+        + 1
 }
 
 /// Record a migration newer than any the binary embeds, as a newer release
