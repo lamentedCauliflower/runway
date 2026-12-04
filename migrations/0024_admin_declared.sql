@@ -20,15 +20,14 @@
 --     {admin_id}  PRIMARY KEY (admin_declared_pkey): at most one Declared mark
 --                 per Admin.
 --   Functional dependencies
---     The attributes are {admin_id}. A one-attribute relation has exactly one
---     FD, the trivial admin_id -> admin_id: the key determines itself and no
---     other left side exists, so every FD is trivial and every nontrivial FD
---     holds only in the empty relation. Every left side of a nontrivial FD is
---     then a superkey, so the table is in BCNF.
+--     The attributes are {admin_id}, so the only FD is the trivial
+--     admin_id -> admin_id: a superkey determines itself, and there is no other
+--     left side over one attribute. Every FD that holds is therefore trivial,
+--     and the table is in BCNF.
 --   Join dependencies
 --     The attributes are {admin_id}, so the only JD is the trivial
---     *[{admin_id}], whose sole component is a superkey; no nontrivial JD
---     exists over one attribute. The table is in 5NF.
+--     *[{admin_id}], whose sole component is a superkey. No nontrivial JD
+--     exists over one attribute, so the table is in 5NF.
 --   Domain-key normal form
 --     The table's own constraints are its domain (admin_id is a bigint naming
 --     an admin.id) and its key, and DKNF admits exactly those: every attribute
@@ -186,7 +185,7 @@ DROP FUNCTION refuse_admin_disabled_change();
 -- A disable lasts until the Admin is declared. It can be neither updated nor
 -- truncated, and it is deleted only for a Declared Admin, which is exactly what
 -- declaring does.
-CREATE FUNCTION refuse_admin_disabled_change() RETURNS trigger
+CREATE FUNCTION refuse_admin_disabled_until_declared() RETURNS trigger
   LANGUAGE plpgsql
 AS $$
 BEGIN
@@ -211,7 +210,7 @@ $$;
 
 CREATE TRIGGER admin_disabled_until_declared
   BEFORE UPDATE OR DELETE ON admin_disabled
-  FOR EACH ROW EXECUTE FUNCTION refuse_admin_disabled_change();
+  FOR EACH ROW EXECUTE FUNCTION refuse_admin_disabled_until_declared();
 
 CREATE FUNCTION refuse_admin_disabled_truncate() RETURNS trigger
   LANGUAGE plpgsql
