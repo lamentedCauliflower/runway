@@ -296,7 +296,21 @@ BEGIN
 END
 $$;
 
--- TRUNCATE cannot undeclare every Client at once, by a statement-level trigger.
+-- TRUNCATE cannot undeclare every Client at once. Since 0027,
+-- api_key_declared_client_id_fkey refers to client_declared, so PostgreSQL
+-- refuses the TRUNCATE itself (0A000) before any trigger runs.
+DO $$
+BEGIN
+  PERFORM pg_temp.refused(
+    'TRUNCATE client_declared',
+    '0A000', '');
+END
+$$;
+
+-- With nothing referring to client_declared, 0026's statement-level trigger
+-- still refuses it. The DROP is rolled back with the rest of this file, and
+-- no assertion below writes an api_key_declared row.
+ALTER TABLE api_key_declared DROP CONSTRAINT api_key_declared_client_id_fkey;
 DO $$
 BEGIN
   PERFORM pg_temp.refused(
