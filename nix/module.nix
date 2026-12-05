@@ -74,7 +74,9 @@ let
   credentials = [
     "s3-secret:${cfg.s3.secretAccessKeyFile}"
   ]
-  ++ lib.optional (!cfg.database.createLocally) "database-url:${cfg.database.urlFile}";
+  ++ lib.optional (
+    !cfg.database.createLocally && cfg.database.urlFile != null
+  ) "database-url:${cfg.database.urlFile}";
 
   # The README's `runway-api` settings that belong to the API alone. Unlike
   # the binary, the module listens on loopback by default.

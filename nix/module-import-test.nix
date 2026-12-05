@@ -78,6 +78,19 @@ let
     && lib.any (
       assertion: !assertion.assertion && lib.hasInfix option assertion.message
     ) config.assertions;
+
+  # The external mode's wrapper scripts are new code; referencing them builds
+  # them, and their build runs shellcheck over the credential reads. A file in
+  # `buildInputs` would be sourced by the stdenv, so the paths go in the text.
+  externalScripts = [
+    external.systemd.services.runway-worker.serviceConfig.ExecStart
+    external.systemd.services.runway-api.serviceConfig.ExecStart
+    "${
+      lib.findFirst (
+        package: package.name == "runway-create-admin"
+      ) (throw "the API enabled no runway-create-admin command") external.environment.systemPackages
+    }/bin/runway-create-admin"
+  ];
 in
 assert lib.assertMsg (!bare.services.postgresql.enable) "importing the module enabled Postgres";
 assert lib.assertMsg (!bare.services.rustfs.enable) "importing the module enabled RustFS";
@@ -128,6 +141,19 @@ assert lib.assertMsg (
 assert lib.assertMsg (
   !(external.systemd.services.runway-api.environment ? DATABASE_URL)
 ) "the API set DATABASE_URL in its environment instead of reading the credential";
+assert lib.assertMsg (lib.all
+  (
+    unit:
+    unit.environment.RUNWAY_S3_ENDPOINT == "https://s3.example.com"
+    && unit.environment.RUNWAY_S3_REGION == "us-east-1"
+    && unit.environment.RUNWAY_S3_BUCKET == "runway"
+    && unit.environment.RUNWAY_S3_ACCESS_KEY_ID == "runway"
+  )
+  [
+    external.systemd.services.runway-worker
+    external.systemd.services.runway-api
+  ]
+) "a unit did not use the configured external S3";
 assert lib.assertMsg (
   !(lib.elem "postgresql.service" external.systemd.services.runway-worker.wants)
   && !(lib.elem "rustfs.service" external.systemd.services.runway-worker.wants)
@@ -149,4 +175,7 @@ assert lib.assertMsg (failsWith missingDatabaseUrlFile "services.runway.database
 assert lib.assertMsg (failsWith missingS3Endpoint "services.runway.s3.endpoint")
   "an external S3 with no endpoint must fail its assertion, naming the option";
 
-pkgs.runCommand "runway-module-import" { } "touch $out"
+pkgs.runCommand "runway-module-import" { } ''
+  ${lib.concatMapStringsSep "\n" (script: "test -x ${script}") externalScripts}
+  touch $out
+''
