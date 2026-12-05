@@ -6,30 +6,93 @@
   self,
 }:
 let
-  bare =
-    (pkgs.nixos {
-      imports = [ self.nixosModules.default ];
-      system.stateVersion = "25.11";
-      # Enough of a host to evaluate its toplevel, and so its assertions.
-      fileSystems."/".device = "/dev/null";
-      fileSystems."/".fsType = "ext4";
-      boot.loader.grub.devices = [ "/dev/sda" ];
-    }).config;
+  # Enough of a host to evaluate its toplevel, and so its assertions.
+  host =
+    extra:
+    (pkgs.nixos (
+      lib.recursiveUpdate {
+        imports = [ self.nixosModules.default ];
+        system.stateVersion = "25.11";
+        fileSystems."/".device = "/dev/null";
+        fileSystems."/".fsType = "ext4";
+        boot.loader.grub.devices = [ "/dev/sda" ];
+      } extra
+    )).config;
+
+  bare = host { };
 
   # An API-only host takes the module's loopback defaults, brings the local
   # stack with it, and opens no firewall port.
-  api =
-    (pkgs.nixos {
-      imports = [ self.nixosModules.default ];
-      system.stateVersion = "25.11";
-      services.runway = {
-        api.enable = true;
-        s3.secretAccessKeyFile = "/run/keys/runway-s3-secret";
+  api = host {
+    services.runway = {
+      api.enable = true;
+      s3.secretAccessKeyFile = "/run/keys/runway-s3-secret";
+    };
+  };
+
+  # Both services external: no local Postgres or RustFS, and both units take
+  # their secrets through credentials.
+  external = host {
+    services.runway = {
+      worker.enable = true;
+      api.enable = true;
+      database = {
+        createLocally = false;
+        urlFile = "/run/keys/runway-database-url";
       };
-      fileSystems."/".device = "/dev/null";
-      fileSystems."/".fsType = "ext4";
-      boot.loader.grub.devices = [ "/dev/sda" ];
-    }).config;
+      s3 = {
+        createLocally = false;
+        endpoint = "https://s3.example.com";
+        secretAccessKeyFile = "/run/keys/runway-s3-secret";
+      };
+    };
+  };
+
+  # An external database with no URL file, and an external S3 with no
+  # endpoint: both must fail evaluation.
+  missingDatabaseUrlFile = host {
+    services.runway = {
+      worker.enable = true;
+      database.createLocally = false;
+      s3.secretAccessKeyFile = "/run/keys/runway-s3-secret";
+    };
+  };
+
+  missingS3Endpoint = host {
+    services.runway = {
+      worker.enable = true;
+      s3 = {
+        createLocally = false;
+        secretAccessKeyFile = "/run/keys/runway-s3-secret";
+      };
+    };
+  };
+
+  hasCredential =
+    unit: name:
+    lib.any (credential: lib.hasPrefix "${name}:" credential) unit.serviceConfig.LoadCredential;
+
+  failsWith =
+    config: option:
+    !(builtins.tryEval config.system.build.toplevel.drvPath).success
+    && lib.any (
+      assertion: !assertion.assertion && lib.hasInfix option assertion.message
+    ) config.assertions;
+
+  createAdmin = lib.findFirst (
+    package: package.name == "runway-create-admin"
+  ) (throw "the API enabled no runway-create-admin command") external.environment.systemPackages;
+
+  # The external mode's wrapper scripts are new code; referencing them builds
+  # them, and their build runs shellcheck over the credential reads. A file in
+  # `buildInputs` would be sourced by the stdenv, so the paths go in the text.
+  externalScripts = [
+    external.systemd.services.runway-worker.serviceConfig.ExecStart
+    external.systemd.services.runway-api.serviceConfig.ExecStart
+    "${createAdmin}/bin/runway-create-admin"
+  ];
+
+  loadCredentialFlag = credential: "--property=${lib.escapeShellArg "LoadCredential=${credential}"}";
 in
 assert lib.assertMsg (!bare.services.postgresql.enable) "importing the module enabled Postgres";
 assert lib.assertMsg (!bare.services.rustfs.enable) "importing the module enabled RustFS";
@@ -54,4 +117,77 @@ assert lib.assertMsg (
   api.networking.firewall.allowedTCPPortRanges == [ ]
 ) "the module opened a firewall TCP port range";
 assert lib.assertMsg (lib.isDerivation api.system.build.toplevel) "an API-only host must evaluate";
-pkgs.runCommand "runway-module-import" { } "touch $out"
+
+# Both services external: neither local service is configured, and each unit
+# takes the database URL and the S3 secret as credentials.
+assert lib.assertMsg (
+  !external.services.postgresql.enable
+) "an external database still enabled the local Postgres";
+assert lib.assertMsg (
+  !external.services.rustfs.enable
+) "an external S3 still enabled the local RustFS";
+assert lib.assertMsg (
+  !(external.systemd.services ? runway-rustfs-environment)
+) "an external S3 still set up the local RustFS environment file";
+assert lib.assertMsg (hasCredential external.systemd.services.runway-worker "database-url")
+  "the Worker did not take its DATABASE_URL as a credential";
+assert lib.assertMsg (hasCredential external.systemd.services.runway-worker "s3-secret")
+  "the Worker did not take its S3 secret as a credential";
+assert lib.assertMsg (hasCredential external.systemd.services.runway-api "database-url")
+  "the API did not take its DATABASE_URL as a credential";
+assert lib.assertMsg (hasCredential external.systemd.services.runway-api "s3-secret")
+  "the API did not take its S3 secret as a credential";
+assert lib.assertMsg (
+  !(external.systemd.services.runway-worker.environment ? DATABASE_URL)
+) "the Worker set DATABASE_URL in its environment instead of reading the credential";
+assert lib.assertMsg (
+  !(external.systemd.services.runway-api.environment ? DATABASE_URL)
+) "the API set DATABASE_URL in its environment instead of reading the credential";
+assert lib.assertMsg (lib.all
+  (
+    unit:
+    unit.environment.RUNWAY_S3_ENDPOINT == "https://s3.example.com"
+    && unit.environment.RUNWAY_S3_REGION == "us-east-1"
+    && unit.environment.RUNWAY_S3_BUCKET == "runway"
+    && unit.environment.RUNWAY_S3_ACCESS_KEY_ID == "runway"
+  )
+  [
+    external.systemd.services.runway-worker
+    external.systemd.services.runway-api
+  ]
+) "a unit did not use the configured external S3";
+assert lib.assertMsg (
+  !(lib.elem "postgresql.service" external.systemd.services.runway-worker.wants)
+  && !(lib.elem "rustfs.service" external.systemd.services.runway-worker.wants)
+  && !(lib.elem "postgresql.service" external.systemd.services.runway-worker.after)
+  && !(lib.elem "rustfs.service" external.systemd.services.runway-worker.after)
+) "the Worker orders after a local service the host does not run";
+assert lib.assertMsg (
+  !(lib.elem "postgresql.service" external.systemd.services.runway-api.wants)
+  && !(lib.elem "rustfs.service" external.systemd.services.runway-api.wants)
+  && !(lib.elem "postgresql.service" external.systemd.services.runway-api.after)
+  && !(lib.elem "rustfs.service" external.systemd.services.runway-api.after)
+) "the API orders after a local service the host does not run";
+assert lib.assertMsg (lib.isDerivation external.system.build.toplevel)
+  "a host with both services external must evaluate";
+
+# Impossible combinations fail evaluation, naming the option.
+assert lib.assertMsg (failsWith missingDatabaseUrlFile "services.runway.database.urlFile")
+  "an external database with no urlFile must fail its assertion, naming the option";
+assert lib.assertMsg (failsWith missingS3Endpoint "services.runway.s3.endpoint")
+  "an external S3 with no endpoint must fail its assertion, naming the option";
+
+# systemd reads one `LoadCredential=` assignment as one `ID:PATH`, so the
+# transient `create-admin` unit needs one flag per credential: joined, the
+# second is read as part of the first's path, and neither can be loaded.
+assert lib.assertMsg
+  (lib.hasInfix (loadCredentialFlag "s3-secret:/run/keys/runway-s3-secret") createAdmin.text)
+  "the create-admin command does not pass the S3 secret as its own LoadCredential";
+assert lib.assertMsg
+  (lib.hasInfix (loadCredentialFlag "database-url:/run/keys/runway-database-url") createAdmin.text)
+  "the create-admin command does not pass the database URL as its own LoadCredential";
+
+pkgs.runCommand "runway-module-import" { } ''
+  ${lib.concatMapStringsSep "\n" (script: "test -x ${script}") externalScripts}
+  touch $out
+''

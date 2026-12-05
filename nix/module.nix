@@ -62,10 +62,21 @@ let
   };
 
   # Locally both services connect over Postgres's Unix socket with peer
-  # authentication, as the OS user `runway`: no password, no secret.
-  databaseEnvironment = {
+  # authentication, as the OS user `runway`: no password, no secret. An
+  # external database's URL may hold a password, so it is read at run time
+  # from the Operator's file through a credential, not from the environment.
+  databaseEnvironment = lib.optionalAttrs cfg.database.createLocally {
     DATABASE_URL = "postgres:///${databaseName}?host=/run/postgresql&user=${databaseName}";
   };
+
+  # The credentials every unit and the administrative command take from the
+  # Operator's files. Their values never enter the Nix store.
+  credentials = [
+    "s3-secret:${cfg.s3.secretAccessKeyFile}"
+  ]
+  ++ lib.optional (
+    !cfg.database.createLocally && cfg.database.urlFile != null
+  ) "database-url:${cfg.database.urlFile}";
 
   # The README's `runway-api` settings that belong to the API alone. Unlike
   # the binary, the module listens on loopback by default.
@@ -109,6 +120,12 @@ let
       text = ''
         export RUNWAY_S3_SECRET_ACCESS_KEY
         RUNWAY_S3_SECRET_ACCESS_KEY="$(cat "$CREDENTIALS_DIRECTORY/s3-secret")"
+      ''
+      + lib.optionalString (!cfg.database.createLocally) ''
+        export DATABASE_URL
+        DATABASE_URL="$(cat "$CREDENTIALS_DIRECTORY/database-url")"
+      ''
+      + ''
         exec ${lib.getExe' cfg.package binary} "$@"
       '';
     };
@@ -125,10 +142,15 @@ let
     else
       toString value;
 
+  # systemd reads one `--property=NAME=VALUE` as one value: a `LoadCredential`
+  # takes one `ID:PATH` per flag, so a list setting needs a flag per element.
   systemdProperties =
     properties:
     lib.concatMapStringsSep " " (
-      name: "--property=${lib.escapeShellArg "${name}=${systemdValue properties.${name}}"}"
+      name:
+      lib.concatMapStringsSep " " (
+        value: "--property=${lib.escapeShellArg "${name}=${systemdValue value}"}"
+      ) (lib.toList properties.${name})
     ) (lib.attrNames properties);
 
   environmentFlags =
@@ -158,7 +180,7 @@ let
               DynamicUser = true;
               User = databaseName;
               Group = databaseName;
-              LoadCredential = "s3-secret:${cfg.s3.secretAccessKeyFile}";
+              LoadCredential = credentials;
             }
             // hardening
           )
@@ -191,16 +213,29 @@ in
       description = "The runway package, holding `runway-worker` and `runway-api`.";
     };
 
-    database.createLocally = lib.mkOption {
-      type = lib.types.bool;
-      default = true;
-      description = ''
-        Set up Postgres 18 on this host, with a `runway` database and role,
-        and let the services connect over its Unix socket with peer
-        authentication. The services' `DATABASE_URL` is always this host's
-        socket: there is no option yet to point it at a Postgres elsewhere,
-        so turning this off leaves them without a database.
-      '';
+    database = {
+      createLocally = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Set up Postgres 18 on this host, with a `runway` database and role,
+          and let the services connect over its Unix socket with peer
+          authentication. Turn it off to use a Postgres elsewhere, whose
+          `DATABASE_URL` the services read from `database.urlFile`.
+        '';
+      };
+
+      urlFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          Absolute path of a file holding the `DATABASE_URL` to use when
+          `database.createLocally` is off. It may hold a password, so it is
+          handed to the services with `LoadCredential` and read at run time:
+          its value never enters the Nix store.
+        '';
+        example = "/run/keys/runway-database-url";
+      };
     };
 
     s3 = {
@@ -454,6 +489,18 @@ in
             services.runway.s3.createLocally is off.
           '';
         }
+        {
+          assertion = cfg.database.createLocally || cfg.database.urlFile != null;
+          message = ''
+            services.runway.database.urlFile must name the file that holds
+            the DATABASE_URL when services.runway.database.createLocally is
+            off.
+          '';
+        }
+        {
+          assertion = cfg.database.urlFile == null || lib.hasPrefix "/" cfg.database.urlFile;
+          message = "services.runway.database.urlFile must be an absolute path.";
+        }
       ];
     })
 
@@ -516,7 +563,7 @@ in
           User = databaseName;
           Group = databaseName;
           ExecStart = lib.getExe workerStart;
-          LoadCredential = [ "s3-secret:${cfg.s3.secretAccessKeyFile}" ];
+          LoadCredential = credentials;
           Restart = "on-failure";
           RestartSec = "5s";
         }
@@ -541,7 +588,7 @@ in
           User = databaseName;
           Group = databaseName;
           ExecStart = lib.getExe apiStart;
-          LoadCredential = [ "s3-secret:${cfg.s3.secretAccessKeyFile}" ];
+          LoadCredential = credentials;
           Restart = "on-failure";
           RestartSec = "5s";
         }
