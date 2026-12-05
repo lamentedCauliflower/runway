@@ -222,10 +222,14 @@ The host's flake takes runway as an input and adds its module:
 }
 ```
 
-`hardware-configuration.nix` is the file `nixos-generate-config` writes on the host, with its root file system and boot loader: every NixOS host needs them and the module sets neither. `configuration.nix` runs the Worker and `runway-api` on the host's own Postgres 18 and RustFS, behind a reverse proxy:
+`hardware-configuration.nix` is the file `nixos-generate-config` writes on the host, with its root file system and kernel modules. `configuration.nix` sets the boot loader, which every NixOS host needs and the module does not set (the example is for an EFI host; on a BIOS host set `boot.loader.grub.devices = [ "/dev/sda" ];` instead), and runs the Worker and `runway-api` on the host's own Postgres 18 and RustFS, behind a reverse proxy:
 
 ```nix
 {
+  boot.loader.systemd-boot.enable = true;
+  boot.loader.efi.canTouchEfiVariables = true;
+  system.stateVersion = "25.11";
+
   services.runway = {
     worker.enable = true;
     api = {
