@@ -2826,6 +2826,11 @@ async fn a_refresh_discovers_an_image_collection_added_to_a_later_listing_page()
     worker.until_step("refresh").await;
     worker.until_step("fetch").await;
 
+    // The Refresh logs its step before it walks the listings again, so the
+    // read after the step races the walk's writes under load.
+    wait_for_new_image_collection(&storage, "9001").await;
+    wait_for_collection_requests(&fake, "9001", 0).await;
+
     let designers = storage.designers().await.expect("read the Designers");
     assert!(
         image_collection_refs(&storage, &designers)
@@ -3726,6 +3731,27 @@ async fn wait_for_collection_requests(fake: &FakeFirstView, reference: &str, bef
         assert!(
             Instant::now() < deadline,
             "the Worker never requested Image Collection {reference} again"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Wait until a Refresh has stored an Image Collection. The Refresh logs its
+/// step before it walks the listings again, so a read after the step can race
+/// the walk's writes.
+async fn wait_for_new_image_collection(storage: &Storage, reference: &str) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let designers = storage.designers().await.expect("read the Designers");
+        if image_collection_refs(storage, &designers)
+            .await
+            .contains(&reference.to_string())
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the Refresh discovers the row added since the first walk"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
