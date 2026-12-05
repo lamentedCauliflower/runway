@@ -52,30 +52,30 @@ It connects to Postgres and S3 as the Worker does, waiting for them if they do n
 
 These are all the environment variables the Worker reads. A duration is [humantime](https://docs.rs/humantime) syntax, such as `500ms`, `30s`, `5m`, `6h`, `7d` or `1h 30m`, and must be longer than zero.
 
-| Variable | Default | Meaning |
-| --- | --- | --- |
-| `DATABASE_URL` | required | Postgres connection URL. |
-| `RUNWAY_S3_ENDPOINT` | required | URL of the S3 service, such as `http://rustfs:9000`. |
-| `RUNWAY_S3_ACCESS_KEY_ID` | required | S3 access key. |
-| `RUNWAY_S3_SECRET_ACCESS_KEY` | required | S3 secret key. |
-| `RUNWAY_S3_REGION` | `us-east-1` | S3 region. |
-| `RUNWAY_S3_BUCKET` | `runway` | Bucket for the Renditions; the Worker creates it when it is missing. |
-| `RUNWAY_STORAGE_BUDGET` | unset: no limit | The Storage Budget: a whole number of bytes, or a whole number with a suffix. `KB`, `MB`, `GB` and `TB` are powers of 1000; `KiB`, `MiB`, `GiB` and `TiB` are powers of 1024. Suffixes are case-sensitive and there are no fractions: `10GB` and `500GiB` are valid, `1.5TB` and `10gb` are not. |
-| `RUNWAY_CRAWL_ORDER` | `oldest` | The Crawl Order: `oldest` (oldest Season first) or `random`. |
-| `RUNWAY_CRAWL_SEED` | `0` | The seed of `random`: a whole number from 0 to 2^64 − 1. `oldest` ignores it. |
-| `RUNWAY_CONCURRENCY` | `8` | Most requests in flight to the Source, and the tasks each of the Fetch and download pools runs. The two pools together never exceed it in requests. At least 1. |
-| `RUNWAY_REQUEST_TIMEOUT` | `30s` | How long one request to the Source may take. A timeout counts as push-back. |
-| `RUNWAY_USER_AGENT` | `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36` | The User-Agent of every request to the Source. |
-| `RUNWAY_FIRSTVIEW_BASE_URL` | `https://www.firstview.com` | firstVIEW's address. The tests point it at the fake firstVIEW. |
-| `RUNWAY_MAX_ATTEMPTS` | `5` | Tries of one unit before it is marked failed. At least 1. |
-| `RUNWAY_BACKOFF_BASE` | `1s` | Base of the retry backoff and of the pause after push-back. |
-| `RUNWAY_BACKOFF_CAP` | `5m` | The most the retry backoff or the pause after push-back may grow to. |
-| `RUNWAY_LEASE_DURATION` | `5m` | How long a claimed unit stays leased before another claim may take it; this is how work left by a crash resumes. Keep it longer than a unit takes. |
-| `RUNWAY_REFRESH_INTERVAL` | `6h` | How long Fetch and the Image downloads run before the next Refresh, and how old a listing's last completed walk must be for that Refresh to walk it again. A backlog does not delay it. |
-| `RUNWAY_RECHECK_AGE` | `7d` | How old an Image Collection's last check must be for a Refresh to enqueue a Recheck of it. |
-| `RUNWAY_PROGRESS_INTERVAL` | `60s` | How often the Worker logs a progress line. |
-| `RUNWAY_HEARTBEAT_INTERVAL` | `5s` | How often the Worker writes its Heartbeat to Postgres. |
-| `RUST_LOG` | `info` | The log filter, in [`EnvFilter` syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html), such as `warn` or `runway_worker=debug`. |
+| Variable | Module option | Default | Meaning |
+| --- | --- | --- | --- |
+| `DATABASE_URL` | `database.createLocally`, or `database.urlFile` | required | Postgres connection URL. |
+| `RUNWAY_S3_ENDPOINT` | `s3.endpoint` | required | URL of the S3 service, such as `http://rustfs:9000`. |
+| `RUNWAY_S3_ACCESS_KEY_ID` | `s3.accessKeyId` | required | S3 access key. |
+| `RUNWAY_S3_SECRET_ACCESS_KEY` | `s3.secretAccessKeyFile` | required | S3 secret key. |
+| `RUNWAY_S3_REGION` | `s3.region` | `us-east-1` | S3 region. |
+| `RUNWAY_S3_BUCKET` | `s3.bucket` | `runway` | Bucket for the Renditions; the Worker creates it when it is missing. |
+| `RUNWAY_STORAGE_BUDGET` | `worker.storageBudget` | unset: no limit | The Storage Budget: a whole number of bytes, or a whole number with a suffix. `KB`, `MB`, `GB` and `TB` are powers of 1000; `KiB`, `MiB`, `GiB` and `TiB` are powers of 1024. Suffixes are case-sensitive and there are no fractions: `10GB` and `500GiB` are valid, `1.5TB` and `10gb` are not. |
+| `RUNWAY_CRAWL_ORDER` | `worker.crawlOrder` | `oldest` | The Crawl Order: `oldest` (oldest Season first) or `random`. |
+| `RUNWAY_CRAWL_SEED` | `worker.crawlSeed` | `0` | The seed of `random`: a whole number from 0 to 2^64 − 1. `oldest` ignores it. |
+| `RUNWAY_CONCURRENCY` | `worker.concurrency` | `8` | Most requests in flight to the Source, and the tasks each of the Fetch and download pools runs. The two pools together never exceed it in requests. At least 1. |
+| `RUNWAY_REQUEST_TIMEOUT` | `worker.requestTimeout` | `30s` | How long one request to the Source may take. A timeout counts as push-back. |
+| `RUNWAY_USER_AGENT` | `worker.userAgent` | `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36` | The User-Agent of every request to the Source. |
+| `RUNWAY_FIRSTVIEW_BASE_URL` | `worker.firstViewBaseUrl` | `https://www.firstview.com` | firstVIEW's address. The tests point it at the fake firstVIEW. |
+| `RUNWAY_MAX_ATTEMPTS` | `worker.maxAttempts` | `5` | Tries of one unit before it is marked failed. At least 1. |
+| `RUNWAY_BACKOFF_BASE` | `worker.backoffBase` | `1s` | Base of the retry backoff and of the pause after push-back. |
+| `RUNWAY_BACKOFF_CAP` | `worker.backoffCap` | `5m` | The most the retry backoff or the pause after push-back may grow to. |
+| `RUNWAY_LEASE_DURATION` | `worker.leaseDuration` | `5m` | How long a claimed unit stays leased before another claim may take it; this is how work left by a crash resumes. Keep it longer than a unit takes. |
+| `RUNWAY_REFRESH_INTERVAL` | `worker.refreshInterval` | `6h` | How long Fetch and the Image downloads run before the next Refresh, and how old a listing's last completed walk must be for that Refresh to walk it again. A backlog does not delay it. |
+| `RUNWAY_RECHECK_AGE` | `worker.recheckAge` | `7d` | How old an Image Collection's last check must be for a Refresh to enqueue a Recheck of it. |
+| `RUNWAY_PROGRESS_INTERVAL` | `worker.progressInterval` | `60s` | How often the Worker logs a progress line. |
+| `RUNWAY_HEARTBEAT_INTERVAL` | `worker.heartbeatInterval` | `5s` | How often the Worker writes its Heartbeat to Postgres. |
+| `RUST_LOG` | `worker.logLevel` | `info` | The log filter, in [`EnvFilter` syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html), such as `warn` or `runway_worker=debug`. |
 
 Changing `RUNWAY_CRAWL_ORDER` or `RUNWAY_CRAWL_SEED` applies only to work enqueued afterwards. Work already queued keeps the key it was given, so a running crawl does not re-order what it has already discovered, fetched or queued to download.
 
@@ -85,46 +85,231 @@ The Worker reads every setting once, at startup: restart it to change one. The e
 
 These are all the environment variables `runway-api` reads. The first six are the Worker's, with the same meaning and defaults. Durations are as above. A setting it cannot parse makes `runway-api` exit non-zero and name the setting, and so does an address that is already in use. A wrong `DATABASE_URL` or S3 setting does not: it retries every second and logs `step: "storage"` with the error.
 
-| Variable | Default | Meaning |
-| --- | --- | --- |
-| `DATABASE_URL` | required | Postgres connection URL. |
-| `RUNWAY_S3_ENDPOINT` | required | URL of the S3 service. |
-| `RUNWAY_S3_ACCESS_KEY_ID` | required | S3 access key. |
-| `RUNWAY_S3_SECRET_ACCESS_KEY` | required | S3 secret key. |
-| `RUNWAY_S3_REGION` | `us-east-1` | S3 region. |
-| `RUNWAY_S3_BUCKET` | `runway` | The bucket the Rendition bytes are read from; `runway-api` creates it when it is missing. |
-| `RUNWAY_API_LISTEN` | `0.0.0.0:8080` | `host:port` the Catalogue API listens on. |
-| `RUNWAY_API_PUBLIC_URL` | `http://127.0.0.1:8080` | The absolute URL Clients reach the Catalogue API at. The `url` of every Rendition in a response is this, without a trailing slash, followed by `/v1/renditions/<sha256>`. The default works only on the machine that runs it: set it in production. |
-| `RUNWAY_API_CORS_ORIGINS` | empty: no CORS | Comma-separated `http` or `https` origins, such as `https://app.example.com,https://admin.example.com`, that a browser may call the Catalogue API from. The API answers them with CORS headers for `GET` and the `Authorization` header, with no credentials. |
-| `RUNWAY_ADMIN_LISTEN` | `127.0.0.1:8081` | `host:port` the Admin Console listens on. The default is loopback only; in a container set `0.0.0.0:8081` so that a published port reaches it, as `docker-compose.yml` does. |
-| `RUNWAY_ADMIN_SESSION_LIFETIME` | `12h` | How long an Admin's session stays live after sign-in. |
-| `RUNWAY_WORKER_DOWN_AFTER` | `30s` | How old a Worker's last Heartbeat may be before the Console marks it down. Keep it longer than `RUNWAY_HEARTBEAT_INTERVAL`. |
-| `RUST_LOG` | `info` | The log filter, as for the Worker. |
+| Variable | Module option | Default | Meaning |
+| --- | --- | --- | --- |
+| `DATABASE_URL` | `database.createLocally`, or `database.urlFile` | required | Postgres connection URL. |
+| `RUNWAY_S3_ENDPOINT` | `s3.endpoint` | required | URL of the S3 service. |
+| `RUNWAY_S3_ACCESS_KEY_ID` | `s3.accessKeyId` | required | S3 access key. |
+| `RUNWAY_S3_SECRET_ACCESS_KEY` | `s3.secretAccessKeyFile` | required | S3 secret key. |
+| `RUNWAY_S3_REGION` | `s3.region` | `us-east-1` | S3 region. |
+| `RUNWAY_S3_BUCKET` | `s3.bucket` | `runway` | The bucket the Rendition bytes are read from; `runway-api` creates it when it is missing. |
+| `RUNWAY_API_LISTEN` | `api.listen` | `0.0.0.0:8080` | `host:port` the Catalogue API listens on. |
+| `RUNWAY_API_PUBLIC_URL` | `api.publicUrl` | `http://127.0.0.1:8080` | The absolute URL Clients reach the Catalogue API at. The `url` of every Rendition in a response is this, without a trailing slash, followed by `/v1/renditions/<sha256>`. The default works only on the machine that runs it: set it in production. |
+| `RUNWAY_API_CORS_ORIGINS` | `api.corsOrigins` | empty: no CORS | Comma-separated `http` or `https` origins, such as `https://app.example.com,https://admin.example.com`, that a browser may call the Catalogue API from. The API answers them with CORS headers for `GET` and the `Authorization` header, with no credentials. |
+| `RUNWAY_ADMIN_LISTEN` | `api.adminListen` | `127.0.0.1:8081` | `host:port` the Admin Console listens on. The default is loopback only; the module keeps it so. |
+| `RUNWAY_ADMIN_SESSION_LIFETIME` | `api.sessionLifetime` | `12h` | How long an Admin's session stays live after sign-in. |
+| `RUNWAY_WORKER_DOWN_AFTER` | `api.workerDownAfter` | `30s` | How old a Worker's last Heartbeat may be before the Console marks it down. Keep it longer than `RUNWAY_HEARTBEAT_INTERVAL`. |
+| `RUST_LOG` | `api.logLevel` | `info` | The log filter, as for the Worker. |
 
-## Running with docker-compose
+## Developing with devenv
+
+[devenv](https://devenv.sh) is the development environment ([ADR 0012](docs/adr/0012-nix-flake-and-devenv-no-docker.md)). It needs `nix` with flakes. `devenv shell` gives the shell: Rust 1.99 with clippy and rustfmt, sqlx-cli 0.9 and the Nix linters (`nixfmt`, `statix`, `deadnix`). The workspace is at the repository root: `storage/` is the only crate that talks to Postgres or S3, `worker/` builds the `runway-worker` binary, and `api/` builds the `runway-api` binary.
 
 ```sh
-docker compose up
+devenv up
 ```
 
-This builds the image from the `Dockerfile` (the first build compiles the Rust workspace and takes a few minutes) and starts Postgres 18, RustFS 1.0.7, the Worker and `runway-api` (the `api` service, which runs `/usr/local/bin/runway-api` from the same image). There is no manual step: the Worker and `runway-api` wait for Postgres and RustFS, apply the migrations and create the bucket, and the Worker starts walking firstVIEW. Add `-d` to run in the background, and follow either with `docker compose logs -f worker` or `docker compose logs -f api`.
+`devenv up` starts the stack and runs in the foreground, so Ctrl-C stops it. It runs:
 
-`docker-compose.yml` gives the Worker its **test defaults**, which are not the Worker's own: a 10 GB Storage Budget (`RUNWAY_STORAGE_BUDGET=10GB`) and a random Crawl Order from a fixed seed (`RUNWAY_CRAWL_ORDER=random`, `RUNWAY_CRAWL_SEED=2026`), so a test crawl is bounded and repeatable. Each value is `${NAME:-default}`, so an environment variable of that name overrides it, for example `RUNWAY_STORAGE_BUDGET=50GB docker compose up`. Compose, not the Worker, reads `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY`, which default to `runway`, `runway`, `runway`, `runway` and `runway-secret`.
+- **Postgres 18**, with a `runway` role that owns the `runway` database. It listens on a Unix socket only, no TCP port; devenv exports `PGHOST` and `PGPORT`, and `DATABASE_URL` in the shell already names the database.
+- **RustFS**, the S3 service, on `127.0.0.1:9000`, and its console on `127.0.0.1:9001`. The access key is `runway` and the secret key `runway-secret`, and the shell exports `RUNWAY_S3_ENDPOINT`, `RUNWAY_S3_ACCESS_KEY_ID` and `RUNWAY_S3_SECRET_ACCESS_KEY` to match.
+- **The migrations**: a task runs `sqlx migrate run` once Postgres is up, because the `sqlx::query!` macros need the schema when the binaries compile.
+- **The Worker** (`cargo run --bin runway-worker`) and **`runway-api`** (`cargo run --bin runway-api`). The first start compiles the workspace and takes a few minutes. They wait for Postgres and RustFS, create the bucket, and the Worker starts walking firstVIEW.
 
-Compose publishes two ports, both on loopback only: **`127.0.0.1:8080`** is the Catalogue API and **`127.0.0.1:8081`** is the Admin Console. Postgres and RustFS publish none: the services reach each other on the compose network. The `api` service listens on `0.0.0.0` inside its container so that the published ports reach it, and sets `RUNWAY_API_PUBLIC_URL=http://127.0.0.1:8080`. It sets no `RUNWAY_API_CORS_ORIGINS`, so a browser on another origin cannot call it.
+**Ports.** The Catalogue API is on **`127.0.0.1:8080`** and the Admin Console on **`127.0.0.1:8081`**, both on loopback only, and `RUNWAY_API_PUBLIC_URL` is set to match. If a port is taken, devenv allocates the next free one; `devenv up --strict-ports` fails instead.
 
-### First Admin, first Client key
+**Test defaults.** The shell gives the Worker settings that are not its own, so a development crawl is bounded and repeatable: a 10 GB Storage Budget (`RUNWAY_STORAGE_BUDGET=10GB`) and a random Crawl Order from a fixed seed (`RUNWAY_CRAWL_ORDER=random`, `RUNWAY_CRAWL_SEED=2026`). To change one, put it in `devenv.local.nix`, which git ignores:
 
-With the stack up on a fresh checkout:
+```nix
+{ lib, ... }: { env.RUNWAY_STORAGE_BUDGET = lib.mkForce "50GB"; }
+```
+
+**Logs and stopping.** `devenv up -d` starts the same stack in the background. Then:
+
+```sh
+devenv processes list              # each process and its status
+devenv processes logs worker       # the last 100 lines of the Worker's log; -n sets the count
+devenv processes logs api
+devenv processes attach            # stream every process's status and logs until Ctrl-C
+devenv processes restart api
+devenv down                        # stop the processes
+```
+
+Each process's log is one JSON line per event, as described above. `devenv down` stops the Worker with SIGTERM, a clean stop. The data lives in `.devenv/state/`, so it survives a restart; remove that directory, with the stack stopped, for a fresh start.
+
+**Running a command against the stack.** With the stack up, `devenv shell -- <command>` runs it in the same environment, so `cargo test` and `cargo run --bin runway-api -- create-admin alice` reach the same Postgres and RustFS.
+
+**Regenerating `.sqlx`.** `.sqlx/` holds the offline query data, so the workspace builds with no database (`SQLX_OFFLINE=true cargo build --workspace`), and so does `nix build`. After adding or changing a `query!`, regenerate it against devenv's Postgres, with the stack up and the migrations applied, and commit the changed files in `.sqlx/` with the query:
+
+```sh
+devenv shell -- cargo sqlx prepare --workspace
+devenv shell -- cargo sqlx prepare --workspace --check   # what reviewers run
+```
+
+## Testing
+
+```sh
+devenv test
+```
+
+`devenv test` is the one check, for Agents, reviewers and developers alike. It starts Postgres and RustFS, but neither the Worker nor `runway-api`: the tests start their own binaries, and a test run never crawls the real firstVIEW. It then runs, in order, and stops at the first failure:
+
+1. `sqlx migrate run`, so the query macros compile;
+2. `cargo fmt --check`;
+3. `cargo clippy --workspace --all-targets -- -D warnings`;
+4. `cargo test --workspace`: the unit tests, the Worker's end-to-end tests in `worker/tests/worker.rs` and `runway-api`'s in `api/tests/*.rs`, one file per feature;
+5. `nix run .#schema-test`, the [schema harness](#testing-the-schema);
+6. the Nix linters: `nixfmt --check` on every tracked `.nix` file, `statix check .` and `deadnix --fail .`;
+7. `nix flake check`, which builds the `runway` package with its unit tests, proves the NixOS module imports and evaluates, and runs the NixOS VM test: a machine with the module's Worker and `runway-api` on local Postgres 18 and RustFS, which checks the Heartbeat, both loopback ports, the units' hardening and `runway-create-admin`.
+
+`nix flake check` and the schema harness test the tree that git tracks, so `git add` a new file before running them.
+
+**The end-to-end tests** run on the Postgres and RustFS of `devenv test`, or of `devenv up` when you run `cargo test` yourself in `devenv shell` (the stack must be up). Each test makes its own database and bucket on that stack, so tests share nothing, and runs the real `runway-worker` or `runway-api` binary with its settings in the environment. A Worker test asserts through the storage crate and S3. An API test, with the shared harness in `api/tests/harness/mod.rs`, seeds the catalogue through SQL and asserts only through HTTP on the two ports. `devenv shell -- cargo test --bins` runs only the unit tests, which need no services.
+
+**The fake firstVIEW.** The end-to-end tests crawl a fake firstVIEW: a small HTTP server in `worker/tests/worker.rs` on a loopback port, serving the trimmed, saved pages in `worker/tests/fixtures/firstview/` and JPEGs it generates. The tests point the Worker at it with `RUNWAY_FIRSTVIEW_BASE_URL`. It can answer slowly, answer 429 or 500, or serve a changed page, and it records every request. **Tests never contact the real firstVIEW.** A test that needs another page or behaviour adds it to the fake.
+
+## Deploying with the NixOS module
+
+Production is a NixOS host, and the flake is how it gets runway ([ADR 0012](docs/adr/0012-nix-flake-and-devenv-no-docker.md)). The flake's outputs are:
+
+- `packages.<system>.runway`, also the default package: `nix build` leaves `result/bin/runway-worker` and `result/bin/runway-api`. It is built from `.sqlx`, with no database.
+- `overlays.default`, which adds `pkgs.runway`.
+- `nixosModules.default`, which runs the Worker and `runway-api` as hardened systemd services.
+
+The module's options are under `services.runway`, and each setting in the [configuration tables](#configuration) names the option that sets it. Importing the module changes nothing: the Worker and the API are off until `worker.enable` and `api.enable` are set, and either one brings the local stack with it.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `worker.enable`, `api.enable` | off | Run the Worker, or `runway-api`, as a systemd service. `api.enable` also installs the `runway-create-admin` command. |
+| `package` | the flake's `runway` | The package that holds both binaries. |
+| `database.createLocally` | on | Set up Postgres 18 on this host with a `runway` database and role. |
+| `database.urlFile` | none | File that holds the `DATABASE_URL` of an external Postgres, used when `database.createLocally` is off. |
+| `s3.createLocally` | on | Set up RustFS on this host, on `127.0.0.1` only, with its console off. |
+| `s3.port` | `9000` | The port of the local RustFS. |
+| `s3.endpoint` | the local RustFS | URL of the S3 service; required when `s3.createLocally` is off. |
+| `s3.region`, `s3.bucket`, `s3.accessKeyId` | `us-east-1`, `runway`, `runway` | `RUNWAY_S3_REGION`, `RUNWAY_S3_BUCKET` and `RUNWAY_S3_ACCESS_KEY_ID`. The access key id is not a secret. |
+| `s3.secretAccessKeyFile` | none, required | File that holds the S3 secret key. |
+| `worker.*` | the Worker's own | The Worker's settings: `storageBudget`, `crawlOrder`, `crawlSeed`, `concurrency`, `requestTimeout`, `userAgent`, `firstViewBaseUrl`, `maxAttempts`, `backoffBase`, `backoffCap`, `leaseDuration`, `refreshInterval`, `recheckAge`, `progressInterval`, `heartbeatInterval` and `logLevel`. |
+| `api.*` | `runway-api`'s own, but on loopback | `listen`, `publicUrl`, `corsOrigins` (a list), `adminListen`, `sessionLifetime`, `workerDownAfter` and `logLevel`. |
+
+The module's defaults are the production ones: **no Storage Budget** (`worker.storageBudget = null`) and the **oldest Season first** (`worker.crawlOrder = "oldest"`). Unlike the binary, `api.listen` and `api.adminListen` default to loopback, `127.0.0.1:8080` and `127.0.0.1:8081`, and no option opens the firewall. Set `api.publicUrl`, whose default works only on the host itself.
+
+**Secrets.** The module never puts a secret in the Nix store. `s3.secretAccessKeyFile` and `database.urlFile` are absolute paths of files you put on the host by other means (a secrets manager, `agenix`, `sops-nix`, or by hand), readable by root. systemd hands them to each service with `LoadCredential`, and the local RustFS reads the S3 key from the same file. Do not set either option to a store path.
+
+### An example host
+
+The host's flake takes runway as an input and adds its module:
+
+```nix
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    runway.url = "git+https://<gitea-host>/ferro/runway";
+  };
+
+  outputs =
+    { nixpkgs, runway, ... }:
+    {
+      nixosConfigurations.catalogue = nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          runway.nixosModules.default
+          ./configuration.nix
+        ];
+      };
+    };
+}
+```
+
+`configuration.nix` runs the Worker and `runway-api` on the host's own Postgres 18 and RustFS, behind a reverse proxy:
+
+```nix
+{
+  services.runway = {
+    worker.enable = true;
+    api = {
+      enable = true;
+      publicUrl = "https://api.example.com";
+      corsOrigins = [ "https://app.example.com" ];
+    };
+    # holds the S3 secret key and nothing else; the local RustFS uses it too
+    s3.secretAccessKeyFile = "/run/keys/runway-s3-secret";
+  };
+
+  services.nginx = {
+    enable = true;
+    recommendedProxySettings = true; # sets X-Forwarded-Proto
+    virtualHosts."api.example.com" = {
+      enableACME = true;
+      forceSSL = true;
+      locations."/".proxyPass = "http://127.0.0.1:8080";
+    };
+  };
+  security.acme = {
+    acceptTerms = true;
+    defaults.email = "ops@example.com";
+  };
+  networking.firewall.allowedTCPPorts = [ 80 443 ];
+}
+```
+
+`nixos-rebuild switch --flake .#catalogue` deploys it. The Worker and `runway-api` run as `runway-worker.service` and `runway-api.service` under the dynamic user `runway`; both connect to the local Postgres over its Unix socket as the `runway` role, with no password. Follow them with `journalctl -u runway-worker -f` and `journalctl -u runway-api -f`. A stop sends SIGTERM and each exits 0.
+
+`overlays.default` is for a host that wants `pkgs.runway` from its own nixpkgs: add `nixpkgs.overlays = [ runway.overlays.default ];` and `services.runway.package = pkgs.runway;`. Without it the module uses the package the flake built with its own pinned nixpkgs.
+
+### An external Postgres or S3
+
+Each local service is switched off on its own. Turn off `database.createLocally` and the services read the Postgres URL from a file; turn off `s3.createLocally` and they use the S3 service you name:
+
+```nix
+{
+  services.runway = {
+    database = {
+      createLocally = false;
+      # holds postgres://runway:<password>@<postgres-host>:5432/runway
+      urlFile = "/run/keys/runway-database-url";
+    };
+    s3 = {
+      createLocally = false;
+      endpoint = "https://s3.example.com";
+      region = "eu-central-1";
+      bucket = "runway";
+      accessKeyId = "<access key id>";
+      secretAccessKeyFile = "/run/keys/runway-s3-secret";
+    };
+  };
+}
+```
+
+The module fails to evaluate when `s3.secretAccessKeyFile` is unset, when `s3.endpoint` is unset with `s3.createLocally` off, or when `database.urlFile` is unset with `database.createLocally` off. The URL file may hold a password, so it is read at run time and never enters the store.
+
+### Production: reverse proxy, Console and CDN
+
+- **Put a reverse proxy with TLS in front of the Catalogue API**, on the module's loopback port, `127.0.0.1:8080`, as the example does. The Catalogue API carries API keys and the Console carries sessions, and neither speaks TLS itself. The proxy must set `X-Forwarded-Proto: https`: the Console then marks its session cookie `Secure` (it is always `HttpOnly` and `SameSite=Strict`), and without the header the cookie is not `Secure`. Pass the `Sec-Fetch-Site` request header through unchanged: the Console uses it to refuse a sign-in from another site.
+- **Keep the Console's port on a private network.** Only Admins need it, and it is not behind the proxy's public name. The module's default, `127.0.0.1:8081`, is loopback only: reach it over an SSH tunnel, `ssh -L 8081:127.0.0.1:8081 <host>`, then open <http://127.0.0.1:8081/sign-in>. To reach it over a VPN or a private network instead, set `api.adminListen` to that interface's address, such as `10.0.0.5:8081`. Do not bind it to a public address: anyone who reaches the port can try to sign in.
+- **Set `api.publicUrl`** to the public `https://` URL of the Catalogue API, because Clients load Renditions from the `url` it builds. **Set `api.corsOrigins`** to the origins of the browser apps that call the API; leave it empty when only servers call it.
+- **Optionally put a CDN in front of `/v1/renditions/`.** A Rendition's URL holds its sha256, so its bytes never change: the API answers with `Cache-Control: public, max-age=31536000, immutable` and a strong `ETag`, and the URL needs no key. Everything else under `/v1` needs a key and must not be cached for other Clients, so route only `/v1/renditions/` through the CDN, on the host `api.publicUrl` names. **A Hidden Rendition stays in the CDN until you purge it** ([ADR 0007](docs/adr/0007-renditions-served-at-sha256-urls.md)): the API refuses it at once, with a 404 that is `no-store`, but copies in a CDN or a browser outlive that until they expire. Purge its `/v1/renditions/<sha256>` URL by hand.
+
+## First Admin, first Client key
+
+With the Worker and `runway-api` running, on a development stack or a deployed host:
 
 1. **Create the first Admin.** The password is read from stdin, not from an argument, and stored as an argon2id hash. A login is a lower-case ASCII letter, then up to 62 lower-case letters, digits, `.`, `_` or `-`.
 
+   On a deployed host, run the module's command as root. It runs `runway-api create-admin` as a transient unit with the API's user, settings and S3 credential:
+
    ```sh
-   printf '%s' 'a-long-password' | docker compose run --rm -T api create-admin alice
+   printf '%s' 'a-long-password' | sudo runway-create-admin alice
+   ```
+
+   In development, with `devenv up` running:
+
+   ```sh
+   printf '%s' 'a-long-password' | devenv shell -- cargo run --bin runway-api -- create-admin alice
    ```
 
    It prints `created Admin alice (id 1)`, and exits non-zero with the reason when the login is taken or invalid or the password is empty. Once one Admin exists, create more in the Console.
-2. **Sign in.** Open <http://127.0.0.1:8081/sign-in> and sign in as `alice`. The home page shows the Workers table.
+2. **Sign in.** Open the Console, <http://127.0.0.1:8081/sign-in> on the host or in development, and sign in as `alice`. The home page shows the Workers table.
 3. **Register a Client and issue its key.** Open **Clients**, register a Client (a lower-case ASCII letter, then up to 62 lower-case letters, digits, `_` or `-`), then issue it a key. **The full key is shown once**, in the response that issues it; afterwards only its first 8 characters, the prefix, are listed. A lost key cannot be recovered: revoke it and issue another. Revoking a key stops it at once.
 4. **Call the API** with the key:
 
@@ -134,134 +319,41 @@ With the stack up on a fresh checkout:
 
    A missing, unknown or revoked key answers 401. The endpoints, their parameters and responses are in the OpenAPI document, <http://127.0.0.1:8080/v1/openapi.json>, and its docs page, <http://127.0.0.1:8080/v1/docs>. The list is empty until the Worker has discovered Designers.
 
-Data lives in two named volumes: `runway_postgres-data` (the catalogue, the Admins, the Clients and their keys) and `runway_rustfs-data` (the Renditions). They survive `docker compose down`, and the next `docker compose up` resumes the crawl.
-
-**To stop cleanly,** run `docker compose stop` or `docker compose down`. Compose sends SIGTERM, the Worker stops as described above, `runway-api` stops serving, and each exits 0. `docker compose down --volumes` also deletes the data, for a fresh start.
-
-`depends_on` only waits for Postgres and RustFS to start, not to be healthy, because a container engine without systemd never runs health checks. The Worker and `runway-api` wait for both themselves.
-
-## Production settings
-
-Production is the same image with the Worker's own crawl defaults: **no Storage Budget** and the **oldest Season first**. Set the order explicitly, and leave the budget unset. With `docker run` or any other runner, the environment is:
-
-```sh
-DATABASE_URL=postgres://runway:<password>@<postgres-host>:5432/runway
-RUNWAY_S3_ENDPOINT=https://<s3-host>
-RUNWAY_S3_ACCESS_KEY_ID=<access key>
-RUNWAY_S3_SECRET_ACCESS_KEY=<secret key>
-RUNWAY_CRAWL_ORDER=oldest
-# RUNWAY_STORAGE_BUDGET is not set: no limit.
-```
-
-With `docker-compose.yml`, an override file removes the test defaults. Compose's `${NAME:-default}` also falls back to its default for an empty value, so `RUNWAY_STORAGE_BUDGET=` would still give 10 GB; the override unsets the variable instead (`!reset` needs Docker Compose 2.24.4 or later). Save it as `docker-compose.production.yml`:
-
-```yaml
-services:
-  worker:
-    environment:
-      RUNWAY_STORAGE_BUDGET: !reset null
-      RUNWAY_CRAWL_ORDER: oldest
-```
-
-```sh
-docker compose -f docker-compose.yml -f docker-compose.production.yml up -d
-```
-
-Set `POSTGRES_PASSWORD`, `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY` to real secrets before the first start: Postgres and RustFS keep the credentials they first started with in their volumes.
-
-### Production: `runway-api`
-
-`runway-api` is the same image with another entrypoint (`/usr/local/bin/runway-api`), and it needs the Worker's `DATABASE_URL` and S3 settings. In production:
-
-- **Put a reverse proxy with TLS in front of both ports.** The Catalogue API carries API keys and the Console carries sessions, and neither speaks TLS itself. The proxy must set `X-Forwarded-Proto: https`: the Console then marks its session cookie `Secure` (it is always `HttpOnly` and `SameSite=Strict`), and without the header the cookie is not `Secure`. Pass the `Sec-Fetch-Site` request header through unchanged: the Console uses it to refuse a sign-in from another site.
-- **Keep the Console's port on a private network.** Only Admins need it, and it is not behind the proxy's public name. Do not publish it to the internet: bind it to a loopback or private address, or reach it over a VPN or SSH tunnel. Anyone who reaches the port can try to sign in.
-- **Set `RUNWAY_API_PUBLIC_URL`** to the public `https://` URL of the Catalogue API, because Clients load Renditions from the `url` it builds. **Set `RUNWAY_API_CORS_ORIGINS`** to the origins of the browser apps that call the API; leave it empty when only servers call it.
-- **Optionally put a CDN in front of `/v1/renditions/`.** A Rendition's URL holds its sha256, so its bytes never change: the API answers with `Cache-Control: public, max-age=31536000, immutable` and a strong `ETag`, and the URL needs no key. Everything else under `/v1` needs a key and must not be cached for other Clients, so route only `/v1/renditions/` through the CDN, on the host `RUNWAY_API_PUBLIC_URL` names. **A Hidden Rendition stays in the CDN until you purge it** ([ADR 0007](docs/adr/0007-renditions-served-at-sha256-urls.md)): the API refuses it at once, with a 404 that is `no-store`, but copies in a CDN or a browser outlive that until they expire. Purge its `/v1/renditions/<sha256>` URL by hand.
-
-With `docker-compose.yml`, an override file sets them and replaces the published ports (`!override` needs Docker Compose 2.24.4 or later, like `!reset`). Add it to `docker-compose.production.yml` beside the Worker's entry:
-
-```yaml
-services:
-  api:
-    ports: !override
-      - "127.0.0.1:8080:8080"          # the proxy's upstream
-      - "<private-address>:8081:8081"  # the Console, on a private network only
-    environment:
-      RUNWAY_API_PUBLIC_URL: https://api.example.com
-      RUNWAY_API_CORS_ORIGINS: https://app.example.com
-```
-
-## Upgrading the deployed stack
-
-The Worker, Postgres and the bucket are deployed and hold the live catalogue, so a release upgrades them in place ([ADR 0005](docs/adr/0005-upgrade-the-deployed-stack-in-place.md)). Setting names, meanings and defaults do not change, so the production override above keeps working.
-
-- **The first deploy of this release must upgrade the Worker together with adding `runway-api`.** This release adds migrations, and the Worker deployed before it refuses to start on a database that holds a migration it does not know. If `runway-api` migrated the database first, that Worker would run on until its next restart, which, on a crash, a stop or a host reboot, would not come back. So build the new image and replace the Worker in the same step that starts `runway-api`: `docker compose -f docker-compose.yml -f docker-compose.production.yml up -d --build` stops the old Worker with a clean stop, starts the new one and adds `api`. Do not start `runway-api` alone.
-- **From this release on, the Worker and `runway-api` upgrade in either order.** Each ignores applied migrations that are newer than itself, so the one still on the previous release keeps running, and restarting, on the new schema; migrations only add to it and never change what the previous release reads. A release that adds a migration needs no other order.
-- **The migrations build their large indexes concurrently** (`CREATE INDEX CONCURRENTLY`), so they do not block the Worker's writes while it runs; on the live `image` table, with millions of rows, this takes a while. The first process to start applies them under a Postgres advisory lock and logs `step: "migrate"`; the other waits for the lock, so the two never migrate at once. If a build is interrupted, the next start drops the invalid index it left and builds it again. The upgrade test, `nix run .`, [runs the migrations over a copy of the deployed schema](#testing-the-schema).
-
 ## Schema
 
 The catalogue's Postgres schema is the migrations in `migrations/`, in sqlx's simple format: `migrations/<NNNN>_<name>.sql`, a 4-digit version from `0001`, applied in that order, not reversible. The Worker embeds them with `sqlx::migrate!` and applies them at startup.
 
 sqlx records a checksum of each file in `_sqlx_migrations`, so an applied migration is never edited: add a new one. `.gitattributes` forces LF line endings on `*.sql`, because a CRLF file would change the checksum.
 
+The migrations build their large indexes concurrently (`CREATE INDEX CONCURRENTLY`), so they do not block the Worker's writes while they run. The first process to start applies them under a Postgres advisory lock and logs `step: "migrate"`; the other waits for the lock, so the two never migrate at once. If a build is interrupted, the next start drops the invalid index it left and builds it again.
+
 Every migration opens with a comment stating, for each table it creates, the candidate keys, the domain of every column, and the join dependencies checked. The schema is the backend's contract, so those comments are part of it.
 
-## Developing and testing
-
-`nix develop` gives the dev shell: Rust 1.99 with clippy and rustfmt, and sqlx-cli 0.9. The workspace is at the repository root: `storage/` is the only crate that talks to Postgres or S3, `worker/` builds the `runway-worker` binary, and `api/` builds the `runway-api` binary.
-
-```sh
-nix develop --command cargo test
-```
-
-`cargo test` runs the unit tests, the Worker's end-to-end tests in `worker/tests/worker.rs` and `runway-api`'s in `api/tests/*.rs`, one file per feature. The end-to-end tests start `postgres:18` and `rustfs/rustfs:1.0.7` in containers, so they need Docker (or Podman behind a Docker socket) and nothing else running. Each test runs the real `runway-worker` or `runway-api` binary with its settings in the environment. A Worker test asserts through the storage crate and S3. An API test, with the shared harness in `api/tests/harness/mod.rs`, seeds the catalogue through SQL and asserts only through HTTP on the two ports. `cargo test --bins` runs only the unit tests, which need no Docker.
-
-**The fake firstVIEW.** The end-to-end tests crawl a fake firstVIEW: a small HTTP server in `worker/tests/worker.rs` on a loopback port, serving the trimmed, saved pages in `worker/tests/fixtures/firstview/` and JPEGs it generates. The tests point the Worker at it with `RUNWAY_FIRSTVIEW_BASE_URL`. It can answer slowly, answer 429 or 500, or serve a changed page, and it records every request. **Tests never contact the real firstVIEW.** A test that needs another page or behaviour adds it to the fake.
-
-`.sqlx/` holds the offline query data, so the workspace builds with no database (`SQLX_OFFLINE=true cargo build --workspace`), as the `Dockerfile` does. After adding or changing a `query!`, apply the migrations to a dev Postgres and regenerate it, then commit the changed files in `.sqlx/` with the query:
-
-```sh
-DATABASE_URL=$(./scripts/dev-postgres.sh) cargo sqlx prepare --workspace
-cargo sqlx prepare --workspace --check   # what CI and reviewers run
-```
-
-The dev Postgres is a container named `runway-dev-postgres`; remove it to start over. `scripts/dev-postgres.sh` prints its `DATABASE_URL`.
-
-Before a pull request, also run `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D warnings`.
-
-The schema has its own harness, `nix run .`, below.
 
 ## Testing the schema
 
-One command runs the whole harness, from the repository root:
+One command runs the whole harness, from the repository root, on the Postgres that devenv runs. Start the stack first, or let `devenv test` run it with the other checks:
 
 ```sh
-nix run .
+devenv up -d
+devenv shell -- nix run .#schema-test
 ```
 
 It:
 
-1. starts a fresh `docker.io/library/postgres:18` container, published on a free loopback port;
-2. waits for it over TCP with `pg_isready -h 127.0.0.1`, because the image's first start runs a socket-only temporary server;
-3. applies every migration with `sqlx migrate run`, using sqlx-cli 0.9.x from nix, pinned by `flake.lock`;
-4. runs `sqlx migrate run` a second time, and fails if `_sqlx_migrations` changed;
+1. creates a fresh database, `runway_schema_test_<pid>_<random>`, on the Postgres that `PGHOST` and `PGPORT` name, so two runs never share one;
+2. applies every migration with `sqlx migrate run`, using sqlx-cli 0.9.x from nix, pinned by `flake.lock`;
+3. runs `sqlx migrate run` a second time, and fails if `_sqlx_migrations` changed;
+4. fails if a migration left an index with `pg_index.indisvalid = false`, which an interrupted `CREATE INDEX CONCURRENTLY` does (research in issue #55);
 5. runs every `tests/*.sql` file through `psql` with `ON_ERROR_STOP=on`;
-6. runs the upgrade run, below, in a second database of the same container;
-7. exits non-zero on the first failure, and removes the container in every case.
+6. exits non-zero on the first failure, and drops its database in every case.
 
-**The upgrade run** proves that the migrations upgrade the database that is deployed in place (ADR 0005). In a second database, `runway_upgrade`, it applies migrations up to and including the deployed 0007 (`sqlx migrate run --target-version 7`), loads the catalogue fixture `tests/upgrade/fixture.sql`: two Sources, Designers and Collections with Source Links, refs and URLs, a merged Designer and a merged Collection, Cities, Image Collections with and without checks, listed and unlisted Images, stored objects with full and thumbnail Renditions that two Images share, queued, running, done and failed units in all three queues, and listing walks. It then fingerprints every table, applies the remaining migrations, and fails if a fingerprint changed, so no row the deployed Worker wrote may change or disappear. It runs the deployed Worker's own writes from `scripts/upgrade/worker-writes.sql` against the upgraded schema: the Image upsert under the deferred position constraint, the claim and completion of an Image download, and the enqueue that stops at `ON CONFLICT … DO NOTHING`. Finally it runs every `tests/upgrade/*.sql` file except the fixture, in name order, where later migrations show their new tables work on this catalogue.
+There is no upgrade run: nothing is deployed yet, so a migration may change the schema freely ([ADR 0012](docs/adr/0012-nix-flake-and-devenv-no-docker.md), which supersedes [ADR 0005](docs/adr/0005-upgrade-the-deployed-stack-in-place.md)).
 
-Both databases fail the harness if a migration left an index with `pg_index.indisvalid = false`, which an interrupted `CREATE INDEX CONCURRENTLY` does (research in issue #55). The upgrade fixture is loaded once and its keys are fixed: a change to it changes the `tests/upgrade/*.sql` files that read it.
-
-It needs `nix` with flakes, and rootless Docker (or Podman behind a `docker` shim). The first run pulls the image. `POSTGRES_IMAGE` overrides the image, `RUNWAY_MIGRATIONS` the migration directory, `RUNWAY_TESTS` the test directory (so `tests/upgrade/fixture.sql` and the `tests/upgrade/*.sql` files follow it), `RUNWAY_UPGRADE` the upgrade helper SQL in `scripts/upgrade` (`table-fingerprint.sql` and `worker-writes.sql`), and `RUNWAY_DEPLOYED_VERSION` the version the upgrade run starts from (0007).
-
-`nix run .` tests the tree that git tracks, so `git add` a new file before running it. To run it without nix, put `sqlx` 0.9.x on `PATH` and run `./scripts/schema-test.sh`, which reads the working tree.
+It needs `nix` with flakes and the devenv stack up, which `devenv shell` and `devenv test` provide. `RUNWAY_MIGRATIONS` overrides the migration directory and `RUNWAY_TESTS` the test directory. `nix run .#schema-test` tests the tree that git tracks, so `git add` a new file before running it. To test the working tree instead, run `devenv shell -- ./scripts/schema-test.sh`.
 
 ## Adding a test
 
 Each migration `<NNNN>_<name>.sql` gets its own `tests/<NNNN>_<name>.sql`; the harness runs every `tests/*.sql` in name order, in one `psql` session each. A test file runs in a transaction that it rolls back, so files do not see each other's rows.
-
-A migration that changes the schema the deployed Worker runs against also gets a `tests/upgrade/<NNNN>_<name>.sql`, which the upgrade run executes against the upgraded fixture, so it shows the new tables work on the catalogue that is already there. `tests/upgrade/fixture.sql` is the fixture itself, not a test, and the `tests/*.sql` glob does not reach into `tests/upgrade/`.
 
 Assertions are `DO` blocks that raise unless the schema does what the migration's header claims. Test query results, and constraint failures: name the SQLSTATE (`unique_violation`, `check_violation`, …) and the constraint that must raise it, never the text of the DDL. `tests/0001_source.sql` is the model.
