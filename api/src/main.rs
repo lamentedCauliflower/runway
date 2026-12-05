@@ -22,6 +22,7 @@ mod admin_routes;
 mod app;
 mod auth;
 mod cursor;
+mod declared;
 mod error;
 mod failed_work;
 mod find;
@@ -66,6 +67,13 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<()> {
     let settings = Settings::from_env()?;
+    // A declaration the file cannot satisfy refuses the start before anything
+    // is written to the catalogue.
+    let declared = settings
+        .declared_file
+        .as_deref()
+        .map(declared::load)
+        .transpose()?;
     let mut shutdown = shutdown::install();
 
     tracing::info!(step = "connect", "connecting to Postgres and S3");
@@ -89,6 +97,23 @@ async fn run() -> Result<()> {
             _ = shutdown.wait() => return Ok(()),
         }
     };
+
+    // After the migrations and before either port is bound: the host never
+    // serves on half-applied access.
+    if let Some(admins) = &declared {
+        let changes = storage
+            .reconcile_declared_admins(admins)
+            .await
+            .context("RUNWAY_API_DECLARED_FILE: reconciling the Declared Admins")?;
+        tracing::info!(
+            step = "declared",
+            created = changes.created,
+            declared = changes.declared,
+            passwords_replaced = changes.passwords_replaced,
+            undeclared = changes.undeclared,
+            "reconciled the Declared Admins"
+        );
+    }
 
     let api_listener = TcpListener::bind(settings.listen)
         .await

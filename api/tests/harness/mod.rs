@@ -284,6 +284,30 @@ impl Drop for Api {
     }
 }
 
+/// Run the binary once with its own ports and return what it wrote, for a
+/// start that is expected to fail before it serves.
+pub async fn start_output(env: &TestEnv, envs: &[(&str, &str)]) -> std::process::Output {
+    let port = free_port();
+    let admin_port = free_port();
+    let base_url = format!("http://127.0.0.1:{port}");
+    let mut command = command(env);
+    command
+        .env("RUNWAY_API_LISTEN", format!("127.0.0.1:{port}"))
+        .env("RUNWAY_ADMIN_LISTEN", format!("127.0.0.1:{admin_port}"))
+        .env("RUNWAY_API_PUBLIC_URL", &base_url)
+        .env("RUNWAY_API_CORS_ORIGINS", "")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    let child = command.spawn().expect("the runway-api binary starts");
+    tokio::time::timeout(Duration::from_secs(120), child.wait_with_output())
+        .await
+        .expect("runway-api exits before it serves")
+        .expect("runway-api's output")
+}
+
 // ---- Seeding, through SQL, so the tests assert only through HTTP. ----
 
 /// Register a Client and issue it one key, returning the key's id.

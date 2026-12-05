@@ -98,6 +98,7 @@ These are all the environment variables `runway-api` reads. The first six are th
 | `RUNWAY_API_CORS_ORIGINS` | `api.corsOrigins` | empty: no CORS | Comma-separated `http` or `https` origins, such as `https://app.example.com,https://admin.example.com`, that a browser may call the Catalogue API from. The API answers them with CORS headers for `GET` and the `Authorization` header, with no credentials. |
 | `RUNWAY_ADMIN_LISTEN` | `api.adminListen` | `127.0.0.1:8081` | `host:port` the Admin Console listens on. The default is loopback only; the module keeps it so. |
 | `RUNWAY_ADMIN_SESSION_LIFETIME` | `api.sessionLifetime` | `12h` | How long an Admin's session stays live after sign-in. |
+| `RUNWAY_API_DECLARED_FILE` | — (the NixOS module declares it in a later ticket) | unset: nothing is reconciled | Path of the JSON file that declares the host's Admins and Clients, reconciled at every start; it names credentials, which are read from `$CREDENTIALS_DIRECTORY`, and a file that does not parse or names a missing credential exits non-zero naming this setting. |
 | `RUNWAY_WORKER_DOWN_AFTER` | `api.workerDownAfter` | `30s` | How old a Worker's last Heartbeat may be before the Console marks it down. Keep it longer than `RUNWAY_HEARTBEAT_INTERVAL`. |
 | `RUST_LOG` | `api.logLevel` | `info` | The log filter, as for the Worker. |
 
