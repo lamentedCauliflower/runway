@@ -360,6 +360,22 @@ async fn a_bad_declaration_refuses_the_start_and_leaves_the_database_unchanged()
         "the message names the credential ID"
     );
 
+    // An invalid login, named with its credential ID.
+    declaration.write(&declaration_of(
+        json!({ "Frank": admin("admin-password.invalid") }),
+        json!({}),
+    ));
+    declaration.credential("admin-password.invalid", "the password");
+    let failed = start_output(&env, &declaration.envs()).await;
+    assert!(!failed.status.success(), "an invalid login exits non-zero");
+    let message = output(&failed);
+    assert!(message.contains(SETTING), "the message names {SETTING}");
+    assert!(message.contains("Frank"), "the message names the login");
+    assert!(
+        message.contains("admin-password.invalid"),
+        "the message names the credential ID"
+    );
+
     // None of that touched the database: the Admin from the good start is
     // still enabled with the password it was given.
     declaration.write(&good);

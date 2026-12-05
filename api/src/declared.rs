@@ -64,13 +64,13 @@ pub fn load(path: &Path) -> Result<Vec<DeclaredAdmin>> {
         .admins
         .into_iter()
         .map(|(login, entry)| {
+            let id = entry.password_credential;
             if !valid_login(&login) {
                 bail!(
-                    "{SETTING}: the Admin login {login:?} is invalid: use one lower-case letter, \
-                     then up to 62 of a-z, 0-9, '.', '_' or '-'"
+                    "{SETTING}: the Admin login {login:?} of the credential {id:?} is invalid: \
+                     use one lower-case letter, then up to 62 of a-z, 0-9, '.', '_' or '-'"
                 );
             }
-            let id = entry.password_credential;
             validate_credential(&id, &format!("the Admin {login:?}"))?;
             let password = read_password(credentials.as_deref(), &id, &login)?;
             Ok(DeclaredAdmin { login, password })
