@@ -1,6 +1,6 @@
-//! The `runway-api` end-to-end harness: Postgres 18 and RustFS in containers,
-//! the real binary started with its settings in the environment, and seeding
-//! through SQL. A test asserts only through HTTP.
+//! The `runway-api` end-to-end harness: the Postgres 18 and RustFS that devenv
+//! runs, the real binary started with its settings in the environment, and
+//! seeding through SQL. A test asserts only through HTTP.
 //!
 //! Every test file shares this module, so a later ticket adds a file instead of
 //! editing another ticket's tests.
@@ -8,8 +8,9 @@
 #![allow(dead_code)]
 
 use std::process::{ExitStatus, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::StatusCode;
 use runway_storage::{Settings, Storage};
@@ -17,16 +18,11 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgPool, PgPoolOptions};
-use testcontainers::core::IntoContainerPort;
-use testcontainers::runners::AsyncRunner;
-use testcontainers::{ContainerAsync, GenericImage, ImageExt};
-use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
-use tokio::sync::OnceCell;
 
-const PASSWORD: &str = "runway";
-const ACCESS_KEY: &str = "runway";
-const SECRET_KEY: &str = "runway-secret";
+/// The role devenv's Postgres creates, which owns the database and may create
+/// each test's own.
+const DATABASE_USER: &str = "runway";
 
 /// The migrations this test binary embeds, beside the API binary's own.
 static MIGRATIONS: Migrator = sqlx::migrate!("../migrations");
@@ -35,94 +31,40 @@ static MIGRATIONS: Migrator = sqlx::migrate!("../migrations");
 const PASSWORD_HASH: &str =
     "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$c29tZWhhc2hzb21laGFzaA";
 
-struct Containers {
-    _postgres: ContainerAsync<GenericImage>,
-    _rustfs: ContainerAsync<GenericImage>,
+/// Postgres and RustFS as devenv runs them, from the environment it exports.
+struct Services {
+    pg_host: String,
     pg_port: u16,
     s3_endpoint: String,
+    access_key: String,
+    secret_key: String,
 }
 
-static CONTAINERS: OnceCell<Containers> = OnceCell::const_new();
+static SERVICES: OnceLock<Services> = OnceLock::new();
 
-async fn containers() -> &'static Containers {
-    CONTAINERS
-        .get_or_init(|| async {
-            let postgres = GenericImage::new("docker.io/library/postgres", "18")
-                .with_exposed_port(5432.tcp())
-                .with_env_var("POSTGRES_USER", PASSWORD)
-                .with_env_var("POSTGRES_PASSWORD", PASSWORD)
-                .with_env_var("POSTGRES_DB", "runway")
-                .with_startup_timeout(Duration::from_secs(300))
-                .start()
-                .await
-                .expect("postgres:18 starts");
-            let pg_port = postgres
-                .get_host_port_ipv4(5432)
-                .await
-                .expect("the Postgres port");
-            wait_for_tcp(pg_port).await;
-
-            let rustfs = GenericImage::new("docker.io/rustfs/rustfs", "1.0.7")
-                .with_exposed_port(9000.tcp())
-                .with_env_var("RUSTFS_ACCESS_KEY", ACCESS_KEY)
-                .with_env_var("RUSTFS_SECRET_KEY", SECRET_KEY)
-                .with_startup_timeout(Duration::from_secs(300))
-                .start()
-                .await
-                .expect("rustfs/rustfs:1.0.7 starts");
-            let s3_port = rustfs
-                .get_host_port_ipv4(9000)
-                .await
-                .expect("the RustFS port");
-            wait_for_health(s3_port).await;
-
-            Containers {
-                pg_port,
-                s3_endpoint: format!("http://127.0.0.1:{s3_port}"),
-                _postgres: postgres,
-                _rustfs: rustfs,
-            }
-        })
-        .await
+fn services() -> &'static Services {
+    SERVICES.get_or_init(|| Services {
+        pg_host: env("PGHOST"),
+        pg_port: env("PGPORT").parse().expect("PGPORT is a port number"),
+        s3_endpoint: format!("http://{}", env("RUSTFS_ADDRESS")),
+        access_key: env("RUSTFS_ACCESS_KEY"),
+        secret_key: env("RUSTFS_SECRET_KEY"),
+    })
 }
 
-async fn wait_for_tcp(port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(120);
-    loop {
-        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "nothing listens on 127.0.0.1:{port}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+/// The variable the services need, or a failure that says to run under devenv.
+fn env(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| {
+        panic!("{name} is not set: run the end-to-end tests under devenv (`devenv test`)")
+    })
 }
 
-async fn wait_for_health(port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(120);
-    loop {
-        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)).await {
-            let request = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-            let mut response = String::new();
-            if tokio::io::AsyncWriteExt::write_all(&mut stream, request.as_bytes())
-                .await
-                .is_ok()
-                && tokio::io::AsyncReadExt::read_to_string(&mut stream, &mut response)
-                    .await
-                    .is_ok()
-                && response.starts_with("HTTP/1.1 200")
-            {
-                return;
-            }
-        }
-        assert!(
-            Instant::now() < deadline,
-            "RustFS never answered /health on 127.0.0.1:{port}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+/// A URL for devenv's Postgres over the Unix socket it exports as `PGHOST`.
+fn database_url(endpoints: &Services, database: &str) -> String {
+    format!(
+        "postgres:///{database}?host={}&port={}&user={DATABASE_USER}",
+        endpoints.pg_host, endpoints.pg_port
+    )
 }
 
 /// A fresh database and bucket, migrated, with a pool for seeding.
@@ -133,26 +75,27 @@ pub struct TestEnv {
 }
 
 pub async fn fresh_env() -> TestEnv {
-    let containers = containers().await;
+    let services = services();
+    // The run token keeps a later run from naming an earlier run's database,
+    // and the process id the two test binaries apart.
+    let process = std::process::id();
     let id = unique();
-    let database = format!("runway_api_test_{id}");
+    let run = run_token();
+    let database = format!("runway_api_test_{run}_{process}_{id}");
 
-    let mut admin = admin_connection(containers.pg_port).await;
+    let mut admin = admin_connection().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
         .execute(&mut admin)
         .await
         .expect("create a fresh database");
 
     let settings = Settings {
-        database_url: format!(
-            "postgres://{PASSWORD}:{PASSWORD}@127.0.0.1:{}/{database}",
-            containers.pg_port
-        ),
-        s3_endpoint: containers.s3_endpoint.clone(),
+        database_url: database_url(services, &database),
+        s3_endpoint: services.s3_endpoint.clone(),
         s3_region: "us-east-1".to_string(),
-        s3_bucket: format!("runway-api-test-{id}"),
-        s3_access_key_id: ACCESS_KEY.to_string(),
-        s3_secret_access_key: SECRET_KEY.to_string(),
+        s3_bucket: format!("runway-api-test-{run}-{process}-{id}"),
+        s3_access_key_id: services.access_key.clone(),
+        s3_secret_access_key: services.secret_key.clone(),
     };
     let storage = Storage::connect(&settings)
         .await
@@ -176,39 +119,44 @@ fn unique() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-async fn admin_connection(pg_port: u16) -> sqlx::PgConnection {
-    let url = format!("postgres://{PASSWORD}:{PASSWORD}@127.0.0.1:{pg_port}/runway");
-    let deadline = Instant::now() + Duration::from_secs(120);
-    loop {
-        if let Ok(mut connection) = <sqlx::PgConnection as sqlx::Connection>::connect(&url).await
-            && sqlx::query("SELECT 1")
-                .execute(&mut connection)
-                .await
-                .is_ok()
-        {
-            return connection;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "Postgres on 127.0.0.1:{pg_port} never answered"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+/// A token no other run picks: nanoseconds since the Unix epoch. devenv's
+/// Postgres and RustFS keep every database and bucket a run gives them and
+/// process ids restart, so the name needs this to stay new across runs.
+fn run_token() -> u128 {
+    static TOKEN: OnceLock<u128> = OnceLock::new();
+    *TOKEN.get_or_init(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the clock reads past the Unix epoch")
+            .as_nanos()
+    })
+}
+
+async fn admin_connection() -> sqlx::PgConnection {
+    <sqlx::PgConnection as sqlx::Connection>::connect(&database_url(services(), "runway"))
+        .await
+        .expect("connect to the Postgres devenv runs (run under devenv)")
 }
 
 /// The binary with the storage settings and JSON logs, and nothing else: a
-/// test adds the API settings it cares about.
-pub fn command(env: &TestEnv) -> Command {
+/// test adds the API settings it cares about. It starts with a clean
+/// environment, so a `RUNWAY_*` setting the runner exports (`devenv test`
+/// exports three) cannot reach it.
+pub fn command(test_env: &TestEnv) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_runway-api"));
     command
-        .env("DATABASE_URL", &env.settings.database_url)
-        .env("RUNWAY_S3_ENDPOINT", &env.settings.s3_endpoint)
-        .env("RUNWAY_S3_REGION", &env.settings.s3_region)
-        .env("RUNWAY_S3_BUCKET", &env.settings.s3_bucket)
-        .env("RUNWAY_S3_ACCESS_KEY_ID", &env.settings.s3_access_key_id)
+        .env_clear()
+        .env("DATABASE_URL", &test_env.settings.database_url)
+        .env("RUNWAY_S3_ENDPOINT", &test_env.settings.s3_endpoint)
+        .env("RUNWAY_S3_REGION", &test_env.settings.s3_region)
+        .env("RUNWAY_S3_BUCKET", &test_env.settings.s3_bucket)
+        .env(
+            "RUNWAY_S3_ACCESS_KEY_ID",
+            &test_env.settings.s3_access_key_id,
+        )
         .env(
             "RUNWAY_S3_SECRET_ACCESS_KEY",
-            &env.settings.s3_secret_access_key,
+            &test_env.settings.s3_secret_access_key,
         )
         .env("RUST_LOG", "info");
     command
