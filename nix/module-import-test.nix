@@ -79,18 +79,20 @@ let
       assertion: !assertion.assertion && lib.hasInfix option assertion.message
     ) config.assertions;
 
+  createAdmin = lib.findFirst (
+    package: package.name == "runway-create-admin"
+  ) (throw "the API enabled no runway-create-admin command") external.environment.systemPackages;
+
   # The external mode's wrapper scripts are new code; referencing them builds
   # them, and their build runs shellcheck over the credential reads. A file in
   # `buildInputs` would be sourced by the stdenv, so the paths go in the text.
   externalScripts = [
     external.systemd.services.runway-worker.serviceConfig.ExecStart
     external.systemd.services.runway-api.serviceConfig.ExecStart
-    "${
-      lib.findFirst (
-        package: package.name == "runway-create-admin"
-      ) (throw "the API enabled no runway-create-admin command") external.environment.systemPackages
-    }/bin/runway-create-admin"
+    "${createAdmin}/bin/runway-create-admin"
   ];
+
+  loadCredentialFlag = credential: "--property=${lib.escapeShellArg "LoadCredential=${credential}"}";
 in
 assert lib.assertMsg (!bare.services.postgresql.enable) "importing the module enabled Postgres";
 assert lib.assertMsg (!bare.services.rustfs.enable) "importing the module enabled RustFS";
@@ -174,6 +176,16 @@ assert lib.assertMsg (failsWith missingDatabaseUrlFile "services.runway.database
   "an external database with no urlFile must fail its assertion, naming the option";
 assert lib.assertMsg (failsWith missingS3Endpoint "services.runway.s3.endpoint")
   "an external S3 with no endpoint must fail its assertion, naming the option";
+
+# systemd reads one `LoadCredential=` assignment as one `ID:PATH`, so the
+# transient `create-admin` unit needs one flag per credential: joined, the
+# second is read as part of the first's path, and neither can be loaded.
+assert lib.assertMsg
+  (lib.hasInfix (loadCredentialFlag "s3-secret:/run/keys/runway-s3-secret") createAdmin.text)
+  "the create-admin command does not pass the S3 secret as its own LoadCredential";
+assert lib.assertMsg
+  (lib.hasInfix (loadCredentialFlag "database-url:/run/keys/runway-database-url") createAdmin.text)
+  "the create-admin command does not pass the database URL as its own LoadCredential";
 
 pkgs.runCommand "runway-module-import" { } ''
   ${lib.concatMapStringsSep "\n" (script: "test -x ${script}") externalScripts}

@@ -142,10 +142,15 @@ let
     else
       toString value;
 
+  # systemd reads one `--property=NAME=VALUE` as one value: a `LoadCredential`
+  # takes one `ID:PATH` per flag, so a list setting needs a flag per element.
   systemdProperties =
     properties:
     lib.concatMapStringsSep " " (
-      name: "--property=${lib.escapeShellArg "${name}=${systemdValue properties.${name}}"}"
+      name:
+      lib.concatMapStringsSep " " (
+        value: "--property=${lib.escapeShellArg "${name}=${systemdValue value}"}"
+      ) (lib.toList properties.${name})
     ) (lib.attrNames properties);
 
   environmentFlags =
