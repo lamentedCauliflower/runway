@@ -2477,7 +2477,6 @@ name = "runway-api"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "argon2",
  "askama",
  "axum",
  "base64 0.22.1",
@@ -2505,6 +2504,7 @@ name = "runway-storage"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "argon2",
  "aws-sdk-s3",
  "base64 0.22.1",
  "chrono",

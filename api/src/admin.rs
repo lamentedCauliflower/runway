@@ -10,8 +10,6 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use argon2::Argon2;
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::header::{self, HeaderValue};
@@ -23,6 +21,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use hmac::{Hmac, Mac};
 use runway_storage::Storage;
+pub use runway_storage::admin::{hash_password, verify_password};
 use sha2::{Digest, Sha256};
 
 use crate::app::AdminState;
@@ -37,11 +36,6 @@ const CSRF_FIELD: &str = "csrf_token";
 /// The largest form body the CSRF check reads.
 const CSRF_BODY_LIMIT: usize = 64 * 1024;
 
-/// A PHC string a login that does not exist is verified against, so an unknown
-/// login takes as long as a wrong password.
-const DUMMY_HASH: &str =
-    "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$c29tZWhhc2hzb21laGFzaA";
-
 /// The Admin behind a request, set by [`require_session`].
 #[derive(Clone, Debug)]
 pub struct AdminSession {
@@ -50,32 +44,6 @@ pub struct AdminSession {
     /// The raw session token, from the cookie or the bearer header.
     pub token: String,
     pub via_bearer: bool,
-}
-
-/// Hash a password with argon2id and the crate's defaults, which fit 0008's
-/// `argon2id_phc` domain.
-pub fn hash_password(password: &str) -> Result<String> {
-    let mut salt = [0u8; 16];
-    getrandom::fill(&mut salt)
-        .map_err(|error| anyhow::anyhow!("reading random bytes for a salt: {error}"))?;
-    let salt = SaltString::encode_b64(&salt)
-        .map_err(|error| anyhow::anyhow!("encoding a salt: {error}"))?;
-    Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
-        .map(|hash| hash.to_string())
-        .map_err(|error| anyhow::anyhow!("hashing the password: {error}"))
-}
-
-/// Without an existing Admin row, a login is verified against [`DUMMY_HASH`]
-/// so the work matches a wrong password's.
-pub fn verify_password(password_hash: Option<&str>, password: &str) -> bool {
-    let hash = password_hash.unwrap_or(DUMMY_HASH);
-    let Ok(parsed) = PasswordHash::new(hash) else {
-        return false;
-    };
-    Argon2::default()
-        .verify_password(password.as_bytes(), &parsed)
-        .is_ok()
 }
 
 /// The Admin a login and password name, when the password is right and the

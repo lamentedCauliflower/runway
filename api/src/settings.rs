@@ -2,6 +2,7 @@
 //! and names it, as the Worker does.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -22,6 +23,9 @@ pub struct Settings {
     pub admin_listen: SocketAddr,
     /// `RUNWAY_ADMIN_SESSION_LIFETIME`, how long a session stays live.
     pub session_lifetime: Duration,
+    /// `RUNWAY_API_DECLARED_FILE`, the JSON file declaring the host's Admins
+    /// and Clients; absent means nothing is reconciled.
+    pub declared_file: Option<PathBuf>,
     /// `RUNWAY_WORKER_DOWN_AFTER`, how old the last Heartbeat may be
     /// before the dashboard marks that Worker down.
     pub worker_down_after: Duration,
@@ -44,8 +48,16 @@ impl Settings {
             admin_listen: address("RUNWAY_ADMIN_LISTEN", "127.0.0.1:8081")?,
             session_lifetime: lifetime("RUNWAY_ADMIN_SESSION_LIFETIME", "12h")?,
             worker_down_after: lifetime("RUNWAY_WORKER_DOWN_AFTER", "30s")?,
+            declared_file: path("RUNWAY_API_DECLARED_FILE"),
         })
     }
+}
+
+/// A setting that is unset or empty when absent.
+fn path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 fn required(name: &str) -> Result<String> {
