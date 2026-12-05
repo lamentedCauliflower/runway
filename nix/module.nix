@@ -240,7 +240,7 @@ in
       bucket = lib.mkOption {
         type = lib.types.str;
         default = "runway";
-        description = "Bucket for the Renditions; the Worker creates it when it is missing.";
+        description = "Bucket for the Renditions; the services create it when it is missing.";
       };
 
       accessKeyId = lib.mkOption {
@@ -254,7 +254,7 @@ in
         default = null;
         description = ''
           Absolute path of a file holding the S3 secret key. It is handed to
-          the Worker with `LoadCredential` and read by the local RustFS at run
+          the services with `LoadCredential` and read by the local RustFS at run
           time: its value never enters the Nix store.
         '';
         example = "/run/keys/runway-s3-secret";
