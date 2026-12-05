@@ -536,10 +536,10 @@ fn env(name: &str) -> String {
 }
 
 /// A URL for devenv's Postgres over the Unix socket it exports as `PGHOST`.
-fn database_url(services: &Services, database: &str) -> String {
+fn database_url(endpoints: &Services, database: &str) -> String {
     format!(
         "postgres:///{database}?host={}&port={}&user={DATABASE_USER}",
-        services.pg_host, services.pg_port
+        endpoints.pg_host, endpoints.pg_port
     )
 }
 
@@ -2972,6 +2972,7 @@ async fn a_refresh_discovers_and_fetches_a_new_image_collection_while_downloads_
     );
 
     let storage = connect_storage(&env.settings).await;
+    wait_for_checked(&storage, "9001").await;
     assert!(
         image_collection(&storage, "9001")
             .await
@@ -3725,6 +3726,24 @@ async fn wait_for_collection_requests(fake: &FakeFirstView, reference: &str, bef
         assert!(
             Instant::now() < deadline,
             "the Worker never requested Image Collection {reference} again"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Wait until the Fetch has stored its check of an Image Collection. The fake
+/// logs a request before it answers it, so a request alone does not mean the
+/// response has been parsed and stored.
+async fn wait_for_checked(storage: &Storage, reference: &str) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while image_collection(storage, reference)
+        .await
+        .checked_at
+        .is_none()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the Fetch never stored the check of Image Collection {reference}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

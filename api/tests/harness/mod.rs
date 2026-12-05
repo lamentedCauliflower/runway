@@ -60,10 +60,10 @@ fn env(name: &str) -> String {
 }
 
 /// A URL for devenv's Postgres over the Unix socket it exports as `PGHOST`.
-fn database_url(services: &Services, database: &str) -> String {
+fn database_url(endpoints: &Services, database: &str) -> String {
     format!(
         "postgres:///{database}?host={}&port={}&user={DATABASE_USER}",
-        services.pg_host, services.pg_port
+        endpoints.pg_host, endpoints.pg_port
     )
 }
 
