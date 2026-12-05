@@ -22,7 +22,7 @@ let
 
   # A humantime duration, such as `30s`, `6h`, `7d`, `1h30m` or `1h 30m`: one
   # or more integer spans of a unit humantime knows, at least one non-zero.
-  # Fractions and the long unit names (`seconds`) are left to the Worker.
+  # Fractions and the long unit names (`seconds`) are left to the binaries.
   durationType =
     lib.types.addCheck
       (lib.types.strMatching "[0-9]+(ns|us|ms|s|m|h|d|w)( *[0-9]+(ns|us|ms|s|m|h|d|w))*")
@@ -196,10 +196,10 @@ in
       default = true;
       description = ''
         Set up Postgres 18 on this host, with a `runway` database and role,
-        and let the Worker connect over its Unix socket with peer
-        authentication. The Worker's `DATABASE_URL` is always this host's
+        and let the services connect over its Unix socket with peer
+        authentication. The services' `DATABASE_URL` is always this host's
         socket: there is no option yet to point it at a Postgres elsewhere,
-        so turning this off leaves the Worker without a database.
+        so turning this off leaves them without a database.
       '';
     };
 
@@ -208,8 +208,8 @@ in
         type = lib.types.bool;
         default = true;
         description = ''
-          Set up RustFS on this host, on loopback only, and point the Worker
-          at it. Turn it off to use S3 elsewhere.
+          Set up RustFS on this host, on loopback only, and point the
+          services at it. Turn it off to use S3 elsewhere.
         '';
       };
 
