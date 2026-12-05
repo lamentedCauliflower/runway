@@ -31,6 +31,7 @@ pub struct AdminRowView {
     pub login: String,
     pub created_at: String,
     pub disabled: bool,
+    pub declared: bool,
     pub is_self: bool,
 }
 

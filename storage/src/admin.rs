@@ -393,13 +393,15 @@ impl Storage {
     }
 }
 
-/// One Admin in the Admins page: their row and whether they are disabled.
+/// One Admin in the Admins page: their row, whether they are disabled, and
+/// whether the host's configuration declares them (ADR 0013).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminRow {
     pub id: i64,
     pub login: String,
     pub created_at: DateTime<Utc>,
     pub disabled: bool,
+    pub declared: bool,
 }
 
 /// One record an Admin action names: its kind, its id and a label a reader
@@ -554,6 +556,9 @@ pub enum DisableAdminError {
     NotFound,
     /// The Admin is disabled already, and a disable is final.
     AlreadyDisabled,
+    /// The host's configuration declares the Admin, and a Declared Admin is
+    /// read-only in the Console (ADR 0013).
+    Declared,
     Other(anyhow::Error),
 }
 
@@ -563,6 +568,7 @@ impl std::fmt::Display for DisableAdminError {
             Self::SelfDisable => write!(f, "an Admin cannot disable themself"),
             Self::NotFound => write!(f, "no Admin has that id"),
             Self::AlreadyDisabled => write!(f, "that Admin is disabled already"),
+            Self::Declared => write!(f, "that Admin is Declared and cannot be disabled"),
             Self::Other(_) => write!(f, "disabling the Admin failed"),
         }
     }
@@ -796,6 +802,7 @@ impl Storage {
             login: login.to_string(),
             created_at: created.created_at,
             disabled: false,
+            declared: false,
         })
     }
 
@@ -819,7 +826,10 @@ impl Storage {
             r#"
             SELECT EXISTS (
                      SELECT 1 FROM admin_disabled d WHERE d.admin_id = a.id
-                   ) AS "disabled!"
+                   ) AS "disabled!",
+                   EXISTS (
+                     SELECT 1 FROM admin_declared d WHERE d.admin_id = a.id
+                   ) AS "declared!"
               FROM admin a
              WHERE a.id = $1
             "#,
@@ -831,6 +841,9 @@ impl Storage {
         let Some(target) = target else {
             return Err(DisableAdminError::NotFound);
         };
+        if target.declared {
+            return Err(DisableAdminError::Declared);
+        }
         if target.disabled {
             return Err(DisableAdminError::AlreadyDisabled);
         }
@@ -1659,7 +1672,10 @@ impl Storage {
                    a.created_at AS "created_at!",
                    EXISTS (
                      SELECT 1 FROM admin_disabled d WHERE d.admin_id = a.id
-                   ) AS "disabled!"
+                   ) AS "disabled!",
+                   EXISTS (
+                     SELECT 1 FROM admin_declared d WHERE d.admin_id = a.id
+                   ) AS "declared!"
               FROM admin a
              ORDER BY a.id
             "#
@@ -1674,6 +1690,7 @@ impl Storage {
                     login: row.login,
                     created_at: row.created_at,
                     disabled: row.disabled,
+                    declared: row.declared,
                 })
                 .collect()
         })
