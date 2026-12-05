@@ -1,7 +1,7 @@
 //! `runway-api`: the Catalogue API and the Admin Console. It reads the
 //! settings, waits for Postgres and S3 as the Worker does, applies the
 //! migrations, and serves both ports until SIGTERM. `create-admin` creates an
-//! Admin from the command line.
+//! Admin from the command line, and `generate-key` prints a fresh API key.
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -44,6 +44,16 @@ async fn main() -> ExitCode {
         .json()
         .with_env_filter(filter)
         .init();
+
+    if std::env::args().nth(1).as_deref() == Some("generate-key") {
+        return match generate_key() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("runway-api generate-key: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     if std::env::args().nth(1).as_deref() == Some("create-admin") {
         return match create_admin().await {
@@ -132,6 +142,16 @@ async fn run() -> Result<()> {
     tokio::try_join!(serving_api, serving_admin)?;
 
     tracing::info!(step = "stopped", "runway-api stopped");
+    Ok(())
+}
+
+/// `runway-api generate-key`: one fresh API key, in the Console's format, with
+/// no settings and no storage.
+fn generate_key() -> Result<()> {
+    if std::env::args().nth(2).is_some() {
+        bail!("usage: runway-api generate-key");
+    }
+    println!("{}", runway_storage::clients::generate_api_key()?);
     Ok(())
 }
 

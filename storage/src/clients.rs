@@ -134,6 +134,16 @@ fn other(error: sqlx::Error) -> anyhow::Error {
     anyhow::Error::new(error)
 }
 
+/// A fresh API key: 32 random bytes as 43 characters of URL-safe base64
+/// without padding. The Console's issuance and `runway-api generate-key` share
+/// it, so both stay one format.
+pub fn generate_api_key() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|error| anyhow::anyhow!("reading random bytes: {error}"))?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
 impl Storage {
     /// Register a Client on behalf of the signed-in Admin, with the
     /// `client_registered` audit entry in the same transaction.
@@ -189,19 +199,14 @@ impl Storage {
     }
 
     /// Issue a Client an API key on behalf of the signed-in Admin, with the
-    /// `api_key_issued` audit entry in the same transaction. The key is 32
-    /// random bytes, URL-safe base64; only its sha256 and first 8 characters
-    /// are stored.
+    /// `api_key_issued` audit entry in the same transaction. Only the key's
+    /// sha256 and first 8 characters are stored.
     pub async fn issue_api_key(
         &self,
         actor_id: i64,
         client_id: i64,
     ) -> Result<IssuedApiKey, IssueApiKeyError> {
-        let mut bytes = [0u8; 32];
-        getrandom::fill(&mut bytes).map_err(|error| {
-            IssueApiKeyError::Other(anyhow::anyhow!("reading random bytes: {error}"))
-        })?;
-        let secret = URL_SAFE_NO_PAD.encode(bytes);
+        let secret = generate_api_key().map_err(IssueApiKeyError::Other)?;
         let prefix = secret[..8].to_string();
         let hash = Sha256::digest(secret.as_bytes()).to_vec();
 
