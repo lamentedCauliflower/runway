@@ -55,7 +55,7 @@ These are all the environment variables the Worker reads. A duration is [humanti
 | Variable | Module option | Default | Meaning |
 | --- | --- | --- | --- |
 | `DATABASE_URL` | `database.createLocally`, or `database.urlFile` | required | Postgres connection URL. |
-| `RUNWAY_S3_ENDPOINT` | `s3.endpoint` | required | URL of the S3 service, such as `http://rustfs:9000`. |
+| `RUNWAY_S3_ENDPOINT` | `s3.endpoint` | required | URL of the S3 service, such as `http://127.0.0.1:9000` for the development stack. |
 | `RUNWAY_S3_ACCESS_KEY_ID` | `s3.accessKeyId` | required | S3 access key. |
 | `RUNWAY_S3_SECRET_ACCESS_KEY` | `s3.secretAccessKeyFile` | required | S3 secret key. |
 | `RUNWAY_S3_REGION` | `s3.region` | `us-east-1` | S3 region. |
@@ -164,7 +164,7 @@ devenv test
 
 `nix flake check` and the schema harness test the tree that git tracks, so `git add` a new file before running them.
 
-**The end-to-end tests** run on the Postgres and RustFS of `devenv test`, or of `devenv up` when you run `cargo test` yourself in `devenv shell` (the stack must be up). Each test makes its own database and bucket on that stack, so tests share nothing, and runs the real `runway-worker` or `runway-api` binary with its settings in the environment. A Worker test asserts through the storage crate and S3. An API test, with the shared harness in `api/tests/harness/mod.rs`, seeds the catalogue through SQL and asserts only through HTTP on the two ports. `devenv shell -- cargo test --bins` runs only the unit tests, which need no services.
+**The end-to-end tests** run on the Postgres and RustFS of `devenv test`, or of `devenv up` when you run `cargo test` yourself in `devenv shell` (the stack must be up). Each test makes its own database and bucket on that stack, so tests share nothing, and runs the real `runway-worker` or `runway-api` binary with its settings in the environment. A Worker test asserts through the storage crate and S3. An API test, with the shared harness in `api/tests/harness/mod.rs`, seeds the catalogue through SQL and asserts only through HTTP on the two ports. `devenv shell -- cargo test --bins` runs only the unit tests, but the `sqlx::query!` macros still connect to the database at compile time, so the stack must be up for it too; with it down, run `SQLX_OFFLINE=true cargo test --bins`, which builds from `.sqlx`.
 
 **The fake firstVIEW.** The end-to-end tests crawl a fake firstVIEW: a small HTTP server in `worker/tests/worker.rs` on a loopback port, serving the trimmed, saved pages in `worker/tests/fixtures/firstview/` and JPEGs it generates. The tests point the Worker at it with `RUNWAY_FIRSTVIEW_BASE_URL`. It can answer slowly, answer 429 or 500, or serve a changed page, and it records every request. **Tests never contact the real firstVIEW.** A test that needs another page or behaviour adds it to the fake.
 
@@ -214,6 +214,7 @@ The host's flake takes runway as an input and adds its module:
         system = "x86_64-linux";
         modules = [
           runway.nixosModules.default
+          ./hardware-configuration.nix
           ./configuration.nix
         ];
       };
@@ -221,7 +222,7 @@ The host's flake takes runway as an input and adds its module:
 }
 ```
 
-`configuration.nix` runs the Worker and `runway-api` on the host's own Postgres 18 and RustFS, behind a reverse proxy:
+`hardware-configuration.nix` is the file `nixos-generate-config` writes on the host, with its root file system and boot loader: every NixOS host needs them and the module sets neither. `configuration.nix` runs the Worker and `runway-api` on the host's own Postgres 18 and RustFS, behind a reverse proxy:
 
 ```nix
 {
@@ -350,7 +351,7 @@ It:
 
 There is no upgrade run: nothing is deployed yet, so a migration may change the schema freely ([ADR 0012](docs/adr/0012-nix-flake-and-devenv-no-docker.md), which supersedes [ADR 0005](docs/adr/0005-upgrade-the-deployed-stack-in-place.md)).
 
-It needs `nix` with flakes and the devenv stack up, which `devenv shell` and `devenv test` provide. `RUNWAY_MIGRATIONS` overrides the migration directory and `RUNWAY_TESTS` the test directory. `nix run .#schema-test` tests the tree that git tracks, so `git add` a new file before running it. To test the working tree instead, run `devenv shell -- ./scripts/schema-test.sh`.
+It needs `nix` with flakes and the devenv stack up: `devenv test` starts the stack itself; to run the script by hand, start the stack with `devenv up -d` and use `devenv shell` for the environment. `RUNWAY_MIGRATIONS` overrides the migration directory and `RUNWAY_TESTS` the test directory. `nix run .#schema-test` tests the tree that git tracks, so `git add` a new file before running it. To test the working tree instead, run `devenv shell -- ./scripts/schema-test.sh`.
 
 ## Adding a test
 
