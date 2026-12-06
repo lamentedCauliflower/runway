@@ -123,10 +123,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settings_debug_does_not_print_the_s3_secret() {
+    fn settings_debug_does_not_print_secrets() {
         let settings = Settings {
             storage: StorageSettings {
-                database_url: "postgres://localhost/runway".to_string(),
+                database_url: "postgres://runway:the-db-password@localhost/runway".to_string(),
                 s3_endpoint: "http://127.0.0.1:9000".to_string(),
                 s3_region: "us-east-1".to_string(),
                 s3_bucket: "runway".to_string(),
@@ -143,6 +143,7 @@ mod tests {
         };
         let debug = format!("{settings:?}");
         assert!(!debug.contains("the-s3-secret"), "{debug}");
+        assert!(!debug.contains("the-db-password"), "{debug}");
         assert!(debug.contains("REDACTED"), "{debug}");
     }
 }
