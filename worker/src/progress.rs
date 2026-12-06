@@ -5,6 +5,7 @@
 //! Image download queue. The small tables are counted on each progress line,
 //! and the Heartbeat reuses those counts instead of counting again.
 
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -32,9 +33,19 @@ pub struct Figures {
 }
 
 /// The crawl's running figures, shared by every task pool.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Progress {
     inner: Arc<Inner>,
+}
+
+/// What `Progress::start` needs besides the Storage.
+#[derive(Debug)]
+pub struct Start {
+    pub source_id: i16,
+    pub source: &'static str,
+    pub politeness: Politeness,
+    pub budget: Option<i64>,
+    pub interval: Duration,
 }
 
 struct Inner {
@@ -61,17 +72,29 @@ struct Inner {
     counts: Mutex<ProgressCounts>,
 }
 
+impl fmt::Debug for Inner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Progress")
+            .field("source", &self.source)
+            .field("source_id", &self.source_id)
+            .field("politeness", &self.politeness)
+            .field("budget", &self.env_budget)
+            .field("counts", &self.counts)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Progress {
     /// Seed the running figures and start the reporter. Its final line is
     /// logged by `Reporter::finish`.
-    pub async fn start(
-        storage: Storage,
-        source_id: i16,
-        source: &'static str,
-        politeness: Politeness,
-        budget: Option<i64>,
-        interval: Duration,
-    ) -> Result<(Self, Reporter)> {
+    pub async fn start(storage: Storage, settings: Start) -> Result<(Self, Reporter)> {
+        let Start {
+            source_id,
+            source,
+            politeness,
+            budget,
+            interval,
+        } = settings;
         let catalogue = storage
             .catalogue_counts(source_id)
             .await
@@ -317,6 +340,7 @@ impl Progress {
 
 /// Owns the reporter task. Dropping it stops the reporter; `finish` also logs
 /// the crawl's last progress line.
+#[derive(Debug)]
 pub struct Reporter {
     progress: Progress,
     task: Option<JoinHandle<()>>,

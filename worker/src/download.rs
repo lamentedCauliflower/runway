@@ -8,61 +8,47 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use image::{DynamicImage, GenericImageView, ImageFormat, imageops::FilterType};
-use runway_storage::{ImageDownloadWork, RenditionKind, Storage};
+use runway_storage::{ImageDownloadWork, RenditionKind};
 use tokio::task::JoinSet;
 
-use crate::progress::Progress;
-use crate::retry::Retry;
-use crate::shutdown::{POLL, Shutdown};
+use crate::crawl::Crawl;
+use crate::shutdown::POLL;
 use crate::source::Source;
 
 const THUMBNAIL_LONGEST_SIDE: u32 = 512;
 
+#[derive(Debug)]
 struct DecodedImage {
     image: DynamicImage,
     content_type: String,
 }
 
+#[derive(Debug)]
 struct Thumbnail {
     bytes: Vec<u8>,
     width: i32,
     height: i32,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn download<S: Source + Clone + Send + Sync + 'static>(
-    source: S,
-    storage: Storage,
-    source_id: i16,
-    lease_seconds: f64,
-    retry: Retry,
+    crawl: &Crawl<S>,
     deadline: Instant,
     fetching: Arc<AtomicBool>,
-    shutdown: Shutdown,
-    progress: Progress,
-    concurrency: u32,
 ) -> Result<usize> {
-    let retried = storage.retry_failed_image_downloads(source_id).await?;
+    let retried = crawl
+        .storage
+        .retry_failed_image_downloads(crawl.source_id)
+        .await?;
     if retried > 0 {
         tracing::info!(
             retries = retried,
             "enqueued the failed Image downloads again"
         );
-        progress.downloads_enqueued(retried);
+        crawl.progress.downloads_enqueued(retried);
     }
     let mut tasks = JoinSet::new();
-    for _ in 0..concurrency {
-        tasks.spawn(download_images(
-            source.clone(),
-            storage.clone(),
-            source_id,
-            lease_seconds,
-            retry.clone(),
-            deadline,
-            fetching.clone(),
-            shutdown.clone(),
-            progress.clone(),
-        ));
+    for _ in 0..crawl.concurrency {
+        tasks.spawn(download_images(crawl.clone(), deadline, fetching.clone()));
     }
     let mut downloaded = 0;
     while let Some(task) = tasks.join_next().await {
@@ -71,39 +57,37 @@ pub async fn download<S: Source + Clone + Send + Sync + 'static>(
     Ok(downloaded)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn download_images<S: Source>(
-    source: S,
-    storage: Storage,
-    source_id: i16,
-    lease_seconds: f64,
-    retry: Retry,
+    crawl: Crawl<S>,
     deadline: Instant,
     fetching: Arc<AtomicBool>,
-    mut shutdown: Shutdown,
-    progress: Progress,
 ) -> Result<usize> {
+    let mut shutdown = crawl.shutdown.clone();
     let mut downloaded = 0;
     loop {
         if shutdown.requested() || Instant::now() >= deadline {
             break;
         }
         // A pause lets the download in flight finish and claims no new one.
-        if progress.paused() {
+        if crawl.progress.paused() {
             shutdown.pause(POLL).await;
             continue;
         }
         // Checked before every claim, so no download starts past the budget.
-        if progress.budget_blocked() {
+        if crawl.progress.budget_blocked() {
             break;
         }
-        let Some(work) = storage
-            .claim_image_download(source_id, lease_seconds)
+        let Some(work) = crawl
+            .storage
+            .claim_image_download(crawl.source_id, crawl.lease_seconds)
             .await?
         else {
             // Another task may still hold a lease on the last download, or the
             // Fetch running beside this pool may enqueue the first one.
-            if !storage.pending_image_downloads(source_id).await?
+            if !crawl
+                .storage
+                .pending_image_downloads(crawl.source_id)
+                .await?
                 && !fetching.load(Ordering::SeqCst)
             {
                 break;
@@ -111,19 +95,16 @@ async fn download_images<S: Source>(
             shutdown.pause(POLL).await;
             continue;
         };
-        progress.download_claimed(work.was_queued);
+        crawl.progress.download_claimed(work.was_queued);
 
-        match shutdown
-            .run(download_one(&source, &storage, &work, &progress))
-            .await
-        {
+        match shutdown.run(download_one(&crawl, &work)).await {
             None => {
-                storage.release_image_download(work.id).await?;
-                progress.download_released();
+                crawl.storage.release_image_download(work.id).await?;
+                crawl.progress.download_released();
                 break;
             }
             Some(Ok(())) => {
-                storage.complete_image_download(work.id).await?;
+                crawl.storage.complete_image_download(work.id).await?;
                 downloaded += 1;
             }
             Some(Err(err)) => {
@@ -132,15 +113,16 @@ async fn download_images<S: Source>(
                     error = format!("{err:#}"),
                     "Image download failed"
                 );
-                let failed = storage
+                let failed = crawl
+                    .storage
                     .fail_image_download(
                         work.id,
                         &format!("{err:#}"),
-                        retry.max_attempts,
-                        retry.delay(work.attempts).as_secs_f64(),
+                        crawl.retry.max_attempts,
+                        crawl.retry.delay(work.attempts).as_secs_f64(),
                     )
                     .await?;
-                progress.download_try_failed(failed);
+                crawl.progress.download_try_failed(failed);
             }
         }
     }
@@ -149,15 +131,11 @@ async fn download_images<S: Source>(
 
 /// Stores the Image's two Renditions. Each new object's bytes are counted where
 /// it is stored, so a download that fails after storing one still counts it.
-async fn download_one<S: Source>(
-    source: &S,
-    storage: &Storage,
-    work: &ImageDownloadWork,
-    progress: &Progress,
-) -> Result<()> {
-    let bytes = source.fetch_bytes(&work.source_url).await?;
+async fn download_one<S: Source>(crawl: &Crawl<S>, work: &ImageDownloadWork) -> Result<()> {
+    let bytes = crawl.source.fetch_bytes(&work.source_url).await?;
     let full = decode(&bytes)?;
-    let stored = storage
+    let stored = crawl
+        .storage
         .store_rendition(
             work.image_id,
             RenditionKind::Full,
@@ -168,12 +146,13 @@ async fn download_one<S: Source>(
         )
         .await?;
     if stored.created {
-        progress.image_stored();
+        crawl.progress.image_stored();
     }
-    progress.add_stored_bytes(stored.added_bytes);
+    crawl.progress.add_stored_bytes(stored.added_bytes);
 
     let thumbnail = thumbnail(&full.image)?;
-    let stored = storage
+    let stored = crawl
+        .storage
         .store_rendition(
             work.image_id,
             RenditionKind::Thumbnail,
@@ -183,7 +162,7 @@ async fn download_one<S: Source>(
             "image/jpeg",
         )
         .await?;
-    progress.add_stored_bytes(stored.added_bytes);
+    crawl.progress.add_stored_bytes(stored.added_bytes);
     Ok(())
 }
 
