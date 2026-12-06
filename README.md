@@ -2,7 +2,7 @@
 
 Runway photography catalogue for fashion designers: the Workers that fill it from Sources such as firstVIEW, and `runway-api`, which serves it to Clients and to Admins. See [GLOSSARY.md](GLOSSARY.md) for the terms.
 
-Contents: [what the Worker does](#what-the-worker-does), [what `runway-api` is](#what-runway-api-is), [configuration](#configuration) and [`runway-api`'s settings](#runway-api-settings), [developing with devenv](#developing-with-devenv), [testing](#testing), [deploying with the NixOS module](#deploying-with-the-nixos-module), [the first Admin](#first-admin-first-client-key), [the schema](#schema) and its [test harness](#testing-the-schema).
+Contents: [what the Worker does](#what-the-worker-does), [what `runway-api` is](#what-runway-api-is), [configuration](#configuration) and [`runway-api`'s settings](#runway-api-settings), [developing with devenv](#developing-with-devenv), [testing](#testing), [deploying with the NixOS module](#deploying-with-the-nixos-module), [declaring Admins and Clients](#declaring-admins-and-clients), [the first Admin](#first-admin-first-client-key), [the schema](#schema) and its [test harness](#testing-the-schema).
 
 ## What the Worker does
 
@@ -98,7 +98,7 @@ These are all the environment variables `runway-api` reads. The first six are th
 | `RUNWAY_API_CORS_ORIGINS` | `api.corsOrigins` | empty: no CORS | Comma-separated `http` or `https` origins, such as `https://app.example.com,https://admin.example.com`, that a browser may call the Catalogue API from. The API answers them with CORS headers for `GET` and the `Authorization` header, with no credentials. |
 | `RUNWAY_ADMIN_LISTEN` | `api.adminListen` | `127.0.0.1:8081` | `host:port` the Admin Console listens on. The default is loopback only; the module keeps it so. |
 | `RUNWAY_ADMIN_SESSION_LIFETIME` | `api.sessionLifetime` | `12h` | How long an Admin's session stays live after sign-in. |
-| `RUNWAY_API_DECLARED_FILE` | — (the NixOS module declares it in a later ticket) | unset: nothing is reconciled | Path of the JSON file that declares the host's Admins and Clients, reconciled at every start; it names credentials, which are read from `$CREDENTIALS_DIRECTORY`, and a file that does not parse or names a missing credential exits non-zero naming this setting. |
+| `RUNWAY_API_DECLARED_FILE` | `admins` and `clients`: the module writes the file and sets this | unset: nothing is reconciled | Path of the JSON file that declares the host's Admins and Clients, reconciled at every start; it names credentials, which are read from `$CREDENTIALS_DIRECTORY`, and a file that does not parse or names a missing credential exits non-zero naming this setting. The format is [below](#the-declared-file-outside-the-module). |
 | `RUNWAY_WORKER_DOWN_AFTER` | `api.workerDownAfter` | `30s` | How old a Worker's last Heartbeat may be before the Console marks it down. Keep it longer than `RUNWAY_HEARTBEAT_INTERVAL`. |
 | `RUST_LOG` | `api.logLevel` | `info` | The log filter, as for the Worker. |
 
@@ -137,6 +137,21 @@ devenv down                        # stop the processes
 ```
 
 Each process's log is one JSON line per event, as described above. `devenv down` stops the Worker with SIGTERM, a clean stop. The data lives in `.devenv/state/`, so it survives a restart; remove that directory, with the stack stopped, for a fresh start.
+
+**The dev Admin and Client key.** `devenv up` runs `runway-api` with a declaration of one Admin and one Client ([declaring Admins and Clients](#declaring-admins-and-clients)), so you can sign in and call `/v1` at once. They are fixed values, not secrets, so never use them on a real host:
+
+| | |
+| --- | --- |
+| Admin login | `dev` |
+| Admin password | `runway-dev-password` |
+| Client | `dev` |
+| API key | `MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY` |
+
+```sh
+curl -H "Authorization: Bearer MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY" http://127.0.0.1:8080/v1/designers
+```
+
+Sign in to the Console at <http://127.0.0.1:8081/sign-in> as `dev`. Only the `api` process declares them, so `devenv test` and a `cargo run` of your own declare nothing. They are Declared, so the Console shows them read-only. If devenv moved a port, as above, use the one it allocated.
 
 **Running a command against the stack.** With the stack up, `devenv shell -- <command>` runs it in the same environment, so `cargo test` and `cargo run --bin runway-api -- create-admin alice` reach the same Postgres and RustFS.
 
@@ -192,10 +207,12 @@ The module's options are under `services.runway`, and each setting in the [confi
 | `s3.secretAccessKeyFile` | none, required | File that holds the S3 secret key. |
 | `worker.*` | the Worker's own | The Worker's settings: `storageBudget`, `crawlOrder`, `crawlSeed`, `concurrency`, `requestTimeout`, `userAgent`, `firstViewBaseUrl`, `maxAttempts`, `backoffBase`, `backoffCap`, `leaseDuration`, `refreshInterval`, `recheckAge`, `progressInterval`, `heartbeatInterval` and `logLevel`. |
 | `api.*` | `runway-api`'s own, but on loopback | `listen`, `publicUrl`, `corsOrigins` (a list), `adminListen`, `sessionLifetime`, `workerDownAfter` and `logLevel`. |
+| `admins.<login>.passwordFile` | none: no Admin is Declared | File that holds the password of the Declared Admin `<login>`: see [declaring Admins and Clients](#declaring-admins-and-clients). |
+| `clients.<name>.keyFiles` | `[ ]` | Files that each hold one API key of the Declared Client `<name>`: see [declaring Admins and Clients](#declaring-admins-and-clients). |
 
 The module's defaults are the production ones: **no Storage Budget** (`worker.storageBudget = null`) and the **oldest Season first** (`worker.crawlOrder = "oldest"`). Unlike the binary, `api.listen` and `api.adminListen` default to loopback, `127.0.0.1:8080` and `127.0.0.1:8081`, and no option opens the firewall. Set `api.publicUrl`, whose default works only on the host itself.
 
-**Secrets.** The module never puts a secret in the Nix store. `s3.secretAccessKeyFile` and `database.urlFile` are absolute paths of files you put on the host by other means (a secrets manager, `agenix`, `sops-nix`, or by hand), readable by root. systemd hands them to each service with `LoadCredential`, and the local RustFS reads the S3 key from the same file. Do not set either option to a store path.
+**Secrets.** The module never puts a secret in the Nix store. `s3.secretAccessKeyFile` and `database.urlFile` are absolute paths of files you put on the host by other means (a secrets manager, `agenix`, `sops-nix`, or by hand), readable by root. systemd hands them to each service with `LoadCredential`, and the local RustFS reads the S3 key from the same file. Do not set either option to a store path. The passwords and keys of [Declared Admins and Clients](#keeping-the-files-secret) are files in the same way.
 
 ### An example host
 
@@ -240,6 +257,11 @@ The host's flake takes runway as an input and adds its module:
     };
     # holds the S3 secret key and nothing else; the local RustFS uses it too
     s3.secretAccessKeyFile = "/run/keys/runway-s3-secret";
+
+    # a Declared Admin and Client; see "Declaring Admins and Clients" for
+    # what the files hold and how to keep them secret
+    admins.alice.passwordFile = "/run/keys/runway-admin-alice";
+    clients.frontend.keyFiles = [ "/run/keys/runway-client-frontend" ];
   };
 
   services.nginx = {
@@ -296,7 +318,106 @@ The module fails to evaluate when `s3.secretAccessKeyFile` is unset, when `s3.en
 - **Set `api.publicUrl`** to the public `https://` URL of the Catalogue API, because Clients load Renditions from the `url` it builds. **Set `api.corsOrigins`** to the origins of the browser apps that call the API; leave it empty when only servers call it.
 - **Optionally put a CDN in front of `/v1/renditions/`.** A Rendition's URL holds its sha256, so its bytes never change: the API answers with `Cache-Control: public, max-age=31536000, immutable` and a strong `ETag`, and the URL needs no key. Everything else under `/v1` needs a key and must not be cached for other Clients, so route only `/v1/renditions/` through the CDN, on the host `api.publicUrl` names. **A Hidden Rendition stays in the CDN until you purge it** ([ADR 0007](docs/adr/0007-renditions-served-at-sha256-urls.md)): the API refuses it at once, with a 404 that is `no-store`, but copies in a CDN or a browser outlive that until they expire. Purge its `/v1/renditions/<sha256>` URL by hand.
 
+## Declaring Admins and Clients
+
+The usual way to give people and programs access is to **declare** them in the host's configuration ([ADR 0013](docs/adr/0013-declared-admins-clients-and-keys.md)): the Admins who sign in to the Admin Console, and the Clients with the API keys they call the Catalogue API with. A host rebuilt from its configuration then has its access back with no step by hand. A record that the configuration sets is **Declared**. The Admin Console and `runway-create-admin` make the others ([the first Admin](#first-admin-first-client-key)).
+
+```nix
+{
+  services.runway = {
+    admins.alice.passwordFile = "/run/keys/runway-admin-alice";
+    clients.frontend.keyFiles = [
+      "/run/keys/runway-client-frontend"
+      "/run/keys/runway-client-frontend-next" # a second key, to rotate to
+    ];
+  };
+}
+```
+
+- `services.runway.admins.<login>.passwordFile`: the Declared Admin `<login>` and the file that holds its password. A login is a lower-case ASCII letter, then up to 62 lower-case letters, digits, `.`, `_` or `-`.
+- `services.runway.clients.<name>.keyFiles`: the Declared Client `<name>` and a list of files, each holding one API key. The list is empty by default, so a Client may be declared with no key. A Client name is a lower-case ASCII letter, then up to 62 lower-case letters, digits, `_` or `-`.
+
+A password file holds the password and nothing else (one trailing newline is not part of it, and an empty password is refused). A key file holds one key in the format `runway-api` issues: 32 random bytes as 43 characters of base64url without padding. Any other text stops the start, naming the credential. A key is declared once: the same key twice, or a key that belongs to another Client, stops the start too.
+
+**The paths are absolute strings, and the files never enter the Nix store.** Write `"/run/keys/runway-admin-alice"`, never a Nix path literal such as `./alice-password` or `pkgs.writeText`: those are copied into the store, which every user of the host can read. The module refuses a path that is not absolute, and a login or name outside the formats above, when it evaluates, naming the option. It hands each file to `runway-api.service` alone with systemd's `LoadCredential`, so `runway-api` reads it at run time (the Worker's unit gets none). The store holds only the declaration, which names logins, Client names and credential IDs, never a secret.
+
+### Generating a key
+
+`runway-api generate-key` prints one fresh API key in the format the Console issues, and needs no settings and no database. Set `umask 077` first, so the file is never readable by others, even for a moment. From a checkout of the flake:
+
+```sh
+umask 077
+nix shell .#runway --command runway-api generate-key > runway-client-frontend
+```
+
+Anywhere `nix` runs, `nix shell git+https://<gitea-host>/ferro/runway#runway --command runway-api generate-key` does the same from the repository. With a built package it is `result/bin/runway-api generate-key`, and in development `devenv shell -- cargo run --bin runway-api -- generate-key`. Then put the file where `keyFiles` names it, and give the Client's owner the key. Only the key's hash reaches the catalogue, and the Console lists just its first 8 characters, so keep the key where its owner can fetch it. A password needs no command: write the password you choose into its file.
+
+### Keeping the files secret
+
+systemd reads the files as root, before it starts the service, so the `runway` user needs no access to them, and nobody else should have any. Keep them out of the Nix store and out of git. Three ways to put them on the host:
+
+- **agenix:** declare the secret and point the option at its decrypted path, `config.age.secrets.<name>.path`:
+
+  ```nix
+  {
+    age.secrets.runway-admin-alice.file = ./secrets/runway-admin-alice.age;
+    services.runway.admins.alice.passwordFile = config.age.secrets.runway-admin-alice.path;
+  }
+  ```
+
+- **sops-nix:** the same with `config.sops.secrets.<name>.path`:
+
+  ```nix
+  {
+    sops.secrets.runway-client-frontend = { };
+    services.runway.clients.frontend.keyFiles = [ config.sops.secrets.runway-client-frontend.path ];
+  }
+  ```
+
+- **A root-only file** that you put on the host yourself, mode `0400`, owner root. The umask makes the file `0400` from its first byte:
+
+  ```sh
+  sudo install -d -m 0700 /var/lib/runway-keys
+  sudo sh -c 'umask 277 && cat > /var/lib/runway-keys/runway-admin-alice'   # then type the password and press Ctrl-D
+  ```
+
+  A file under `/run`, as the examples above use, does not survive a reboot: put a hand-placed file in a directory that does, such as `/var/lib/runway-keys`.
+
+`config.age.secrets.<name>.path` and `config.sops.secrets.<name>.path` are strings that name a path under `/run`, set when the host activates, so they meet the rule that a path is an absolute string. The encrypted `.age` and sops files may be in git; the decrypted files may not.
+
+### What a deploy does
+
+`runway-api` reads the declaration, checks it and reconciles it in one transaction at every start, after the migrations and before it opens either port, so a deploy (`nixos-rebuild switch`) that restarts it applies the new declaration. **The declaration is authoritative for Declared records.**
+
+- A declared Admin that does not exist is created, and a disabled one is enabled. An Admin made in the Console with the same login becomes Declared.
+- A changed password is replaced: the password in the file is checked against the stored hash, and when it does not verify, the hash is replaced and that Admin's sessions end, so they sign in again. An unchanged password changes nothing.
+- An Admin removed from `admins` is disabled, not deleted, and comes back when declared again.
+- A declared Client that does not exist is registered, and each key in its files is issued. A Client made in the Console with the same name becomes Declared, and so does a key of that Client that the Console issued.
+- A key removed from `keyFiles` is revoked, and a revoked key is never accepted again: declaring it again fails the start, naming the key's 8-character prefix. To rotate a key, add the new file, deploy, move the Client to the new key, then remove the old file and deploy again.
+- A Client removed from `clients` stays registered, with its Declared keys revoked.
+- A failed reconciliation changes nothing. `runway-api` exits non-zero with the reason on stderr and in the journal (`journalctl -u runway-api`), and systemd restarts it every 5 seconds until the declaration is fixed. A missing or unreadable file, an invalid login or key, a key declared twice and a revoked key all fail it this way.
+- Reconciliation writes **no audit entries**: the audit log names an acting Admin, and the configuration's history in git records what was declared. It logs one line with `step: "declared"` and the counts.
+
+### In the Admin Console
+
+A Declared Admin, Client and API key is marked **declared** in the Admin Console and is read-only there: the Console refuses to disable a Declared Admin, to issue a key to a Declared Client and to revoke a Declared key, and the JSON API answers each with 409 and the code `declared`. Change them in the configuration. An Admin, Client or key made in the Console is not Declared and works as before: create and disable Admins, register Clients, issue and revoke their keys. `runway-create-admin` works as before too.
+
+### The declared file outside the module
+
+The module writes the declaration and sets `RUNWAY_API_DECLARED_FILE` for `runway-api.service`. To run `runway-api` yourself, set `RUNWAY_API_DECLARED_FILE` to a JSON file, and put the secrets in the directory `$CREDENTIALS_DIRECTORY` names, one file per credential (systemd's `LoadCredential` makes such a directory, and `devenv up` sets one up for its dev Admin and Client). The file names credentials, never secrets:
+
+```json
+{
+  "admins": { "alice": { "passwordCredential": "admin-password.alice" } },
+  "clients": { "frontend": { "keyCredentials": ["client-key.frontend.0"] } }
+}
+```
+
+Here `$CREDENTIALS_DIRECTORY/admin-password.alice` holds Alice's password and `$CREDENTIALS_DIRECTORY/client-key.frontend.0` the key. `admins` and `clients` are both required (use `{}` for none) and any other member is refused, so a typo is never an empty declaration. A credential ID is one file name, with no `/`. With the setting unset nothing is reconciled, and the Declared records stay as they are. A file that does not parse, a missing credential or an unset `CREDENTIALS_DIRECTORY` exits non-zero naming `RUNWAY_API_DECLARED_FILE`.
+
 ## First Admin, first Client key
+
+The usual way to set up access on a deployed host is to [declare it](#declaring-admins-and-clients), and `devenv up` declares a dev Admin and a dev Client key for development ([the dev values](#developing-with-devenv)). This section is the alternative, for a host that does not declare or for a record you want to make without a deploy: the first Admin from the command line, then Admins, Clients and keys in the Console. Records made this way are not Declared.
 
 With the Worker and `runway-api` running, on a development stack or a deployed host:
 
