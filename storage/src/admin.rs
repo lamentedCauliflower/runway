@@ -853,7 +853,16 @@ impl Storage {
         )
         .execute(&mut *tx)
         .await
-        .map_err(|error| DisableAdminError::Other(anyhow::Error::new(error)))?;
+        .map_err(|error| {
+            // The pre-check takes no lock, so a declare that commits after it
+            // only 0024's trigger sees, and it names the rule in CONSTRAINT.
+            if let sqlx::Error::Database(database) = &error
+                && database.constraint() == Some("admin_disabled_not_declared")
+            {
+                return DisableAdminError::Declared;
+            }
+            DisableAdminError::Other(anyhow::Error::new(error))
+        })?;
         let action: i64 = sqlx::query_scalar!(
             "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'admin_disabled')
              RETURNING id",

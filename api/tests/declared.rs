@@ -7,12 +7,13 @@ mod harness;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use harness::{Api, TestEnv, create_admin, error_code, fresh_env, start_output};
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
 use reqwest::redirect::Policy;
+use runway_storage::admin::DisableAdminError;
 use runway_storage::clients::generate_api_key;
 use serde_json::{Value, json};
 
@@ -281,11 +282,11 @@ async fn admins_page(api: &Api, cookie: &str) -> (StatusCode, String) {
     (status, response.text().await.expect("the Admins page"))
 }
 
-/// The table row of the Admin with `login`: their login cell to the row's end.
-fn admin_row<'a>(page: &'a str, login: &str) -> &'a str {
+/// The table row that starts at `marker`: the marker to the row's end.
+fn page_row<'a>(page: &'a str, marker: &str) -> &'a str {
     let start = page
-        .find(&format!("<td>{login}"))
-        .unwrap_or_else(|| panic!("the page lists {login}: {page}"));
+        .find(marker)
+        .unwrap_or_else(|| panic!("the page lists {marker}: {page}"));
     page[start..].split("</tr>").next().expect("the row's end")
 }
 
@@ -366,11 +367,11 @@ async fn a_declared_admin_is_marked_declared_in_the_json_list_and_on_the_admins_
     let (status, page) = admins_page(&api, &bea_cookie).await;
     assert_eq!(status, StatusCode::OK);
     assert!(
-        admin_row(&page, "alan").contains("declared"),
+        page_row(&page, "<td>alan").contains("declared"),
         "the page marks alan declared: {page}"
     );
     assert!(
-        admin_row(&page, "carol").contains("enabled"),
+        page_row(&page, "<td>carol").contains("enabled"),
         "the page calls carol enabled: {page}"
     );
     assert!(
@@ -446,6 +447,82 @@ async fn the_html_form_refuses_to_disable_a_declared_admin_with_a_message() {
         "a refused disable writes no audit entry: {entries}"
     );
     api.sigterm().await;
+}
+
+/// The storage-level race 0024's trigger exists for: a declare commits after
+/// the disable's pre-check and before its INSERT, so only the trigger sees it,
+/// and its CONSTRAINT name is what turns the refusal into `Declared`.
+#[tokio::test]
+async fn a_declare_landing_mid_disable_answers_declared_from_the_trigger() {
+    let env = fresh_env().await;
+    let hash = runway_storage::admin::hash_password("a password").expect("a password hash");
+    let bea = env
+        .storage
+        .create_admin("bea", &hash)
+        .await
+        .expect("create bea");
+    let alan = env
+        .storage
+        .create_admin("alan", &hash)
+        .await
+        .expect("create alan");
+
+    // The declaration transaction marks alan Declared, uncommitted, and holds
+    // his row, so the disable's pre-check cannot see the mark and its INSERT
+    // waits at the trigger's lock.
+    let mut declare = env.pool.begin().await.expect("begin the declare");
+    sqlx::query("SELECT 1 FROM admin WHERE id = $1 FOR UPDATE")
+        .bind(alan)
+        .execute(&mut *declare)
+        .await
+        .expect("lock alan's row");
+    sqlx::query("INSERT INTO admin_declared (admin_id) VALUES ($1)")
+        .bind(alan)
+        .execute(&mut *declare)
+        .await
+        .expect("declare alan");
+
+    let storage = env.storage.clone();
+    let disable = tokio::spawn(async move { storage.disable_admin(bea, alan).await });
+
+    // Commit the declare only once the disable's INSERT is blocked on it, or
+    // the disable could have read the mark in its pre-check instead.
+    let mut blocked = false;
+    for _ in 0..200 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+              WHERE datname = current_database()
+                AND state = 'active' AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&env.pool)
+        .await
+        .expect("read the waiting backends");
+        if waiting > 0 {
+            blocked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(blocked, "the disable's INSERT waits at the trigger's lock");
+    declare.commit().await.expect("commit the declare");
+
+    match disable.await.expect("the disable task") {
+        Err(DisableAdminError::Declared) => {}
+        other => panic!("a declare landing mid-disable answers Declared: {other:?}"),
+    }
+    let disabled: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM admin_disabled WHERE admin_id = $1")
+            .bind(alan)
+            .fetch_one(&env.pool)
+            .await
+            .expect("read alan's disable");
+    assert_eq!(disabled, 0, "the refused disable writes no mark");
+    let logged: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM admin_action WHERE kind = 'admin_disabled'")
+            .fetch_one(&env.pool)
+            .await
+            .expect("read the audit log");
+    assert_eq!(logged, 0, "the refused disable writes no audit entry");
 }
 
 #[tokio::test]
@@ -1115,10 +1192,7 @@ fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
 
 /// The table row of the key with `prefix`: its prefix cell to the row's end.
 fn key_row<'a>(page: &'a str, prefix: &str) -> &'a str {
-    let start = page
-        .find(&format!("<code>{prefix}</code>"))
-        .unwrap_or_else(|| panic!("the page lists the key {prefix}: {page}"));
-    page[start..].split("</tr>").next().expect("the row's end")
+    page_row(page, &format!("<code>{prefix}</code>"))
 }
 
 async fn clients_page(api: &Api, cookie: &str) -> (StatusCode, String) {

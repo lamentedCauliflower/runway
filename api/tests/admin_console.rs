@@ -259,6 +259,11 @@ async fn disabling_an_admin_ends_their_cookie_and_bearer_sessions_and_they_canno
         .expect("POST /api/admins");
     assert_eq!(created.status(), StatusCode::CREATED);
     let created: Value = created.json().await.expect("the created Admin");
+    assert_eq!(
+        created["declared"],
+        serde_json::json!(false),
+        "a Console-created Admin is not declared"
+    );
     let bob_id = created["id"].as_i64().expect("bob's id");
 
     let bob_cookie = sign_in_ok(&api, "bob", "bob password").await;
