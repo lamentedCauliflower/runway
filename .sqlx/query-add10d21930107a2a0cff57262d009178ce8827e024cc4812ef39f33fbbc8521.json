@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT a.id AS \"id!\",\n                   a.login::text AS \"login!\",\n                   a.created_at AS \"created_at!\",\n                   EXISTS (\n                     SELECT 1 FROM admin_disabled d WHERE d.admin_id = a.id\n                   ) AS \"disabled!\"\n              FROM admin a\n             ORDER BY a.id\n            ",
+  "query": "\n            SELECT c.id AS \"id!\",\n                   c.name::text AS \"name!\",\n                   c.created_at AS \"created_at!\",\n                   EXISTS (SELECT 1 FROM client_declared d WHERE d.client_id = c.id)\n                       AS \"declared!\"\n              FROM client c\n             ORDER BY c.name, c.id\n            ",
   "describe": {
     "columns": [
       {
@@ -9,14 +9,14 @@
         "type_info": "Int8",
         "origin": {
           "Table": {
-            "table": "admin",
+            "table": "client",
             "name": "id"
           }
         }
       },
       {
         "ordinal": 1,
-        "name": "login!",
+        "name": "name!",
         "type_info": "Text",
         "origin": "Expression"
       },
@@ -26,14 +26,14 @@
         "type_info": "Timestamptz",
         "origin": {
           "Table": {
-            "table": "admin",
+            "table": "client",
             "name": "created_at"
           }
         }
       },
       {
         "ordinal": 3,
-        "name": "disabled!",
+        "name": "declared!",
         "type_info": "Bool",
         "origin": "Expression"
       }
@@ -48,5 +48,5 @@
       null
     ]
   },
-  "hash": "ea05ba9837dbaca97cc6a502f9653d11d04698f1ef85844eebb60cf763731afd"
+  "hash": "add10d21930107a2a0cff57262d009178ce8827e024cc4812ef39f33fbbc8521"
 }

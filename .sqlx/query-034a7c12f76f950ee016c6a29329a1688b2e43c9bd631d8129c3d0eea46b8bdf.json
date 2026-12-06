@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id AS \"id!\", name::text AS \"name!\", created_at AS \"created_at!\"\n              FROM client\n             ORDER BY name, id\n            ",
+  "query": "\n        SELECT c.id AS \"id!\",\n               c.name::text AS \"name!\",\n               EXISTS (SELECT 1 FROM client_declared d WHERE d.client_id = c.id)\n                   AS \"declared!\"\n          FROM client c\n        ",
   "describe": {
     "columns": [
       {
@@ -22,14 +22,9 @@
       },
       {
         "ordinal": 2,
-        "name": "created_at!",
-        "type_info": "Timestamptz",
-        "origin": {
-          "Table": {
-            "table": "client",
-            "name": "created_at"
-          }
-        }
+        "name": "declared!",
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -38,8 +33,8 @@
     "nullable": [
       false,
       null,
-      false
+      null
     ]
   },
-  "hash": "0e1758f39712279ae2199a068c4629c807b68729b6dcba8091cd915f26eaa963"
+  "hash": "034a7c12f76f950ee016c6a29329a1688b2e43c9bd631d8129c3d0eea46b8bdf"
 }

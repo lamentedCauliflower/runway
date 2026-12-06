@@ -68,6 +68,55 @@ let
     };
   };
 
+  # A host declaring one Admin and one Client with two keys: the module writes
+  # the JSON `runway-api` reads and hands each file over as a credential.
+  declaring = host {
+    services.runway = {
+      worker.enable = true;
+      api.enable = true;
+      s3.secretAccessKeyFile = "/run/keys/runway-s3-secret";
+      admins.alice.passwordFile = "/run/keys/runway-alice";
+      clients.frontend.keyFiles = [
+        "/run/keys/runway-frontend-0"
+        "/run/keys/runway-frontend-1"
+      ];
+    };
+  };
+
+  # Impossible declarations: a bad login, a bad Client name and a relative
+  # path must each fail evaluation, naming the option.
+  badAdminLogin = host {
+    services.runway = {
+      api.enable = true;
+      s3.secretAccessKeyFile = "/run/keys/runway-s3-secret";
+      admins.Alice.passwordFile = "/run/keys/runway-alice";
+    };
+  };
+
+  badClientName = host {
+    services.runway = {
+      api.enable = true;
+      s3.secretAccessKeyFile = "/run/keys/runway-s3-secret";
+      clients.Frontend.keyFiles = [ "/run/keys/runway-frontend" ];
+    };
+  };
+
+  relativeAdminPasswordFile = host {
+    services.runway = {
+      api.enable = true;
+      s3.secretAccessKeyFile = "/run/keys/runway-s3-secret";
+      admins.alice.passwordFile = "runway-alice";
+    };
+  };
+
+  relativeClientKeyFile = host {
+    services.runway = {
+      api.enable = true;
+      s3.secretAccessKeyFile = "/run/keys/runway-s3-secret";
+      clients.frontend.keyFiles = [ "runway-frontend" ];
+    };
+  };
+
   hasCredential =
     unit: name:
     lib.any (credential: lib.hasPrefix "${name}:" credential) unit.serviceConfig.LoadCredential;
@@ -93,6 +142,13 @@ let
   ];
 
   loadCredentialFlag = credential: "--property=${lib.escapeShellArg "LoadCredential=${credential}"}";
+
+  # The declaration the module writes, as `runway-api` parses it.
+  declaration =
+    config:
+    builtins.fromJSON (
+      builtins.readFile config.systemd.services.runway-api.environment.RUNWAY_API_DECLARED_FILE
+    );
 in
 assert lib.assertMsg (!bare.services.postgresql.enable) "importing the module enabled Postgres";
 assert lib.assertMsg (!bare.services.rustfs.enable) "importing the module enabled RustFS";
@@ -176,6 +232,51 @@ assert lib.assertMsg (failsWith missingDatabaseUrlFile "services.runway.database
   "an external database with no urlFile must fail its assertion, naming the option";
 assert lib.assertMsg (failsWith missingS3Endpoint "services.runway.s3.endpoint")
   "an external S3 with no endpoint must fail its assertion, naming the option";
+
+# Declared Admins, Clients and keys: the JSON holds logins, Client names and
+# credential IDs only, and every declared file reaches the API's unit as its
+# own credential.
+assert lib.assertMsg (
+  (declaration declaring).admins.alice.passwordCredential == "admin-password.alice"
+) "the declaration file does not name alice's password credential";
+assert lib.assertMsg (
+  (declaration declaring).clients.frontend.keyCredentials == [
+    "client-key.frontend.0"
+    "client-key.frontend.1"
+  ]
+) "the declaration file does not name frontend's key credentials in keyFiles order";
+assert lib.assertMsg (
+  (declaration api) == {
+    admins = { };
+    clients = { };
+  }
+) "an API host with nothing declared must still write the declaration file";
+assert lib.assertMsg (hasCredential declaring.systemd.services.runway-api "admin-password.alice")
+  "the API did not take the declared Admin's password as a credential";
+assert lib.assertMsg (hasCredential declaring.systemd.services.runway-api "client-key.frontend.0")
+  "the API did not take the declared Client's first key as a credential";
+assert lib.assertMsg (hasCredential declaring.systemd.services.runway-api "client-key.frontend.1")
+  "the API did not take the declared Client's second key as a credential";
+assert lib.assertMsg (
+  !(hasCredential declaring.systemd.services.runway-api "admin-password.nobody")
+) "the API took a credential for an Admin nobody declared";
+assert lib.assertMsg (
+  !(hasCredential declaring.systemd.services.runway-worker "admin-password.alice")
+  && !(hasCredential declaring.systemd.services.runway-worker "client-key.frontend.0")
+) "the Worker took a declared Admin's or Client's credential";
+assert lib.assertMsg (
+  !(declaring.systemd.services.runway-worker.environment ? RUNWAY_API_DECLARED_FILE)
+) "the Worker set RUNWAY_API_DECLARED_FILE, which is the API's alone";
+
+assert lib.assertMsg (failsWith badAdminLogin "services.runway.admins")
+  "a bad Admin login must fail its assertion, naming the option";
+assert lib.assertMsg (failsWith badClientName "services.runway.clients")
+  "a bad Client name must fail its assertion, naming the option";
+assert lib.assertMsg
+  (failsWith relativeAdminPasswordFile "services.runway.admins.alice.passwordFile")
+  "a relative Admin password file must fail its assertion, naming the option";
+assert lib.assertMsg (failsWith relativeClientKeyFile "services.runway.clients.frontend.keyFiles")
+  "a relative Client key file must fail its assertion, naming the option";
 
 # systemd reads one `LoadCredential=` assignment as one `ID:PATH`, so the
 # transient `create-admin` unit needs one flag per credential: joined, the

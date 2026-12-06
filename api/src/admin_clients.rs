@@ -33,6 +33,9 @@ pub struct ApiKeyItem {
     /// Whether the key is revoked; a revoked key stops working at once.
     pub revoked: bool,
     pub revoked_at: Option<String>,
+    /// Whether the configuration declares the key; a Declared key is revoked
+    /// only by leaving the configuration.
+    pub declared: bool,
 }
 
 /// One Client and its keys.
@@ -41,6 +44,9 @@ pub struct ClientItem {
     pub id: i64,
     pub name: String,
     pub created_at: String,
+    /// Whether the configuration declares the Client; new keys are issued only
+    /// from the configuration.
+    pub declared: bool,
     pub keys: Vec<ApiKeyItem>,
 }
 
@@ -73,6 +79,7 @@ fn key_item(key: ApiKey) -> ApiKeyItem {
         created_at: time_text(key.created_at),
         revoked,
         revoked_at: key.revoked_at.map(time_text),
+        declared: key.declared,
     }
 }
 
@@ -81,6 +88,7 @@ fn client_item(client: Client) -> ClientItem {
         id: client.id,
         name: client.name,
         created_at: time_text(client.created_at),
+        declared: client.declared,
         keys: client.keys.into_iter().map(key_item).collect(),
     }
 }
@@ -104,6 +112,9 @@ fn register_client_error(error: RegisterClientError) -> ApiError {
 fn issue_key_error(error: IssueApiKeyError) -> ApiError {
     match error {
         IssueApiKeyError::NotFound => ApiError::not_found(),
+        IssueApiKeyError::Declared => {
+            ApiError::new(StatusCode::CONFLICT, "declared", error.to_string())
+        }
         IssueApiKeyError::Other(err) => ApiError::internal(err),
     }
 }
@@ -113,6 +124,9 @@ fn revoke_key_error(error: RevokeApiKeyError) -> ApiError {
         RevokeApiKeyError::NotFound => ApiError::not_found(),
         RevokeApiKeyError::AlreadyRevoked => {
             ApiError::new(StatusCode::CONFLICT, "already_revoked", error.to_string())
+        }
+        RevokeApiKeyError::Declared => {
+            ApiError::new(StatusCode::CONFLICT, "declared", error.to_string())
         }
         RevokeApiKeyError::Other(err) => ApiError::internal(err),
     }
@@ -219,6 +233,7 @@ pub async fn issue_key_form(
             }
             let status = match error {
                 IssueApiKeyError::NotFound => StatusCode::NOT_FOUND,
+                IssueApiKeyError::Declared => StatusCode::CONFLICT,
                 IssueApiKeyError::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
             render_clients(&state, &session, &error.to_string(), status, None).await
@@ -245,6 +260,7 @@ pub async fn revoke_key_form(
             let status = match error {
                 RevokeApiKeyError::NotFound => StatusCode::NOT_FOUND,
                 RevokeApiKeyError::AlreadyRevoked => StatusCode::CONFLICT,
+                RevokeApiKeyError::Declared => StatusCode::CONFLICT,
                 RevokeApiKeyError::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
             render_clients(&state, &session, &error.to_string(), status, None).await
@@ -307,6 +323,7 @@ pub async fn post_client(
         (status = 401, body = ErrorBody),
         (status = 403, body = ErrorBody),
         (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody),
         (status = 500, body = ErrorBody),
     )
 )]

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT EXISTS (SELECT 1 FROM api_key k WHERE k.id = $1) AS \"exists!\",\n                   EXISTS (SELECT 1 FROM api_key_revoked r WHERE r.api_key_id = $1)\n                       AS \"revoked!\"\n            ",
+  "query": "\n            SELECT EXISTS (SELECT 1 FROM client WHERE id = $1) AS \"exists!\",\n                   EXISTS (SELECT 1 FROM client_declared d WHERE d.client_id = $1)\n                       AS \"declared!\"\n            ",
   "describe": {
     "columns": [
       {
@@ -11,7 +11,7 @@
       },
       {
         "ordinal": 1,
-        "name": "revoked!",
+        "name": "declared!",
         "type_info": "Bool",
         "origin": "Expression"
       }
@@ -26,5 +26,5 @@
       null
     ]
   },
-  "hash": "6c0e0b0af3771fe396d1140951eefcacd4e6e03f26d1408f14b7103eeff209df"
+  "hash": "105dc72948110f1d33ccb8c851f9e7992d910ac4227e87af8bb4060342c7e98d"
 }

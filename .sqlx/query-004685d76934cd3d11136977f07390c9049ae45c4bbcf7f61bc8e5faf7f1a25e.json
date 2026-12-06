@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id FROM client WHERE id = $1",
+  "query": "INSERT INTO client (name) VALUES ($1::text) RETURNING id",
   "describe": {
     "columns": [
       {
@@ -17,12 +17,12 @@
     ],
     "parameters": {
       "Left": [
-        "Int8"
+        "Text"
       ]
     },
     "nullable": [
       false
     ]
   },
-  "hash": "76725bd38695704b4ea76d04cc04f8c9a44faaf41e51628c09e826858a55e93f"
+  "hash": "004685d76934cd3d11136977f07390c9049ae45c4bbcf7f61bc8e5faf7f1a25e"
 }

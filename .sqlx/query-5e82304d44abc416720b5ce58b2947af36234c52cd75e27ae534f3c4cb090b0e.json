@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT a.id AS \"id!\",\n                   a.login::text AS \"login!\",\n                   a.password_hash::text AS \"password_hash!\",\n                   EXISTS (SELECT 1 FROM admin_declared d WHERE d.admin_id = a.id)\n                       AS \"declared!\"\n              FROM admin a\n            ",
+  "query": "\n        SELECT a.id AS \"id!\",\n               a.login::text AS \"login!\",\n               a.password_hash::text AS \"password_hash!\",\n               EXISTS (SELECT 1 FROM admin_declared d WHERE d.admin_id = a.id)\n                   AS \"declared!\"\n          FROM admin a\n        ",
   "describe": {
     "columns": [
       {
@@ -43,5 +43,5 @@
       null
     ]
   },
-  "hash": "5e5165d18acb69c103a75d18ef846deb7712afa5942b7fe67a363eeed62912c1"
+  "hash": "5e82304d44abc416720b5ce58b2947af36234c52cd75e27ae534f3c4cb090b0e"
 }
