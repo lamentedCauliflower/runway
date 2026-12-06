@@ -13,6 +13,22 @@ let
   # RustFS as an address. Nothing below repeats a port or a socket path.
   databaseUrl = "postgres:///${database}?host=${config.env.PGHOST}&port=${toString config.env.PGPORT}&user=${database}";
 
+  # The dev Admin and Client, so `devenv up` can sign in and call `/v1` at once.
+  # Fixed, documented values, not secrets (ADR 0013), so the store may hold them.
+  # The declaration has the format the NixOS module writes, and the credentials
+  # are the files `runway-api` reads from `$CREDENTIALS_DIRECTORY`.
+  devAdminPassword = "runway-dev-password";
+  devClientKey = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY";
+  devDeclared = (pkgs.formats.json { }).generate "runway-declared-dev.json" {
+    admins.dev.passwordCredential = "admin-password.dev";
+    clients.dev.keyCredentials = [ "client-key.dev.0" ];
+  };
+  devCredentials = pkgs.runCommand "runway-dev-credentials" { } ''
+    mkdir -p $out
+    printf '%s' ${lib.escapeShellArg devAdminPassword} > $out/admin-password.dev
+    printf '%s' ${lib.escapeShellArg devClientKey} > $out/client-key.dev.0
+  '';
+
   inherit (pkgs)
     deadnix
     nixfmt
@@ -91,6 +107,10 @@ in
         RUNWAY_API_LISTEN = "127.0.0.1:${toString apiPort}";
         RUNWAY_ADMIN_LISTEN = "127.0.0.1:${toString adminPort}";
         RUNWAY_API_PUBLIC_URL = "http://127.0.0.1:${toString apiPort}";
+        # Only the `api` process reconciles: the Worker, the shell and
+        # `devenv test` keep their own settings.
+        RUNWAY_API_DECLARED_FILE = "${devDeclared}";
+        CREDENTIALS_DIRECTORY = "${devCredentials}";
       };
       after = [
         "devenv:processes:postgres"
