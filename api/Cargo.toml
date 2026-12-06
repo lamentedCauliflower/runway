@@ -14,8 +14,8 @@ askama = "0.16"
 axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
-getrandom = "0.3"
-hmac = "0.12"
+getrandom.workspace = true
+hmac.workspace = true
 humantime.workspace = true
 runway-storage = { path = "../storage" }
 serde.workspace = true
