@@ -23,7 +23,30 @@ pkgs.testers.runNixOSTest {
           # The test's key is in the store; the module's design does not need
           # it to be, and reads the file only at run time.
           s3.secretAccessKeyFile = "${pkgs.writeText "runway-s3-secret" "vm-test-secret"}";
+
+          # One Admin and one Client, declared through the module's options.
+          # Their files are written at run time, as the Operator's are, not
+          # taken from the store.
+          admins.alice.passwordFile = "/run/runway-test-secrets/admin-password";
+          clients.frontend.keyFiles = [ "/run/runway-test-secrets/client-key" ];
         };
+      };
+
+      # The declared secrets, written before the API's unit loads them.
+      systemd.services.runway-test-secrets = {
+        description = "The test's declared password and API key, outside the store";
+        before = [ "runway-api.service" ];
+        requiredBy = [ "runway-api.service" ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          RuntimeDirectory = "runway-test-secrets";
+          UMask = "0077";
+        };
+        script = ''
+          printf '%s' 'vm-test-password' > "$RUNTIME_DIRECTORY/admin-password"
+          printf '%s' 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' > "$RUNTIME_DIRECTORY/client-key"
+        '';
       };
 
       environment.systemPackages = [
@@ -107,12 +130,41 @@ pkgs.testers.runNixOSTest {
     assert "postgresql.service" not in requires
     assert "rustfs.service" not in requires
 
+    # The declared Admin and Client are reconciled at the API's start: the
+    # files are not in the store, and the API's unit takes one LoadCredential
+    # per declared file while the Worker's unit takes none.
+    api_unit_file = machine.succeed("systemctl cat runway-api.service")
+    assert "LoadCredential=admin-password.alice:/run/runway-test-secrets/admin-password" in api_unit_file
+    assert "LoadCredential=client-key.frontend.0:/run/runway-test-secrets/client-key" in api_unit_file
+    worker_unit_file = machine.succeed("systemctl cat runway-worker.service")
+    assert "admin-password." not in worker_unit_file
+    assert "client-key." not in worker_unit_file
+    assert "RUNWAY_API_DECLARED_FILE=" in machine.succeed(
+      "systemctl show -p Environment runway-api.service"
+    )
+    assert "RUNWAY_API_DECLARED_FILE" not in machine.succeed(
+      "systemctl show -p Environment runway-worker.service"
+    )
+
+    # The declared Admin signs in on the admin port with its password.
+    machine.succeed(
+      "curl -fsS -X POST -H 'Content-Type: application/json' "
+      "-d '{\"login\":\"alice\",\"password\":\"vm-test-password\"}' "
+      "http://127.0.0.1:8081/api/sessions | grep -q '\"token\"'"
+    )
+    # And the declared Client's key reaches /v1 on the API port.
+    machine.succeed(
+      "curl -fsS -H 'Authorization: Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' "
+      "http://127.0.0.1:8080/v1/designers | grep -q '\"items\"'"
+    )
+
     # The installed command runs with the service's environment, credential
-    # and user, and takes the password on stdin.
+    # and user, and takes the password on stdin. It creates a second Admin,
+    # beside the Declared one, as the Console does.
     machine.succeed("command -v runway-create-admin")
-    machine.succeed("printf '%s' 'admin-password' | runway-create-admin alice")
+    machine.succeed("printf '%s' 'admin-password' | runway-create-admin bob")
     machine.wait_until_succeeds(
-      "runuser -u postgres -- psql -d runway -tAc \"select count(*) from admin where login = 'alice'\" | grep -qx 1"
+      "runuser -u postgres -- psql -d runway -tAc \"select count(*) from admin where login = 'bob'\" | grep -qx 1"
     )
 
     # Stopping either sends SIGTERM, and each exits 0.
