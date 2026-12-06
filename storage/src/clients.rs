@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
+use secrecy::SecretString;
 use sha2::{Digest, Sha256};
 
 use crate::Storage;
@@ -41,10 +42,10 @@ pub struct Client {
 
 /// A key as issuing it answers: the row the Console lists, and the full key,
 /// which is shown once and never stored.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct IssuedApiKey {
     pub key: ApiKey,
-    pub secret: String,
+    pub secret: SecretString,
 }
 
 /// Why a Client could not be registered.
@@ -287,7 +288,7 @@ impl Storage {
                 revoked_at: None,
                 declared: false,
             },
-            secret,
+            secret: secret.into(),
         })
     }
 

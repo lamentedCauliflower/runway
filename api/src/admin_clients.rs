@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use runway_storage::clients::{
     ApiKey, Client, IssueApiKeyError, RegisterClientError, RevokeApiKeyError,
 };
+use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -57,7 +58,7 @@ pub struct ClientList {
 }
 
 /// A newly issued key. `key` is the full key, shown only in this response.
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Serialize, ToSchema)]
 pub struct IssuedKeyItem {
     pub id: i64,
     pub client_id: i64,
@@ -65,6 +66,18 @@ pub struct IssuedKeyItem {
     pub created_at: String,
     /// The full key. It is not stored and can never be shown again.
     pub key: String,
+}
+
+impl std::fmt::Debug for IssuedKeyItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuedKeyItem")
+            .field("id", &self.id)
+            .field("client_id", &self.client_id)
+            .field("prefix", &self.prefix)
+            .field("created_at", &self.created_at)
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
 }
 
 fn time_text(time: chrono::DateTime<chrono::Utc>) -> String {
@@ -223,7 +236,7 @@ pub async fn issue_key_form(
                 client_id: issued.key.client_id,
                 prefix: issued.key.prefix,
                 created_at: time_text(issued.key.created_at),
-                key: issued.secret,
+                key: issued.secret.expose_secret().to_string(),
             };
             render_clients(&state, &session, "", StatusCode::OK, Some(&item)).await
         }
@@ -343,7 +356,7 @@ pub async fn post_client_key(
                 client_id: issued.key.client_id,
                 prefix: issued.key.prefix,
                 created_at: time_text(issued.key.created_at),
-                key: issued.secret,
+                key: issued.secret.expose_secret().to_string(),
             };
             let mut response = (StatusCode::CREATED, Json(item)).into_response();
             response
@@ -382,5 +395,24 @@ pub async fn post_revoke_key(
     match state.storage.revoke_api_key(session.id, id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => revoke_key_error(error).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issued_key_debug_does_not_print_the_key() {
+        let item = IssuedKeyItem {
+            id: 1,
+            client_id: 2,
+            prefix: "prefix00".to_string(),
+            created_at: "2026-01-01 00:00:00 UTC".to_string(),
+            key: "the-issued-api-key".to_string(),
+        };
+        let debug = format!("{item:?}");
+        assert!(!debug.contains("the-issued-api-key"), "{debug}");
+        assert!(debug.contains("REDACTED"), "{debug}");
     }
 }

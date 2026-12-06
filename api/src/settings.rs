@@ -10,6 +10,7 @@ use axum::http::{HeaderValue, Uri};
 use runway_storage::Settings as StorageSettings;
 
 /// Everything `runway-api` needs from its environment.
+#[derive(Debug)]
 pub struct Settings {
     /// The database and bucket, named and defaulted as the Worker's.
     pub storage: StorageSettings,
@@ -40,7 +41,7 @@ impl Settings {
                 s3_region: or_default("RUNWAY_S3_REGION", "us-east-1"),
                 s3_bucket: or_default("RUNWAY_S3_BUCKET", "runway"),
                 s3_access_key_id: required("RUNWAY_S3_ACCESS_KEY_ID")?,
-                s3_secret_access_key: required("RUNWAY_S3_SECRET_ACCESS_KEY")?,
+                s3_secret_access_key: required("RUNWAY_S3_SECRET_ACCESS_KEY")?.into(),
             },
             listen: address("RUNWAY_API_LISTEN", "0.0.0.0:8080")?,
             public_url: url("RUNWAY_API_PUBLIC_URL", "http://127.0.0.1:8080")?,
@@ -115,4 +116,33 @@ fn origin_value(name: &str, origin: &str) -> Result<HeaderValue> {
         bail!("{name} is not an HTTP origin: {origin}");
     }
     HeaderValue::from_str(origin).with_context(|| format!("{name} is not an origin: {origin}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_debug_does_not_print_the_s3_secret() {
+        let settings = Settings {
+            storage: StorageSettings {
+                database_url: "postgres://localhost/runway".to_string(),
+                s3_endpoint: "http://127.0.0.1:9000".to_string(),
+                s3_region: "us-east-1".to_string(),
+                s3_bucket: "runway".to_string(),
+                s3_access_key_id: "access-key".to_string(),
+                s3_secret_access_key: "the-s3-secret".into(),
+            },
+            listen: "0.0.0.0:8080".parse().expect("an address"),
+            public_url: "http://127.0.0.1:8080".to_string(),
+            cors_origins: Vec::new(),
+            admin_listen: "127.0.0.1:8081".parse().expect("an address"),
+            session_lifetime: Duration::from_secs(12 * 60 * 60),
+            declared_file: None,
+            worker_down_after: Duration::from_secs(30),
+        };
+        let debug = format!("{settings:?}");
+        assert!(!debug.contains("the-s3-secret"), "{debug}");
+        assert!(debug.contains("REDACTED"), "{debug}");
+    }
 }

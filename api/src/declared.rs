@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use runway_storage::declared::{DeclaredAdmin, DeclaredApiKey, DeclaredClient};
+use secrecy::SecretString;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -122,7 +123,7 @@ fn validate_credential(id: &str, who: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_password(directory: Option<&Path>, id: &str, login: &str) -> Result<String> {
+fn read_password(directory: Option<&Path>, id: &str, login: &str) -> Result<SecretString> {
     let bytes = read_credential(directory, id, &format!("the Admin {login:?}"))?;
     let password = String::from_utf8(bytes).with_context(|| {
         format!("{SETTING}: the credential {id:?} for the Admin {login:?} is not UTF-8")
@@ -130,7 +131,7 @@ fn read_password(directory: Option<&Path>, id: &str, login: &str) -> Result<Stri
     if password.is_empty() {
         bail!("{SETTING}: the credential {id:?} for the Admin {login:?} is an empty password");
     }
-    Ok(password)
+    Ok(SecretString::from(password))
 }
 
 fn read_key(directory: Option<&Path>, id: &str, client: &str) -> Result<String> {

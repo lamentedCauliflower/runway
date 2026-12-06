@@ -22,6 +22,7 @@ use chrono::Utc;
 use hmac::{Hmac, KeyInit, Mac};
 use runway_storage::Storage;
 pub use runway_storage::admin::{hash_password, verify_password};
+use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 
 use crate::app::AdminState;
@@ -42,7 +43,7 @@ pub struct AdminSession {
     pub id: i64,
     pub login: String,
     /// The raw session token, from the cookie or the bearer header.
-    pub token: String,
+    pub token: SecretString,
     pub via_bearer: bool,
 }
 
@@ -51,16 +52,18 @@ pub struct AdminSession {
 pub async fn authenticate(
     storage: &Storage,
     login: &str,
-    password: &str,
+    password: &SecretString,
 ) -> Result<Option<(i64, String)>> {
     let credentials = storage.admin_credentials(login).await?;
     let hash = credentials
         .as_ref()
         .map(|admin| admin.password_hash.clone());
-    let password = password.to_string();
-    let verified = tokio::task::spawn_blocking(move || verify_password(hash.as_deref(), &password))
-        .await
-        .context("verifying a password")?;
+    let password = password.clone();
+    let verified = tokio::task::spawn_blocking(move || {
+        verify_password(hash.as_deref(), password.expose_secret())
+    })
+    .await
+    .context("verifying a password")?;
     let Some(credentials) = credentials else {
         return Ok(None);
     };
@@ -71,16 +74,17 @@ pub async fn authenticate(
 }
 
 /// A fresh opaque session token and the sha256 to store for it.
-pub fn new_session_token() -> Result<(String, Vec<u8>)> {
+pub fn new_session_token() -> Result<(SecretString, Vec<u8>)> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes)
         .map_err(|error| anyhow::anyhow!("reading random bytes for a session: {error}"))?;
-    let token = URL_SAFE_NO_PAD.encode(bytes);
-    Ok((token.clone(), token_hash(&token)))
+    let token = SecretString::from(URL_SAFE_NO_PAD.encode(bytes));
+    let hash = token_hash(&token);
+    Ok((token, hash))
 }
 
-pub fn token_hash(token: &str) -> Vec<u8> {
-    Sha256::digest(token.as_bytes()).to_vec()
+pub fn token_hash(token: &SecretString) -> Vec<u8> {
+    Sha256::digest(token.expose_secret().as_bytes()).to_vec()
 }
 
 /// Open a session for an Admin and answer its token, or `None` when the Admin
@@ -89,7 +93,7 @@ pub async fn open_session(
     storage: &Storage,
     admin_id: i64,
     lifetime: Duration,
-) -> Result<Option<String>> {
+) -> Result<Option<SecretString>> {
     let (token, hash) = new_session_token()?;
     let expires_at = Utc::now() + chrono::Duration::from_std(lifetime)?;
     if storage
@@ -103,8 +107,8 @@ pub async fn open_session(
 }
 
 /// The CSRF token of a session, as hex.
-pub fn csrf_token(session_token: &str) -> String {
-    let mut mac = Hmac::<Sha256>::new_from_slice(session_token.as_bytes())
+pub fn csrf_token(session_token: &SecretString) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(session_token.expose_secret().as_bytes())
         .expect("HMAC accepts a key of any length");
     mac.update(b"csrf");
     hex(&mac.finalize().into_bytes())
@@ -199,7 +203,7 @@ pub async fn require_session(
     next: Next,
 ) -> Response {
     let (token, via_bearer) = match bearer_or_cookie(request.headers()) {
-        Some((token, via_bearer)) => (token.to_string(), via_bearer),
+        Some((token, via_bearer)) => (SecretString::from(token), via_bearer),
         None => return unauthenticated(&request),
     };
     let admin_id = match state.storage.admin_session_admin(&token_hash(&token)).await {
