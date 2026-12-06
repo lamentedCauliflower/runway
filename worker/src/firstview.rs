@@ -23,9 +23,9 @@ pub const NAME: &str = "firstview";
 /// names the project.
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
 
-const LISTINGS: [&str; 2] = ["women", "men"];
+const LISTINGS: [Gender; 2] = [Gender::Women, Gender::Men];
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct FirstView {
     base_url: String,
     client: reqwest::Client,
@@ -52,11 +52,10 @@ impl FirstView {
         }
     }
 
-    fn page_url(&self, listing: &'static str, page: u32) -> String {
+    fn page_url(&self, listing: Gender, page: u32) -> String {
         let gender = match listing {
-            "women" => "Women",
-            "men" => "Men",
-            other => panic!("firstVIEW has no {other} listing"),
+            Gender::Women => "Women",
+            Gender::Men => "Men",
         };
         format!(
             "{}/collection_results.php?page={page}&filter_year=&filter_season=&s_t=&s_p=&s_g={gender}&s_n=&l=",
@@ -173,11 +172,11 @@ impl Source for FirstView {
             .collect()
     }
 
-    fn listing_of(&self, url: &str) -> Option<&'static str> {
+    fn listing_of(&self, url: &str) -> Option<Gender> {
         if url.contains("s_g=Women") {
-            Some("women")
+            Some(Gender::Women)
         } else if url.contains("s_g=Men") {
-            Some("men")
+            Some(Gender::Men)
         } else {
             None
         }
@@ -497,7 +496,7 @@ mod tests {
         )
     }
 
-    fn url(listing: &'static str, page: u32) -> String {
+    fn url(listing: Gender, page: u32) -> String {
         firstview().page_url(listing, page)
     }
 
@@ -506,6 +505,28 @@ mod tests {
             .iter()
             .map(|descriptor| descriptor.source_ref.as_str())
             .collect()
+    }
+
+    #[test]
+    fn every_listing_has_a_url_that_names_it() {
+        let firstview = firstview();
+        assert_eq!(
+            firstview
+                .listings()
+                .iter()
+                .map(|listing| listing.key)
+                .collect::<Vec<_>>(),
+            LISTINGS
+        );
+        for listing in LISTINGS {
+            let url = firstview.page_url(listing, 2);
+            assert_eq!(firstview.listing_of(&url), Some(listing));
+        }
+        assert_eq!(
+            firstview.listing_of("https://fake.test/collection_images.php?id=58096"),
+            None,
+            "an Image Collection page is no listing"
+        );
     }
 
     fn city(country: &str, name: &str) -> Option<City> {
@@ -575,7 +596,7 @@ mod tests {
     #[test]
     fn parses_the_rows_and_the_page_count_of_page_0() {
         let page = firstview()
-            .parse_listing(&url("women", 0), WOMEN_0)
+            .parse_listing(&url(Gender::Women, 0), WOMEN_0)
             .expect("the listing parses");
 
         assert_eq!(
@@ -584,7 +605,7 @@ mod tests {
         );
         assert_eq!(
             page.further_pages,
-            [url("women", 1)],
+            [url(Gender::Women, 1)],
             "one page count means pages 1 to M-1"
         );
 
@@ -644,7 +665,7 @@ mod tests {
     #[test]
     fn parses_later_pages_without_enqueuing_more_pages() {
         let page = firstview()
-            .parse_listing(&url("women", 1), WOMEN_1)
+            .parse_listing(&url(Gender::Women, 1), WOMEN_1)
             .expect("the listing parses");
 
         assert_eq!(
@@ -679,7 +700,7 @@ mod tests {
     #[test]
     fn maps_the_city_rows() {
         let page = firstview()
-            .parse_listing(&url("women", 1), WOMEN_1)
+            .parse_listing(&url(Gender::Women, 1), WOMEN_1)
             .expect("the listing parses");
         let row = |reference: &str| {
             page.image_collections
@@ -697,7 +718,7 @@ mod tests {
     #[test]
     fn maps_bridal_rows_regardless_of_their_nature() {
         let page = firstview()
-            .parse_listing(&url("women", 1), WOMEN_1)
+            .parse_listing(&url(Gender::Women, 1), WOMEN_1)
             .expect("the listing parses");
         let row = |reference: &str| {
             page.image_collections
@@ -733,7 +754,7 @@ mod tests {
     #[test]
     fn skips_a_street_style_row() {
         let page = firstview()
-            .parse_listing(&url("women", 1), WOMEN_1)
+            .parse_listing(&url(Gender::Women, 1), WOMEN_1)
             .expect("a Street Style row is not an error");
 
         assert!(
@@ -745,7 +766,7 @@ mod tests {
     #[test]
     fn maps_the_bridal_page() {
         let page = firstview()
-            .parse_listing(&url("women", 0), BRIDAL)
+            .parse_listing(&url(Gender::Women, 0), BRIDAL)
             .expect("the page parses");
 
         assert_eq!(refs(&page), ["57820"]);
@@ -758,7 +779,7 @@ mod tests {
     #[test]
     fn parses_the_mens_listing() {
         let page = firstview()
-            .parse_listing(&url("men", 0), MEN_0)
+            .parse_listing(&url(Gender::Men, 0), MEN_0)
             .expect("the listing parses");
 
         assert_eq!(refs(&page), ["57861", "57879", "57865"]);
@@ -778,7 +799,7 @@ mod tests {
     #[test]
     fn a_page_with_no_count_is_an_error() {
         let err = firstview()
-            .parse_listing(&url("women", 0), NO_COUNT)
+            .parse_listing(&url(Gender::Women, 0), NO_COUNT)
             .expect_err("a page with no number in cd_results is an error");
         assert!(
             err.to_string().contains("no result count"),
@@ -789,7 +810,7 @@ mod tests {
     #[test]
     fn zero_results_is_an_empty_listing() {
         let page = firstview()
-            .parse_listing(&url("women", 0), EMPTY)
+            .parse_listing(&url(Gender::Women, 0), EMPTY)
             .expect("a really empty listing parses");
         assert!(page.image_collections.is_empty());
         assert!(page.further_pages.is_empty());

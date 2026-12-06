@@ -1,6 +1,7 @@
 //! The Heartbeat: a Postgres row each Worker instance refreshes, so the Admin
 //! Console can tell whether it is alive and what it is doing (migration 0010).
 
+use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use uuid::Uuid;
 
 use crate::progress::Progress;
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Heartbeat {
     inner: Arc<Inner>,
 }
@@ -23,6 +24,18 @@ struct Inner {
     started_at: DateTime<Utc>,
     state: Mutex<WorkerState>,
     progress: Progress,
+}
+
+impl fmt::Debug for Inner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Heartbeat")
+            .field("instance_id", &self.instance_id)
+            .field("source_id", &self.source_id)
+            .field("started_at", &self.started_at)
+            .field("state", &self.state)
+            .field("progress", &self.progress)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Heartbeat {
@@ -127,6 +140,7 @@ impl Heartbeat {
 
 /// Owns the reporter task. Dropping it stops the reporter; `finish` also
 /// writes the final, `stopping` Heartbeat.
+#[derive(Debug)]
 pub struct Reporter {
     heartbeat: Heartbeat,
     task: Option<JoinHandle<()>>,

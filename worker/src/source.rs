@@ -4,11 +4,11 @@
 use std::future::Future;
 
 use anyhow::Result;
-use runway_storage::{ImageCollectionDescriptor, ImageDescriptor};
+use runway_storage::{Gender, ImageCollectionDescriptor, ImageDescriptor};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listing {
-    pub key: &'static str,
+    pub key: Gender,
     pub first_page_url: String,
 }
 
@@ -25,14 +25,13 @@ pub struct ImageCollectionPage {
     pub images: Vec<ImageDescriptor>,
 }
 
-#[allow(async_fn_in_trait)] // one generic Discovery holds the future, never a dyn Source
 pub trait Source {
     fn name(&self) -> &'static str;
 
     fn listings(&self) -> Vec<Listing>;
 
     /// Which listing a page URL belongs to, so its walk can be completed.
-    fn listing_of(&self, url: &str) -> Option<&'static str>;
+    fn listing_of(&self, url: &str) -> Option<Gender>;
 
     fn parse_listing(&self, url: &str, body: &str) -> Result<ListingPage>;
 

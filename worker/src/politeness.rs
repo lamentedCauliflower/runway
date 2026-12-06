@@ -16,11 +16,12 @@ const FLOOR: u32 = 1;
 
 /// A Source's concurrency limit and its pause, shared by every request the
 /// Worker makes to it: listing pages, Image Collection pages and images.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Politeness {
     inner: Arc<Inner>,
 }
 
+#[derive(Debug)]
 struct Inner {
     maximum: u32,
     retry: Retry,
@@ -28,6 +29,7 @@ struct Inner {
     changed: Notify,
 }
 
+#[derive(Debug)]
 struct State {
     limit: u32,
     in_flight: u32,
@@ -146,6 +148,7 @@ impl Politeness {
 }
 
 /// One request's hold on the limit: dropping it frees the slot.
+#[derive(Debug)]
 pub struct Permit {
     politeness: Politeness,
 }

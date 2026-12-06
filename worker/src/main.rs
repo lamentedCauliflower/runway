@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use runway_storage::{Settings, Storage, WorkerState, budget};
 use tracing_subscriber::EnvFilter;
 
+mod crawl;
 mod discovery;
 mod download;
 mod fetch;
@@ -19,6 +20,7 @@ mod retry;
 mod shutdown;
 mod source;
 
+use crawl::Crawl;
 use firstview::FirstView;
 use order::CrawlOrder;
 use politeness::Politeness;
@@ -67,7 +69,7 @@ async fn run() -> Result<()> {
     let order = crawl_order()?;
     let refresh_interval = duration("RUNWAY_REFRESH_INTERVAL", "6h")?;
     let recheck_age = duration("RUNWAY_RECHECK_AGE", "7d")?;
-    let mut shutdown = shutdown::install();
+    let mut shutdown = shutdown::install().context("installing the signal handlers")?;
 
     tracing::info!(step = "connect", "connecting to Postgres and S3");
     // Compose starts the Worker alongside Postgres and RustFS, and gating on
@@ -109,11 +111,13 @@ async fn run() -> Result<()> {
 
     let (progress, reporter) = progress::Progress::start(
         storage.clone(),
-        source_id,
-        source.name(),
-        politeness,
-        budget,
-        progress_interval,
+        progress::Start {
+            source_id,
+            source: source.name(),
+            politeness,
+            budget,
+            interval: progress_interval,
+        },
     )
     .await?;
     let (heartbeat, heartbeats) = heartbeat::Heartbeat::start(
@@ -128,8 +132,21 @@ async fn run() -> Result<()> {
     let listing_keys = source
         .listings()
         .iter()
-        .map(|listing| listing.key)
+        .map(|listing| listing.key.as_str())
         .collect::<Vec<_>>();
+    let crawl = Crawl {
+        source: source.clone(),
+        storage: storage.clone(),
+        source_id,
+        order,
+        lease_seconds,
+        refresh_interval,
+        retry: retry.clone(),
+        recheck_age,
+        concurrency,
+        progress: progress.clone(),
+        shutdown: shutdown.clone(),
+    };
     let mut first = true;
     loop {
         // A paused Source starts no walk and claims no page; deleting the pause
@@ -157,19 +174,7 @@ async fn run() -> Result<()> {
             );
         }
         heartbeat.set_state(WorkerState::Discovering);
-        let discovered = discovery::discover(
-            source.clone(),
-            storage.clone(),
-            source_id,
-            order,
-            lease_seconds,
-            refresh_interval,
-            retry.clone(),
-            shutdown.clone(),
-            concurrency,
-            progress.clone(),
-        )
-        .await?;
+        let discovered = discovery::discover(&crawl).await?;
         tracing::info!(
             step = "discovery",
             discovered,
@@ -190,35 +195,11 @@ async fn run() -> Result<()> {
             let fetch_done = fetching.clone();
             let (fetched, downloaded) = tokio::try_join!(
                 async {
-                    let result = fetch::fetch(
-                        source.clone(),
-                        storage.clone(),
-                        source_id,
-                        order,
-                        lease_seconds,
-                        retry.clone(),
-                        recheck_age,
-                        deadline,
-                        shutdown.clone(),
-                        concurrency,
-                        progress.clone(),
-                    )
-                    .await;
+                    let result = fetch::fetch(&crawl, deadline).await;
                     fetch_done.store(false, Ordering::SeqCst);
                     result
                 },
-                download::download(
-                    source.clone(),
-                    storage.clone(),
-                    source_id,
-                    lease_seconds,
-                    retry.clone(),
-                    deadline,
-                    fetching,
-                    shutdown.clone(),
-                    progress.clone(),
-                    concurrency,
-                )
+                download::download(&crawl, deadline, fetching)
             )?;
             tracing::info!(
                 step = "fetch",

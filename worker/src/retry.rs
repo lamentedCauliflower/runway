@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 /// Exponential backoff with full jitter (research §7 on #3).
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Retry {
     pub max_attempts: i32,
     pub base: Duration,
