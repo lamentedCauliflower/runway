@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use harness::{Api, TestEnv, create_admin, fresh_env, start_output};
+use harness::{Api, TestEnv, create_admin, error_code, fresh_env, start_output};
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
 use reqwest::redirect::Policy;
@@ -677,6 +677,18 @@ async fn a_restart_with_a_malformed_key_refuses_the_start_without_naming_it() {
 #[tokio::test]
 async fn removing_a_client_revokes_its_declared_keys_but_keeps_it_registered() {
     let env = fresh_env().await;
+    assert!(
+        create_admin(&env, "alice", "the password")
+            .await
+            .status
+            .success()
+    );
+    let api = Api::start(&env, &[]).await;
+    let token = json_session(&api, "alice", "the password").await;
+    let client_id = register_json(&api, &token, "frontend").await;
+    let (console_key, _) = issue_json(&api, &token, client_id).await;
+    api.sigterm().await;
+
     let declaration = Declaration::new();
     let declared_key = fresh_key();
     declaration.write(&declaration_of(
@@ -687,14 +699,12 @@ async fn removing_a_client_revokes_its_declared_keys_but_keeps_it_registered() {
     declaration.credential("client-key.frontend.0", &format!("{declared_key}\n"));
 
     let api = Api::start(&env, &declaration.envs()).await;
-    let token = json_session(&api, "alice", "the password").await;
-    let clients = clients_json(&api, &token).await;
-    let client_id = client_named(&clients, "frontend")["id"]
-        .as_i64()
-        .expect("the Client's id");
-    let (console_key, _) = issue_json(&api, &token, client_id).await;
     assert_eq!(key_status(&api, &declared_key).await, StatusCode::OK);
-    assert_eq!(key_status(&api, &console_key).await, StatusCode::OK);
+    assert_eq!(
+        key_status(&api, &console_key).await,
+        StatusCode::OK,
+        "the key issued before the Client was declared still works"
+    );
     api.sigterm().await;
 
     declaration.write(&declaration_of(
@@ -859,4 +869,327 @@ async fn a_key_declared_twice_or_under_another_client_refuses_the_start() {
         "the message names the key's prefix {prefix}: {}",
         output(&failed)
     );
+}
+
+// ---- Declared Clients and API keys are read-only in the Admin Console ----
+
+fn csrf_token(html: &str) -> String {
+    const FIELD: &str = "name=\"csrf_token\" value=\"";
+    let start = html.find(FIELD).expect("the page has a CSRF field") + FIELD.len();
+    html[start..]
+        .split('"')
+        .next()
+        .expect("a CSRF token")
+        .to_string()
+}
+
+fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+    let start = text.find(start).expect("the start marker") + start.len();
+    text[start..].split(end).next().expect("the end marker")
+}
+
+/// The table row of the key with `prefix`: its prefix cell to the row's end.
+fn key_row<'a>(page: &'a str, prefix: &str) -> &'a str {
+    let start = page
+        .find(&format!("<code>{prefix}</code>"))
+        .unwrap_or_else(|| panic!("the page lists the key {prefix}: {page}"));
+    page[start..].split("</tr>").next().expect("the row's end")
+}
+
+async fn clients_page(api: &Api, cookie: &str) -> (StatusCode, String) {
+    let response = client()
+        .get(api.admin_url("/clients"))
+        .header(COOKIE, cookie)
+        .send()
+        .await
+        .expect("GET /clients");
+    let status = response.status();
+    (status, response.text().await.expect("the Clients page"))
+}
+
+async fn form_post(api: &Api, path: &str, cookie: &str, csrf: &str) -> reqwest::Response {
+    client()
+        .post(api.admin_url(path))
+        .header(COOKIE, cookie)
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(serde_urlencoded::to_string([("csrf_token", csrf)]).expect("a URL-encoded form"))
+        .send()
+        .await
+        .expect("POST a Clients form")
+}
+
+async fn audit(api: &Api, token: &str) -> Value {
+    client()
+        .get(api.admin_url("/api/audit?page_size=100"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("GET /api/audit")
+        .json()
+        .await
+        .expect("the audit log's JSON")
+}
+
+/// A declaration with one Declared Client and key, a Console-registered
+/// Client, and a session for both the JSON API and the HTML pages.
+struct DeclaredClients {
+    _declaration: Declaration,
+    api: Api,
+    token: String,
+    cookie: String,
+    declared_client_id: i64,
+    declared_key_id: i64,
+    declared_key: String,
+    console_client_id: i64,
+}
+
+async fn declared_and_console_clients() -> DeclaredClients {
+    let env = fresh_env().await;
+    assert!(
+        create_admin(&env, "alice", "the password")
+            .await
+            .status
+            .success()
+    );
+    let declaration = Declaration::new();
+    let key = fresh_key();
+    declaration.write(&declaration_of(
+        json!({ "alice": admin("admin-password.alice") }),
+        clients(&[("frontend", &["client-key.frontend.0"])]),
+    ));
+    declaration.credential("admin-password.alice", "the password");
+    declaration.credential("client-key.frontend.0", &format!("{key}\n"));
+
+    let api = Api::start(&env, &declaration.envs()).await;
+    let token = json_session(&api, "alice", "the password").await;
+    let cookie = sign_in_ok(&api, "alice", "the password").await;
+
+    let listed = clients_json(&api, &token).await;
+    let declared = client_named(&listed, "frontend");
+    let declared_client_id = declared["id"].as_i64().expect("the Declared Client's id");
+    let declared_key_id = declared["keys"][0]["id"]
+        .as_i64()
+        .expect("the Declared key's id");
+    let console_client_id = register_json(&api, &token, "backend").await;
+
+    DeclaredClients {
+        _declaration: declaration,
+        api,
+        token,
+        cookie,
+        declared_client_id,
+        declared_key_id,
+        declared_key: key,
+        console_client_id,
+    }
+}
+
+#[tokio::test]
+async fn declared_clients_and_keys_are_marked_and_have_no_console_controls() {
+    let fixture = declared_and_console_clients().await;
+    issue_json(&fixture.api, &fixture.token, fixture.console_client_id).await;
+
+    let listed = clients_json(&fixture.api, &fixture.token).await;
+    let declared = client_named(&listed, "frontend");
+    assert_eq!(declared["declared"], json!(true));
+    assert_eq!(declared["keys"][0]["declared"], json!(true));
+    let console = client_named(&listed, "backend");
+    assert_eq!(console["declared"], json!(false));
+    assert_eq!(console["keys"][0]["declared"], json!(false));
+    let declared_prefix = declared["keys"][0]["prefix"]
+        .as_str()
+        .expect("the Declared key's prefix");
+    let console_prefix = console["keys"][0]["prefix"]
+        .as_str()
+        .expect("the Console key's prefix");
+
+    let (status, page) = clients_page(&fixture.api, &fixture.cookie).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        page.contains("<td>frontend <span class=\"declared\">declared</span></td>"),
+        "the page marks the Declared Client: {page}"
+    );
+    let declared_row = key_row(&page, declared_prefix);
+    assert!(
+        declared_row.contains("declared"),
+        "the page marks the Declared key: {declared_row}"
+    );
+    let console_row = key_row(&page, console_prefix);
+    assert!(
+        console_row.contains("active"),
+        "the Console-issued key is active: {console_row}"
+    );
+    assert!(
+        !page.contains(&format!(
+            "action=\"/clients/{}/keys\"",
+            fixture.declared_client_id
+        )),
+        "the Declared Client has no issue form"
+    );
+    assert!(
+        !page.contains(&format!(
+            "action=\"/keys/{}/revoke\"",
+            fixture.declared_key_id
+        )),
+        "the Declared key has no revoke form"
+    );
+    assert!(
+        page.contains(&format!(
+            "action=\"/clients/{}/keys\"",
+            fixture.console_client_id
+        )),
+        "the Console-registered Client still has its issue form"
+    );
+
+    fixture.api.sigterm().await;
+}
+
+#[tokio::test]
+async fn issuing_or_revoking_a_declared_clients_key_is_refused_and_writes_no_audit_entry() {
+    let fixture = declared_and_console_clients().await;
+    let before = audit(&fixture.api, &fixture.token).await;
+
+    let response = client()
+        .post(
+            fixture
+                .api
+                .admin_url(&format!("/api/clients/{}/keys", fixture.declared_client_id)),
+        )
+        .bearer_auth(&fixture.token)
+        .send()
+        .await
+        .expect("POST /api/clients/{id}/keys for the Declared Client");
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(error_code(response).await, "declared");
+
+    let response = client()
+        .post(
+            fixture
+                .api
+                .admin_url(&format!("/api/keys/{}/revoke", fixture.declared_key_id)),
+        )
+        .bearer_auth(&fixture.token)
+        .send()
+        .await
+        .expect("POST /api/keys/{id}/revoke for the Declared key");
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(error_code(response).await, "declared");
+
+    let (_, page) = clients_page(&fixture.api, &fixture.cookie).await;
+    let csrf = csrf_token(&page);
+    let refused = form_post(
+        &fixture.api,
+        &format!("/clients/{}/keys", fixture.declared_client_id),
+        &fixture.cookie,
+        &csrf,
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert!(
+        refused
+            .text()
+            .await
+            .expect("the refusal")
+            .contains("Declared"),
+        "the form names the Declared Client's refusal"
+    );
+    let refused = form_post(
+        &fixture.api,
+        &format!("/keys/{}/revoke", fixture.declared_key_id),
+        &fixture.cookie,
+        &csrf,
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert!(
+        refused
+            .text()
+            .await
+            .expect("the refusal")
+            .contains("Declared"),
+        "the form names the Declared key's refusal"
+    );
+
+    assert_eq!(
+        key_status(&fixture.api, &fixture.declared_key).await,
+        StatusCode::OK,
+        "the Declared key still calls /v1"
+    );
+    let after = audit(&fixture.api, &fixture.token).await;
+    assert_eq!(
+        after["items"], before["items"],
+        "a refused issuing or revocation writes no audit entry"
+    );
+
+    fixture.api.sigterm().await;
+}
+
+#[tokio::test]
+async fn a_console_registered_clients_keys_are_issued_and_revoked_as_before() {
+    let fixture = declared_and_console_clients().await;
+    let (_, page) = clients_page(&fixture.api, &fixture.cookie).await;
+    let csrf = csrf_token(&page);
+
+    let issued = form_post(
+        &fixture.api,
+        &format!("/clients/{}/keys", fixture.console_client_id),
+        &fixture.cookie,
+        &csrf,
+    )
+    .await;
+    assert_eq!(issued.status(), StatusCode::OK);
+    let issued_page = issued.text().await.expect("the page with the new key");
+    let key = between(
+        &issued_page,
+        "<p class=\"key\">New API key: <code>",
+        "</code>",
+    )
+    .to_string();
+    assert_eq!(key_status(&fixture.api, &key).await, StatusCode::OK);
+    let key_id: i64 = between(&issued_page, "action=\"/keys/", "/revoke\"")
+        .parse()
+        .expect("the key's id");
+
+    let revoked = form_post(
+        &fixture.api,
+        &format!("/keys/{key_id}/revoke"),
+        &fixture.cookie,
+        &csrf_token(&issued_page),
+    )
+    .await;
+    assert_eq!(revoked.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        key_status(&fixture.api, &key).await,
+        StatusCode::UNAUTHORIZED,
+        "the form revokes the Console-issued key"
+    );
+
+    let (key, prefix) = issue_json(&fixture.api, &fixture.token, fixture.console_client_id).await;
+    assert_eq!(key_status(&fixture.api, &key).await, StatusCode::OK);
+    let listed = clients_json(&fixture.api, &fixture.token).await;
+    let console = client_named(&listed, "backend");
+    assert_eq!(console["declared"], json!(false));
+    let issued = console["keys"]
+        .as_array()
+        .expect("the Console Client's keys")
+        .iter()
+        .find(|key| key["prefix"] == json!(prefix))
+        .expect("the JSON-issued key is listed");
+    assert_eq!(issued["declared"], json!(false));
+
+    let key_id = issued["id"].as_i64().expect("the key's id");
+    let response = client()
+        .post(fixture.api.admin_url(&format!("/api/keys/{key_id}/revoke")))
+        .bearer_auth(&fixture.token)
+        .send()
+        .await
+        .expect("POST /api/keys/{id}/revoke for the Console Client");
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        key_status(&fixture.api, &key).await,
+        StatusCode::UNAUTHORIZED,
+        "the JSON API revokes the Console-issued key"
+    );
+
+    fixture.api.sigterm().await;
 }

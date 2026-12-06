@@ -15,7 +15,7 @@
 <tbody>
 {% for client in clients %}
 <tr>
-<td>{{ client.name }}</td>
+<td>{{ client.name }}{% if client.declared %} <span class="declared">declared</span>{% endif %}</td>
 <td>{{ client.created_at }}</td>
 <td>
 <table>
@@ -25,9 +25,9 @@
 <tr>
 <td><code>{{ key.prefix }}</code></td>
 <td>{{ key.created_at }}</td>
-<td>{% if key.revoked %}revoked{% if let Some(at) = key.revoked_at %} at {{ at }}{% endif %}{% else %}active{% endif %}</td>
+<td>{% if key.declared %}declared{% else if key.revoked %}revoked{% if let Some(at) = key.revoked_at %} at {{ at }}{% endif %}{% else %}active{% endif %}</td>
 <td>
-{% if !key.revoked %}
+{% if !key.revoked && !key.declared %}
 <form method="post" action="/keys/{{ key.id }}/revoke">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 <button type="submit">Revoke</button>
@@ -38,10 +38,12 @@
 {% endfor %}
 </tbody>
 </table>
+{% if !client.declared %}
 <form method="post" action="/clients/{{ client.id }}/keys">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 <button type="submit">Issue an API key</button>
 </form>
+{% endif %}
 </td>
 </tr>
 {% endfor %}

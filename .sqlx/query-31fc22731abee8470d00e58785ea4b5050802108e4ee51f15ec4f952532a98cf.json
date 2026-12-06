@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT k.id AS \"id!\",\n                   k.client_id AS \"client_id!\",\n                   k.prefix::text AS \"prefix!\",\n                   k.created_at AS \"created_at!\",\n                   r.revoked_at\n              FROM api_key k\n              LEFT JOIN api_key_revoked r ON r.api_key_id = k.id\n             ORDER BY k.id\n            ",
+  "query": "\n            SELECT k.id AS \"id!\",\n                   k.client_id AS \"client_id!\",\n                   k.prefix::text AS \"prefix!\",\n                   k.created_at AS \"created_at!\",\n                   r.revoked_at,\n                   EXISTS (SELECT 1 FROM api_key_declared d WHERE d.api_key_id = k.id)\n                       AS \"declared!\"\n              FROM api_key k\n              LEFT JOIN api_key_revoked r ON r.api_key_id = k.id\n             ORDER BY k.id\n            ",
   "describe": {
     "columns": [
       {
@@ -52,6 +52,12 @@
             "name": "revoked_at"
           }
         }
+      },
+      {
+        "ordinal": 5,
+        "name": "declared!",
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -62,8 +68,9 @@
       false,
       null,
       false,
-      true
+      true,
+      null
     ]
   },
-  "hash": "b6d559521ca03547e1ceeebc5252e9e7951deaf832518ee8bc3bfac050761891"
+  "hash": "31fc22731abee8470d00e58785ea4b5050802108e4ee51f15ec4f952532a98cf"
 }
