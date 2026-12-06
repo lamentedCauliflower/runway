@@ -98,7 +98,7 @@ These are all the environment variables `runway-api` reads. The first six are th
 | `RUNWAY_API_CORS_ORIGINS` | `api.corsOrigins` | empty: no CORS | Comma-separated `http` or `https` origins, such as `https://app.example.com,https://admin.example.com`, that a browser may call the Catalogue API from. The API answers them with CORS headers for `GET` and the `Authorization` header, with no credentials. |
 | `RUNWAY_ADMIN_LISTEN` | `api.adminListen` | `127.0.0.1:8081` | `host:port` the Admin Console listens on. The default is loopback only; the module keeps it so. |
 | `RUNWAY_ADMIN_SESSION_LIFETIME` | `api.sessionLifetime` | `12h` | How long an Admin's session stays live after sign-in. |
-| `RUNWAY_API_DECLARED_FILE` | set by the NixOS module whenever `api.enable` | unset: nothing is reconciled | Path of the JSON file that declares the host's Admins and Clients, reconciled at every start; it names credentials, which are read from `$CREDENTIALS_DIRECTORY`, and a file that does not parse or names a missing credential exits non-zero naming this setting. |
+| `RUNWAY_API_DECLARED_FILE` | — (the NixOS module declares it in a later ticket) | unset: nothing is reconciled | Path of the JSON file that declares the host's Admins and Clients, reconciled at every start; it names credentials, which are read from `$CREDENTIALS_DIRECTORY`, and a file that does not parse or names a missing credential exits non-zero naming this setting. |
 | `RUNWAY_WORKER_DOWN_AFTER` | `api.workerDownAfter` | `30s` | How old a Worker's last Heartbeat may be before the Console marks it down. Keep it longer than `RUNWAY_HEARTBEAT_INTERVAL`. |
 | `RUST_LOG` | `api.logLevel` | `info` | The log filter, as for the Worker. |
 
@@ -190,14 +190,12 @@ The module's options are under `services.runway`, and each setting in the [confi
 | `s3.endpoint` | the local RustFS | URL of the S3 service; required when `s3.createLocally` is off. |
 | `s3.region`, `s3.bucket`, `s3.accessKeyId` | `us-east-1`, `runway`, `runway` | `RUNWAY_S3_REGION`, `RUNWAY_S3_BUCKET` and `RUNWAY_S3_ACCESS_KEY_ID`. The access key id is not a secret. |
 | `s3.secretAccessKeyFile` | none, required | File that holds the S3 secret key. |
-| `admins` | empty | Admins to declare, keyed by login, each with `passwordFile`, the absolute path of the file holding its password. |
-| `clients` | empty | Clients to declare, keyed by Client name, each with `keyFiles`, the absolute paths of the files each holding one API key. |
 | `worker.*` | the Worker's own | The Worker's settings: `storageBudget`, `crawlOrder`, `crawlSeed`, `concurrency`, `requestTimeout`, `userAgent`, `firstViewBaseUrl`, `maxAttempts`, `backoffBase`, `backoffCap`, `leaseDuration`, `refreshInterval`, `recheckAge`, `progressInterval`, `heartbeatInterval` and `logLevel`. |
 | `api.*` | `runway-api`'s own, but on loopback | `listen`, `publicUrl`, `corsOrigins` (a list), `adminListen`, `sessionLifetime`, `workerDownAfter` and `logLevel`. |
 
 The module's defaults are the production ones: **no Storage Budget** (`worker.storageBudget = null`) and the **oldest Season first** (`worker.crawlOrder = "oldest"`). Unlike the binary, `api.listen` and `api.adminListen` default to loopback, `127.0.0.1:8080` and `127.0.0.1:8081`, and no option opens the firewall. Set `api.publicUrl`, whose default works only on the host itself.
 
-**Secrets.** The module never puts a secret in the Nix store. `s3.secretAccessKeyFile`, `database.urlFile`, each `admins.<login>.passwordFile` and each `clients.<name>.keyFiles` entry are absolute paths of files you put on the host by other means (a secrets manager, `agenix`, `sops-nix`, or by hand), readable by root. systemd hands them to each service with `LoadCredential`, and the local RustFS reads the S3 key from the same file. Do not set any of them to a store path.
+**Secrets.** The module never puts a secret in the Nix store. `s3.secretAccessKeyFile` and `database.urlFile` are absolute paths of files you put on the host by other means (a secrets manager, `agenix`, `sops-nix`, or by hand), readable by root. systemd hands them to each service with `LoadCredential`, and the local RustFS reads the S3 key from the same file. Do not set either option to a store path.
 
 ### An example host
 
@@ -242,8 +240,6 @@ The host's flake takes runway as an input and adds its module:
     };
     # holds the S3 secret key and nothing else; the local RustFS uses it too
     s3.secretAccessKeyFile = "/run/keys/runway-s3-secret";
-    admins.alice.passwordFile = "/run/keys/runway-alice";
-    clients.frontend.keyFiles = [ "/run/keys/runway-frontend-key" ];
   };
 
   services.nginx = {
@@ -264,23 +260,6 @@ The host's flake takes runway as an input and adds its module:
 ```
 
 `nixos-rebuild switch --flake .#catalogue` deploys it. The Worker and `runway-api` run as `runway-worker.service` and `runway-api.service` under the dynamic user `runway`; both connect to the local Postgres over its Unix socket as the `runway` role, with no password. Follow them with `journalctl -u runway-worker -f` and `journalctl -u runway-api -f`. A stop sends SIGTERM and each exits 0.
-
-### Declared Admins, Clients and keys
-
-`admins` and `clients` declare access from the host's configuration, so a rebuilt host comes back with its Admins, Clients and API keys ([ADR 0013](docs/adr/0013-declared-admins-clients-and-keys.md)). The declaration is keyed by login and Client name, and each secret is the path of a file, never its value:
-
-```nix
-{
-  services.runway = {
-    admins.alice.passwordFile = "/run/agenix/runway-alice";
-    clients.frontend.keyFiles = [ "/run/agenix/runway-frontend-key" ];
-  };
-}
-```
-
-Each file holds one secret: the Admin's password, or one API key in the format `runway-api generate-key` prints. The module writes the declaration as a JSON file of logins, Client names and credential IDs — never a secret — and gives `runway-api` one `LoadCredential` per file. At every start `runway-api` creates or enables each declared Admin, replaces a password that no longer matches, registers each declared Client, and issues each of its keys; an Admin or key that leaves the configuration is disabled or revoked at the next start. A Client that leaves stays registered, as nothing is deleted, and a revoked key is never revived.
-
-The module fails to evaluate when a login does not match `^[a-z][a-z0-9._-]{0,62}$`, a Client name does not match `^[a-z][a-z0-9_-]{0,62}$`, or a file path is not absolute.
 
 `overlays.default` is for a host that wants `pkgs.runway` from its own nixpkgs: add `nixpkgs.overlays = [ runway.overlays.default ];` and `services.runway.package = pkgs.runway;`. Without it the module uses the package the flake built with its own pinned nixpkgs.
 
@@ -320,8 +299,6 @@ The module fails to evaluate when `s3.secretAccessKeyFile` is unset, when `s3.en
 ## First Admin, first Client key
 
 With the Worker and `runway-api` running, on a development stack or a deployed host:
-
-On a host that declares `services.runway.admins`, `runway-api` creates the declared Admins at every start, so step 1 is not needed for them, and declared Clients and keys need no step 3.
 
 1. **Create the first Admin.** The password is read from stdin, not from an argument, and stored as an argon2id hash. A login is a lower-case ASCII letter, then up to 62 lower-case letters, digits, `.`, `_` or `-`.
 
