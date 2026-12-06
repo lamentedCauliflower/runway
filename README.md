@@ -395,7 +395,7 @@ systemd reads the files as root, before it starts the service, so the `runway` u
 - A declared Client that does not exist is registered, and each key in its files is issued. A Client made in the Console with the same name becomes Declared, and so does a key of that Client that the Console issued.
 - A key removed from `keyFiles` is revoked, and a revoked key is never accepted again: declaring it again fails the start, naming the key's 8-character prefix. To rotate a key, add the new file, deploy, move the Client to the new key, then remove the old file and deploy again.
 - A Client removed from `clients` stays registered, with its Declared keys revoked.
-- A failed reconciliation changes nothing. `runway-api` exits non-zero with the reason on stderr and in the journal (`journalctl -u runway-api`), and systemd restarts it every 5 seconds until the declaration is fixed. A missing or unreadable file, an invalid login or key, a key declared twice and a revoked key all fail it this way.
+- A failed reconciliation changes nothing. `runway-api` exits non-zero with the reason in a JSON log line on stdout, which the journal keeps (`journalctl -u runway-api`), and systemd restarts it every 5 seconds until the declaration is fixed. An invalid login or key, a key declared twice and a revoked key all fail it this way. A missing or unreadable secret file fails earlier: systemd refuses to load the credential, so `runway-api` does not start, and the journal names the credential.
 - Reconciliation writes **no audit entries**: the audit log names an acting Admin, and the configuration's history in git records what was declared. It logs one line with `step: "declared"` and the counts.
 
 ### In the Admin Console
