@@ -1,6 +1,7 @@
 # The NixOS module: the Worker and the API as hardened systemd services, with,
-# on the same host by default, Postgres 18 and RustFS, and a command to create
-# an Admin. services.runway.admins and services.runway.clients join it later.
+# on the same host by default, Postgres 18 and RustFS, a command to create an
+# Admin, and the Admins, Clients and keys the host declares for `runway-api`
+# to reconcile at every start.
 { self }:
 {
   config,
@@ -77,6 +78,66 @@ let
   ++ lib.optional (
     !cfg.database.createLocally && cfg.database.urlFile != null
   ) "database-url:${cfg.database.urlFile}";
+
+  # The login and Client name formats of the schema (0008, 0009).
+  loginPattern = "[a-z][a-z0-9._-]{0,62}";
+  clientNamePattern = "[a-z][a-z0-9_-]{0,62}";
+
+  # One assertion per declared record and file, so the message names exactly
+  # the option to fix.
+  declaredAssertions =
+    lib.concatLists (
+      lib.mapAttrsToList (login: admin: [
+        {
+          assertion = builtins.match loginPattern login != null;
+          message = "services.runway.admins.${login}: a login is one lower-case letter, then up to 62 of a-z, 0-9, '.', '_' or '-'.";
+        }
+        {
+          assertion = lib.hasPrefix "/" admin.passwordFile;
+          message = "services.runway.admins.${login}.passwordFile must be an absolute path given as a string, so the password is read at run time and never enters the Nix store.";
+        }
+      ]) cfg.admins
+    )
+    ++ lib.concatLists (
+      lib.mapAttrsToList (
+        name: client:
+        [
+          {
+            assertion = builtins.match clientNamePattern name != null;
+            message = "services.runway.clients.${name}: a Client name is one lower-case letter, then up to 62 of a-z, 0-9, '_' or '-'.";
+          }
+        ]
+        ++ lib.imap0 (index: file: {
+          assertion = lib.hasPrefix "/" file;
+          message = "services.runway.clients.${name}.keyFiles.${toString index} must be an absolute path given as a string, so the key is read at run time and never enters the Nix store.";
+        }) client.keyFiles
+      ) cfg.clients
+    );
+
+  # The declaration `runway-api` reconciles: logins, Client names and the
+  # credential IDs of their secrets, never a secret. The store may hold it.
+  declared = (pkgs.formats.json { }).generate "runway-declared.json" {
+    admins = lib.mapAttrs (login: _: {
+      passwordCredential = "admin-password.${login}";
+    }) cfg.admins;
+    clients = lib.mapAttrs (name: client: {
+      keyCredentials = lib.imap0 (index: _: "client-key.${name}.${toString index}") client.keyFiles;
+    }) cfg.clients;
+  };
+
+  # One `LoadCredential` per declared file, for the API's unit alone.
+  declaredCredentials =
+    lib.concatLists (
+      lib.mapAttrsToList (login: admin: [
+        "admin-password.${login}:${admin.passwordFile}"
+      ]) cfg.admins
+    )
+    ++ lib.concatLists (
+      lib.mapAttrsToList (
+        name: client:
+        lib.imap0 (index: file: "client-key.${name}.${toString index}:${file}") client.keyFiles
+      ) cfg.clients
+    );
 
   # The README's `runway-api` settings that belong to the API alone. Unlike
   # the binary, the module listens on loopback by default.
@@ -293,6 +354,61 @@ in
           time: its value never enters the Nix store.
         '';
         example = "/run/keys/runway-s3-secret";
+      };
+    };
+
+    admins = lib.mkOption {
+      type = lib.types.attrsOf (
+        lib.types.submodule {
+          options.passwordFile = lib.mkOption {
+            type = lib.types.str;
+            description = ''
+              Absolute path, given as a string, of the file holding this
+              Admin's password. It is handed to `runway-api` with
+              `LoadCredential` and read at run time: its value never enters
+              the Nix store. Never a Nix path literal.
+            '';
+            example = "/run/agenix/runway-alice";
+          };
+        }
+      );
+      default = { };
+      description = ''
+        The Admins this host declares, keyed by login, reconciled by
+        `runway-api` at every start: each is created or enabled, and its
+        password replaced when its file no longer verifies. An Admin whose
+        login leaves this set is disabled at the next start.
+      '';
+      example = {
+        alice.passwordFile = "/run/agenix/runway-alice";
+      };
+    };
+
+    clients = lib.mkOption {
+      type = lib.types.attrsOf (
+        lib.types.submodule {
+          options.keyFiles = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [ ];
+            description = ''
+              Absolute paths, given as strings, of the files each holding one
+              API key of this Client. They are handed to `runway-api` with
+              `LoadCredential` and read at run time: their values never enter
+              the Nix store. Never Nix path literals.
+            '';
+            example = [ "/run/agenix/runway-frontend-key" ];
+          };
+        }
+      );
+      default = { };
+      description = ''
+        The Clients this host declares, keyed by Client name, reconciled by
+        `runway-api` at every start: each is registered and each key of its
+        files is issued. A key whose file leaves this set is revoked at the
+        next start, and a Client whose name leaves it stays registered.
+      '';
+      example = {
+        frontend.keyFiles = [ "/run/agenix/runway-frontend-key" ];
       };
     };
 
@@ -572,6 +688,8 @@ in
     })
 
     (lib.mkIf cfg.api.enable {
+      assertions = declaredAssertions;
+
       environment.systemPackages = [ createAdmin ];
 
       systemd.services.runway-api = {
@@ -580,7 +698,12 @@ in
         wants = [ "network-online.target" ] ++ localServices;
         after = [ "network-online.target" ] ++ localServices;
 
-        environment = apiServiceEnvironment;
+        # The file is always written, even with nothing declared, so the
+        # last Admin or Client removed from the configuration is disabled or
+        # revoked at the next start.
+        environment = apiServiceEnvironment // {
+          RUNWAY_API_DECLARED_FILE = "${declared}";
+        };
 
         serviceConfig = {
           Type = "simple";
@@ -588,7 +711,7 @@ in
           User = databaseName;
           Group = databaseName;
           ExecStart = lib.getExe apiStart;
-          LoadCredential = credentials;
+          LoadCredential = credentials ++ declaredCredentials;
           Restart = "on-failure";
           RestartSec = "5s";
         }
