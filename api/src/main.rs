@@ -110,18 +110,24 @@ async fn run() -> Result<()> {
 
     // After the migrations and before either port is bound: the host never
     // serves on half-applied access.
-    if let Some(admins) = &declared {
+    if let Some(declared) = &declared {
         let changes = storage
-            .reconcile_declared_admins(admins)
+            .reconcile_declared(&declared.admins, &declared.clients)
             .await
-            .context("RUNWAY_API_DECLARED_FILE: reconciling the Declared Admins")?;
+            .context("RUNWAY_API_DECLARED_FILE: reconciling the Declared records")?;
         tracing::info!(
             step = "declared",
-            created = changes.created,
-            declared = changes.declared,
+            admins_created = changes.admins_created,
+            admins_declared = changes.admins_declared,
             passwords_replaced = changes.passwords_replaced,
-            undeclared = changes.undeclared,
-            "reconciled the Declared Admins"
+            admins_undeclared = changes.admins_undeclared,
+            clients_created = changes.clients_created,
+            clients_declared = changes.clients_declared,
+            clients_undeclared = changes.clients_undeclared,
+            keys_created = changes.keys_created,
+            keys_declared = changes.keys_declared,
+            keys_undeclared = changes.keys_undeclared,
+            "reconciled the Declared records"
         );
     }
 

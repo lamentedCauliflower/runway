@@ -13,6 +13,7 @@ use harness::{Api, TestEnv, create_admin, fresh_env, start_output};
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
 use reqwest::redirect::Policy;
+use runway_storage::clients::generate_api_key;
 use serde_json::{Value, json};
 
 const SETTING: &str = "RUNWAY_API_DECLARED_FILE";
@@ -86,6 +87,91 @@ fn admin(credential: &str) -> Value {
 
 fn client_declaration(keys: &[&str]) -> Value {
     json!({ "keyCredentials": keys })
+}
+
+/// The file's `clients` member: each Client's name and its credential IDs.
+fn clients(entries: &[(&str, &[&str])]) -> Value {
+    let mut member = serde_json::Map::new();
+    for (name, credentials) in entries {
+        member.insert((*name).to_string(), client_declaration(credentials));
+    }
+    Value::Object(member)
+}
+
+fn fresh_key() -> String {
+    generate_api_key().expect("a fresh API key")
+}
+
+async fn json_session(api: &Api, login: &str, password: &str) -> String {
+    let response = client()
+        .post(api.admin_url("/api/sessions"))
+        .json(&json!({ "login": login, "password": password }))
+        .send()
+        .await
+        .expect("POST /api/sessions");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.expect("a JSON session token");
+    body["token"].as_str().expect("a token").to_string()
+}
+
+async fn register_json(api: &Api, token: &str, name: &str) -> i64 {
+    let response = client()
+        .post(api.admin_url("/api/clients"))
+        .bearer_auth(token)
+        .json(&json!({ "name": name }))
+        .send()
+        .await
+        .expect("POST /api/clients");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body: Value = response.json().await.expect("a Client");
+    body["id"].as_i64().expect("the Client's id")
+}
+
+/// A Console-issued key of a Client: the full secret and its prefix.
+async fn issue_json(api: &Api, token: &str, client_id: i64) -> (String, String) {
+    let response = client()
+        .post(api.admin_url(&format!("/api/clients/{client_id}/keys")))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("POST /api/clients/{id}/keys");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body: Value = response.json().await.expect("an issued key");
+    (
+        body["key"].as_str().expect("the full key").to_string(),
+        body["prefix"].as_str().expect("the prefix").to_string(),
+    )
+}
+
+async fn clients_json(api: &Api, token: &str) -> Value {
+    let response = client()
+        .get(api.admin_url("/api/clients"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("GET /api/clients");
+    assert_eq!(response.status(), StatusCode::OK);
+    response.json().await.expect("the Client list's JSON")
+}
+
+fn client_named<'a>(clients: &'a Value, name: &str) -> &'a Value {
+    clients["items"]
+        .as_array()
+        .expect("the Client list's items")
+        .iter()
+        .find(|client| client["name"] == name)
+        .unwrap_or_else(|| panic!("the Console lists the Client {name:?}"))
+}
+
+async fn key_works(api: &Api, key: &str) -> bool {
+    client()
+        .get(api.url("/v1/designers"))
+        .bearer_auth(key)
+        .send()
+        .await
+        .expect("GET /v1/designers with the key")
+        .status()
+        == StatusCode::OK
 }
 
 /// A client that does not follow redirects, so a sign-in's 303 is visible.
@@ -302,6 +388,7 @@ async fn a_bad_declaration_refuses_the_start_and_leaves_the_database_unchanged()
     );
     declaration.write(&good);
     declaration.credential("admin-password.frank", "the password");
+    declaration.credential("client-key.frontend.0", &format!("{}\n", fresh_key()));
 
     let api = Api::start(&env, &declaration.envs()).await;
     sign_in_ok(&api, "frank", "the password").await;
@@ -389,11 +476,13 @@ async fn a_bad_declaration_refuses_the_start_and_leaves_the_database_unchanged()
 async fn a_reconciling_start_writes_no_audit_entry() {
     let env = fresh_env().await;
     let declaration = Declaration::new();
+    let key = fresh_key();
     declaration.write(&declaration_of(
         json!({ "grace": admin("admin-password.grace") }),
-        json!({}),
+        clients(&[("frontend", &["client-key.frontend.0"])]),
     ));
     declaration.credential("admin-password.grace", "the password");
+    declaration.credential("client-key.frontend.0", &format!("{key}\n"));
 
     let api = Api::start(&env, &declaration.envs()).await;
     let cookie = sign_in_ok(&api, "grace", "the password").await;
@@ -409,7 +498,7 @@ async fn a_reconciling_start_writes_no_audit_entry() {
     assert_eq!(
         audit["items"],
         json!([]),
-        "creating and declaring an Admin writes no audit entry"
+        "declaring an Admin, a Client and its key writes no audit entry"
     );
     api.sigterm().await;
 }
@@ -429,4 +518,335 @@ async fn without_the_setting_runway_api_serves_as_before() {
     let cookie = sign_in_ok(&api, "heidi", "a console password").await;
     assert!(session_works(&api, &cookie).await);
     api.sigterm().await;
+}
+
+#[tokio::test]
+async fn a_declared_clients_key_calls_the_catalogue() {
+    let env = fresh_env().await;
+    let declaration = Declaration::new();
+    let key = fresh_key();
+    declaration.write(&declaration_of(
+        json!({ "alice": admin("admin-password.alice") }),
+        clients(&[("frontend", &["client-key.frontend.0"])]),
+    ));
+    declaration.credential("admin-password.alice", "the password");
+    declaration.credential("client-key.frontend.0", &format!("{key}\n"));
+
+    let api = Api::start(&env, &declaration.envs()).await;
+    assert!(
+        key_works(&api, &key).await,
+        "a declared Client's key calls /v1"
+    );
+    api.sigterm().await;
+}
+
+#[tokio::test]
+async fn a_restart_with_a_key_removed_revokes_it_and_keeps_the_other() {
+    let env = fresh_env().await;
+    let declaration = Declaration::new();
+    let removed = fresh_key();
+    let kept = fresh_key();
+    declaration.write(&declaration_of(
+        json!({ "alice": admin("admin-password.alice") }),
+        clients(&[(
+            "frontend",
+            &["client-key.frontend.0", "client-key.frontend.1"],
+        )]),
+    ));
+    declaration.credential("admin-password.alice", "the password");
+    declaration.credential("client-key.frontend.0", &format!("{removed}\n"));
+    declaration.credential("client-key.frontend.1", &format!("{kept}\r\n"));
+
+    let api = Api::start(&env, &declaration.envs()).await;
+    assert!(key_works(&api, &removed).await);
+    assert!(key_works(&api, &kept).await);
+    api.sigterm().await;
+
+    declaration.write(&declaration_of(
+        json!({ "alice": admin("admin-password.alice") }),
+        clients(&[("frontend", &["client-key.frontend.1"])]),
+    ));
+    let api = Api::start(&env, &declaration.envs()).await;
+    assert!(
+        !key_works(&api, &removed).await,
+        "the removed key is revoked at once"
+    );
+    assert!(
+        key_works(&api, &kept).await,
+        "the other declared key of the Client still works"
+    );
+    api.sigterm().await;
+}
+
+#[tokio::test]
+async fn a_restart_that_declares_a_revoked_key_refuses_the_start() {
+    let env = fresh_env().await;
+    let declaration = Declaration::new();
+    let revoked = fresh_key();
+    declaration.write(&declaration_of(
+        json!({ "alice": admin("admin-password.alice") }),
+        clients(&[("frontend", &["client-key.frontend.0"])]),
+    ));
+    declaration.credential("admin-password.alice", "the password");
+    declaration.credential("client-key.frontend.0", &format!("{revoked}\n"));
+
+    let api = Api::start(&env, &declaration.envs()).await;
+    assert!(key_works(&api, &revoked).await);
+    api.sigterm().await;
+
+    declaration.write(&declaration_of(
+        json!({ "alice": admin("admin-password.alice") }),
+        json!({}),
+    ));
+    let api = Api::start(&env, &declaration.envs()).await;
+    assert!(!key_works(&api, &revoked).await, "leaving revokes the key");
+    api.sigterm().await;
+
+    declaration.write(&declaration_of(
+        json!({ "alice": admin("admin-password.alice") }),
+        clients(&[("frontend", &["client-key.frontend.0"])]),
+    ));
+    let failed = start_output(&env, &declaration.envs()).await;
+    assert!(
+        !failed.status.success(),
+        "declaring a revoked key exits non-zero"
+    );
+    let message = output(&failed);
+    assert!(
+        message.contains(&revoked[..8]),
+        "the message names the key's prefix {}: {message}",
+        &revoked[..8]
+    );
+}
+
+#[tokio::test]
+async fn a_restart_with_a_malformed_key_refuses_the_start_without_naming_it() {
+    let env = fresh_env().await;
+    let declaration = Declaration::new();
+    declaration.write(&declaration_of(
+        json!({ "alice": admin("admin-password.alice") }),
+        json!({}),
+    ));
+    declaration.credential("admin-password.alice", "the password");
+    let api = Api::start(&env, &declaration.envs()).await;
+    api.sigterm().await;
+
+    let valid = fresh_key();
+    // 43 characters whose last one carries bits a 32-byte payload never sets.
+    let mut noncanonical = valid.into_bytes();
+    let last = noncanonical.len() - 1;
+    noncanonical[last] = b'B';
+    let malformed = [
+        "x".repeat(42),
+        format!("{}+", "A".repeat(42)),
+        String::from_utf8(noncanonical).expect("an ASCII key"),
+    ];
+    declaration.write(&declaration_of(
+        json!({ "alice": admin("admin-password.alice") }),
+        clients(&[("frontend", &["client-key.frontend.bad"])]),
+    ));
+    for bad in &malformed {
+        declaration.credential("client-key.frontend.bad", bad);
+        let failed = start_output(&env, &declaration.envs()).await;
+        assert!(
+            !failed.status.success(),
+            "the malformed key {bad:?} exits non-zero"
+        );
+        let message = output(&failed);
+        assert!(
+            message.contains(SETTING),
+            "the message names {SETTING}: {message}"
+        );
+        assert!(
+            message.contains("client-key.frontend.bad"),
+            "the message names the credential ID: {message}"
+        );
+        assert!(
+            !message.contains(bad.as_str()),
+            "the message never names the credential's content: {message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn removing_a_client_revokes_its_declared_keys_but_keeps_it_registered() {
+    let env = fresh_env().await;
+    let declaration = Declaration::new();
+    let declared_key = fresh_key();
+    declaration.write(&declaration_of(
+        json!({ "alice": admin("admin-password.alice") }),
+        clients(&[("frontend", &["client-key.frontend.0"])]),
+    ));
+    declaration.credential("admin-password.alice", "the password");
+    declaration.credential("client-key.frontend.0", &format!("{declared_key}\n"));
+
+    let api = Api::start(&env, &declaration.envs()).await;
+    let token = json_session(&api, "alice", "the password").await;
+    let clients = clients_json(&api, &token).await;
+    let client_id = client_named(&clients, "frontend")["id"]
+        .as_i64()
+        .expect("the Client's id");
+    let (console_key, _) = issue_json(&api, &token, client_id).await;
+    assert!(key_works(&api, &declared_key).await);
+    assert!(key_works(&api, &console_key).await);
+    api.sigterm().await;
+
+    declaration.write(&declaration_of(
+        json!({ "alice": admin("admin-password.alice") }),
+        json!({}),
+    ));
+    let api = Api::start(&env, &declaration.envs()).await;
+    assert!(
+        !key_works(&api, &declared_key).await,
+        "the Client's Declared key is revoked"
+    );
+    assert!(
+        key_works(&api, &console_key).await,
+        "its Console-issued key is untouched"
+    );
+    let token = json_session(&api, "alice", "the password").await;
+    let clients = clients_json(&api, &token).await;
+    assert_eq!(
+        client_named(&clients, "frontend")["id"],
+        json!(client_id),
+        "the Client stays registered with its id"
+    );
+    api.sigterm().await;
+}
+
+#[tokio::test]
+async fn declaring_a_client_registered_in_the_console_keeps_its_name_and_id() {
+    let env = fresh_env().await;
+    let declaration = Declaration::new();
+    declaration.write(&declaration_of(
+        json!({ "alice": admin("admin-password.alice") }),
+        json!({}),
+    ));
+    declaration.credential("admin-password.alice", "the password");
+
+    let api = Api::start(&env, &declaration.envs()).await;
+    let token = json_session(&api, "alice", "the password").await;
+    let client_id = register_json(&api, &token, "frontend").await;
+    api.sigterm().await;
+
+    let key = fresh_key();
+    declaration.write(&declaration_of(
+        json!({ "alice": admin("admin-password.alice") }),
+        clients(&[("frontend", &["client-key.frontend.0"])]),
+    ));
+    declaration.credential("client-key.frontend.0", &format!("{key}\n"));
+    let api = Api::start(&env, &declaration.envs()).await;
+    assert!(key_works(&api, &key).await, "the declared key of it works");
+    let token = json_session(&api, "alice", "the password").await;
+    let clients = clients_json(&api, &token).await;
+    let registered = client_named(&clients, "frontend");
+    assert_eq!(registered["id"], json!(client_id), "its id is unchanged");
+    assert_eq!(
+        registered["name"],
+        json!("frontend"),
+        "its name is unchanged"
+    );
+    assert_eq!(
+        registered["keys"][0]["prefix"],
+        json!(&key[..8]),
+        "its declared key is listed on the same Client"
+    );
+    api.sigterm().await;
+}
+
+#[tokio::test]
+async fn a_failed_start_changes_nothing() {
+    let env = fresh_env().await;
+    let declaration = Declaration::new();
+    let revoked = fresh_key();
+    declaration.write(&declaration_of(
+        json!({ "frank": admin("admin-password.frank") }),
+        clients(&[("frontend", &["client-key.frontend.0"])]),
+    ));
+    declaration.credential("admin-password.frank", "the password");
+    declaration.credential("client-key.frontend.0", &format!("{revoked}\n"));
+
+    let api = Api::start(&env, &declaration.envs()).await;
+    sign_in_ok(&api, "frank", "the password").await;
+    api.sigterm().await;
+
+    declaration.write(&declaration_of(
+        json!({ "frank": admin("admin-password.frank") }),
+        json!({}),
+    ));
+    let api = Api::start(&env, &declaration.envs()).await;
+    assert!(!key_works(&api, &revoked).await);
+    api.sigterm().await;
+
+    // Removing the Admin and declaring the now revoked key in one file: the
+    // key refuses the start, so the Admin is not undeclared either.
+    declaration.write(&declaration_of(
+        json!({}),
+        clients(&[("frontend", &["client-key.frontend.0"])]),
+    ));
+    let failed = start_output(&env, &declaration.envs()).await;
+    assert!(!failed.status.success(), "a revoked key exits non-zero");
+
+    declaration.write(&declaration_of(
+        json!({ "frank": admin("admin-password.frank") }),
+        json!({}),
+    ));
+    let api = Api::start(&env, &declaration.envs()).await;
+    sign_in_ok(&api, "frank", "the password").await;
+    api.sigterm().await;
+}
+
+#[tokio::test]
+async fn a_key_declared_twice_or_under_another_client_refuses_the_start() {
+    let env = fresh_env().await;
+    let declaration = Declaration::new();
+    let shared = fresh_key();
+    declaration.write(&declaration_of(
+        json!({ "alice": admin("admin-password.alice") }),
+        clients(&[(
+            "frontend",
+            &["client-key.frontend.0", "client-key.frontend.1"],
+        )]),
+    ));
+    declaration.credential("admin-password.alice", "the password");
+    declaration.credential("client-key.frontend.0", &format!("{shared}\n"));
+    declaration.credential("client-key.frontend.1", &format!("{shared}\n"));
+
+    let failed = start_output(&env, &declaration.envs()).await;
+    assert!(
+        !failed.status.success(),
+        "the same key twice exits non-zero"
+    );
+    assert!(
+        output(&failed).contains(&shared[..8]),
+        "the message names the key's prefix: {}",
+        output(&failed)
+    );
+
+    // A key already issued to one Client, declared under another.
+    declaration.write(&declaration_of(
+        json!({ "alice": admin("admin-password.alice") }),
+        json!({}),
+    ));
+    let api = Api::start(&env, &declaration.envs()).await;
+    let token = json_session(&api, "alice", "the password").await;
+    let client_id = register_json(&api, &token, "frontend").await;
+    let (console_key, prefix) = issue_json(&api, &token, client_id).await;
+    api.sigterm().await;
+
+    declaration.write(&declaration_of(
+        json!({ "alice": admin("admin-password.alice") }),
+        clients(&[("backend", &["client-key.backend.0"])]),
+    ));
+    declaration.credential("client-key.backend.0", &format!("{console_key}\n"));
+    let failed = start_output(&env, &declaration.envs()).await;
+    assert!(
+        !failed.status.success(),
+        "a key of another Client exits non-zero"
+    );
+    assert!(
+        output(&failed).contains(&prefix),
+        "the message names the key's prefix {prefix}: {}",
+        output(&failed)
+    );
 }
