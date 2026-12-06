@@ -18,6 +18,8 @@ pub struct ApiKey {
     pub created_at: DateTime<Utc>,
     /// When the key was revoked; `None` while it works.
     pub revoked_at: Option<DateTime<Utc>>,
+    /// Whether the host's configuration declares the key (ADR 0013).
+    pub declared: bool,
 }
 
 impl ApiKey {
@@ -32,6 +34,8 @@ pub struct Client {
     pub id: i64,
     pub name: String,
     pub created_at: DateTime<Utc>,
+    /// Whether the host's configuration declares the Client (ADR 0013).
+    pub declared: bool,
     pub keys: Vec<ApiKey>,
 }
 
@@ -80,6 +84,8 @@ impl std::error::Error for RegisterClientError {
 pub enum IssueApiKeyError {
     /// No Client has this id.
     NotFound,
+    /// The configuration declares the Client, so its keys are set there.
+    Declared,
     Other(anyhow::Error),
 }
 
@@ -87,6 +93,10 @@ impl std::fmt::Display for IssueApiKeyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotFound => write!(f, "no Client has that id"),
+            Self::Declared => write!(
+                f,
+                "the Client is Declared: its keys are set in the configuration, not here"
+            ),
             Self::Other(_) => write!(f, "issuing the API key failed"),
         }
     }
@@ -108,6 +118,8 @@ pub enum RevokeApiKeyError {
     NotFound,
     /// The key is revoked already, and a revocation is final.
     AlreadyRevoked,
+    /// The configuration declares the key, so only leaving it revokes it.
+    Declared,
     Other(anyhow::Error),
 }
 
@@ -116,6 +128,10 @@ impl std::fmt::Display for RevokeApiKeyError {
         match self {
             Self::NotFound => write!(f, "no API key has that id"),
             Self::AlreadyRevoked => write!(f, "that API key is revoked already"),
+            Self::Declared => write!(
+                f,
+                "the API key is Declared: only leaving the configuration revokes it"
+            ),
             Self::Other(_) => write!(f, "revoking the API key failed"),
         }
     }
@@ -194,6 +210,7 @@ impl Storage {
             id: created.id,
             name: name.to_string(),
             created_at: created.created_at,
+            declared: false,
             keys: Vec::new(),
         })
     }
@@ -215,13 +232,22 @@ impl Storage {
             .begin()
             .await
             .map_err(|error| IssueApiKeyError::Other(other(error)))?;
-        let exists: Option<i64> =
-            sqlx::query_scalar!("SELECT id FROM client WHERE id = $1", client_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|error| IssueApiKeyError::Other(other(error)))?;
-        if exists.is_none() {
+        let state = sqlx::query!(
+            r#"
+            SELECT EXISTS (SELECT 1 FROM client WHERE id = $1) AS "exists!",
+                   EXISTS (SELECT 1 FROM client_declared d WHERE d.client_id = $1)
+                       AS "declared!"
+            "#,
+            client_id
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| IssueApiKeyError::Other(other(error)))?;
+        if !state.exists {
             return Err(IssueApiKeyError::NotFound);
+        }
+        if state.declared {
+            return Err(IssueApiKeyError::Declared);
         }
         let created = sqlx::query!(
             "INSERT INTO api_key (client_id, key_hash, prefix)
@@ -259,6 +285,7 @@ impl Storage {
                 prefix,
                 created_at: created.created_at,
                 revoked_at: None,
+                declared: false,
             },
             secret,
         })
@@ -281,7 +308,9 @@ impl Storage {
             r#"
             SELECT EXISTS (SELECT 1 FROM api_key k WHERE k.id = $1) AS "exists!",
                    EXISTS (SELECT 1 FROM api_key_revoked r WHERE r.api_key_id = $1)
-                       AS "revoked!"
+                       AS "revoked!",
+                   EXISTS (SELECT 1 FROM api_key_declared d WHERE d.api_key_id = $1)
+                       AS "declared!"
             "#,
             key_id
         )
@@ -290,6 +319,9 @@ impl Storage {
         .map_err(|error| RevokeApiKeyError::Other(other(error)))?;
         if !state.exists {
             return Err(RevokeApiKeyError::NotFound);
+        }
+        if state.declared {
+            return Err(RevokeApiKeyError::Declared);
         }
         if state.revoked {
             return Err(RevokeApiKeyError::AlreadyRevoked);
@@ -301,10 +333,13 @@ impl Storage {
         .execute(&mut *tx)
         .await
         .map_err(|error| {
-            if let sqlx::Error::Database(database) = &error
-                && database.constraint() == Some("api_key_revoked_pkey")
-            {
-                return RevokeApiKeyError::AlreadyRevoked;
+            if let sqlx::Error::Database(database) = &error {
+                if database.constraint() == Some("api_key_revoked_pkey") {
+                    return RevokeApiKeyError::AlreadyRevoked;
+                }
+                if database.constraint() == Some("api_key_revoked_not_declared") {
+                    return RevokeApiKeyError::Declared;
+                }
             }
             RevokeApiKeyError::Other(other(error))
         })?;
@@ -334,9 +369,13 @@ impl Storage {
     pub async fn clients(&self) -> Result<Vec<Client>> {
         let clients = sqlx::query!(
             r#"
-            SELECT id AS "id!", name::text AS "name!", created_at AS "created_at!"
-              FROM client
-             ORDER BY name, id
+            SELECT c.id AS "id!",
+                   c.name::text AS "name!",
+                   c.created_at AS "created_at!",
+                   EXISTS (SELECT 1 FROM client_declared d WHERE d.client_id = c.id)
+                       AS "declared!"
+              FROM client c
+             ORDER BY c.name, c.id
             "#
         )
         .fetch_all(&self.pool)
@@ -348,7 +387,9 @@ impl Storage {
                    k.client_id AS "client_id!",
                    k.prefix::text AS "prefix!",
                    k.created_at AS "created_at!",
-                   r.revoked_at
+                   r.revoked_at,
+                   EXISTS (SELECT 1 FROM api_key_declared d WHERE d.api_key_id = k.id)
+                       AS "declared!"
               FROM api_key k
               LEFT JOIN api_key_revoked r ON r.api_key_id = k.id
              ORDER BY k.id
@@ -364,6 +405,7 @@ impl Storage {
                 id: row.id,
                 name: row.name,
                 created_at: row.created_at,
+                declared: row.declared,
                 keys: Vec::new(),
             })
             .collect();
@@ -375,6 +417,7 @@ impl Storage {
                     prefix: row.prefix,
                     created_at: row.created_at,
                     revoked_at: row.revoked_at,
+                    declared: row.declared,
                 });
             }
         }
