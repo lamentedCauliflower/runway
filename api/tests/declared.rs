@@ -163,7 +163,7 @@ fn client_named<'a>(clients: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("the Console lists the Client {name:?}"))
 }
 
-async fn key_works(api: &Api, key: &str) -> bool {
+async fn key_status(api: &Api, key: &str) -> StatusCode {
     client()
         .get(api.url("/v1/designers"))
         .bearer_auth(key)
@@ -171,7 +171,6 @@ async fn key_works(api: &Api, key: &str) -> bool {
         .await
         .expect("GET /v1/designers with the key")
         .status()
-        == StatusCode::OK
 }
 
 /// A client that does not follow redirects, so a sign-in's 303 is visible.
@@ -533,8 +532,9 @@ async fn a_declared_clients_key_calls_the_catalogue() {
     declaration.credential("client-key.frontend.0", &format!("{key}\n"));
 
     let api = Api::start(&env, &declaration.envs()).await;
-    assert!(
-        key_works(&api, &key).await,
+    assert_eq!(
+        key_status(&api, &key).await,
+        StatusCode::OK,
         "a declared Client's key calls /v1"
     );
     api.sigterm().await;
@@ -558,8 +558,8 @@ async fn a_restart_with_a_key_removed_revokes_it_and_keeps_the_other() {
     declaration.credential("client-key.frontend.1", &format!("{kept}\r\n"));
 
     let api = Api::start(&env, &declaration.envs()).await;
-    assert!(key_works(&api, &removed).await);
-    assert!(key_works(&api, &kept).await);
+    assert_eq!(key_status(&api, &removed).await, StatusCode::OK);
+    assert_eq!(key_status(&api, &kept).await, StatusCode::OK);
     api.sigterm().await;
 
     declaration.write(&declaration_of(
@@ -567,12 +567,14 @@ async fn a_restart_with_a_key_removed_revokes_it_and_keeps_the_other() {
         clients(&[("frontend", &["client-key.frontend.1"])]),
     ));
     let api = Api::start(&env, &declaration.envs()).await;
-    assert!(
-        !key_works(&api, &removed).await,
+    assert_eq!(
+        key_status(&api, &removed).await,
+        StatusCode::UNAUTHORIZED,
         "the removed key is revoked at once"
     );
-    assert!(
-        key_works(&api, &kept).await,
+    assert_eq!(
+        key_status(&api, &kept).await,
+        StatusCode::OK,
         "the other declared key of the Client still works"
     );
     api.sigterm().await;
@@ -591,7 +593,7 @@ async fn a_restart_that_declares_a_revoked_key_refuses_the_start() {
     declaration.credential("client-key.frontend.0", &format!("{revoked}\n"));
 
     let api = Api::start(&env, &declaration.envs()).await;
-    assert!(key_works(&api, &revoked).await);
+    assert_eq!(key_status(&api, &revoked).await, StatusCode::OK);
     api.sigterm().await;
 
     declaration.write(&declaration_of(
@@ -599,7 +601,11 @@ async fn a_restart_that_declares_a_revoked_key_refuses_the_start() {
         json!({}),
     ));
     let api = Api::start(&env, &declaration.envs()).await;
-    assert!(!key_works(&api, &revoked).await, "leaving revokes the key");
+    assert_eq!(
+        key_status(&api, &revoked).await,
+        StatusCode::UNAUTHORIZED,
+        "leaving revokes the key"
+    );
     api.sigterm().await;
 
     declaration.write(&declaration_of(
@@ -687,8 +693,8 @@ async fn removing_a_client_revokes_its_declared_keys_but_keeps_it_registered() {
         .as_i64()
         .expect("the Client's id");
     let (console_key, _) = issue_json(&api, &token, client_id).await;
-    assert!(key_works(&api, &declared_key).await);
-    assert!(key_works(&api, &console_key).await);
+    assert_eq!(key_status(&api, &declared_key).await, StatusCode::OK);
+    assert_eq!(key_status(&api, &console_key).await, StatusCode::OK);
     api.sigterm().await;
 
     declaration.write(&declaration_of(
@@ -696,12 +702,14 @@ async fn removing_a_client_revokes_its_declared_keys_but_keeps_it_registered() {
         json!({}),
     ));
     let api = Api::start(&env, &declaration.envs()).await;
-    assert!(
-        !key_works(&api, &declared_key).await,
+    assert_eq!(
+        key_status(&api, &declared_key).await,
+        StatusCode::UNAUTHORIZED,
         "the Client's Declared key is revoked"
     );
-    assert!(
-        key_works(&api, &console_key).await,
+    assert_eq!(
+        key_status(&api, &console_key).await,
+        StatusCode::OK,
         "its Console-issued key is untouched"
     );
     let token = json_session(&api, "alice", "the password").await;
@@ -736,7 +744,11 @@ async fn declaring_a_client_registered_in_the_console_keeps_its_name_and_id() {
     ));
     declaration.credential("client-key.frontend.0", &format!("{key}\n"));
     let api = Api::start(&env, &declaration.envs()).await;
-    assert!(key_works(&api, &key).await, "the declared key of it works");
+    assert_eq!(
+        key_status(&api, &key).await,
+        StatusCode::OK,
+        "the declared key of it works"
+    );
     let token = json_session(&api, "alice", "the password").await;
     let clients = clients_json(&api, &token).await;
     let registered = client_named(&clients, "frontend");
@@ -775,7 +787,7 @@ async fn a_failed_start_changes_nothing() {
         json!({}),
     ));
     let api = Api::start(&env, &declaration.envs()).await;
-    assert!(!key_works(&api, &revoked).await);
+    assert_eq!(key_status(&api, &revoked).await, StatusCode::UNAUTHORIZED);
     api.sigterm().await;
 
     // Removing the Admin and declaring the now revoked key in one file: the
@@ -787,11 +799,9 @@ async fn a_failed_start_changes_nothing() {
     let failed = start_output(&env, &declaration.envs()).await;
     assert!(!failed.status.success(), "a revoked key exits non-zero");
 
-    declaration.write(&declaration_of(
-        json!({ "frank": admin("admin-password.frank") }),
-        json!({}),
-    ));
-    let api = Api::start(&env, &declaration.envs()).await;
+    // No declaration file: Frank only signs in if the failed start left his
+    // Declared mark and enabled state as they were.
+    let api = Api::start(&env, &[]).await;
     sign_in_ok(&api, "frank", "the password").await;
     api.sigterm().await;
 }
