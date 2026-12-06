@@ -44,8 +44,8 @@ pub struct ClientItem {
     pub id: i64,
     pub name: String,
     pub created_at: String,
-    /// Whether the configuration declares the Client; a Declared Client's keys
-    /// are set only in the configuration.
+    /// Whether the configuration declares the Client; new keys are issued only
+    /// from the configuration.
     pub declared: bool,
     pub keys: Vec<ApiKeyItem>,
 }

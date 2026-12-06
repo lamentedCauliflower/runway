@@ -888,6 +888,14 @@ fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
     text[start..].split(end).next().expect("the end marker")
 }
 
+/// The table row of the key with `prefix`: its prefix cell to the row's end.
+fn key_row<'a>(page: &'a str, prefix: &str) -> &'a str {
+    let start = page
+        .find(&format!("<code>{prefix}</code>"))
+        .unwrap_or_else(|| panic!("the page lists the key {prefix}: {page}"));
+    page[start..].split("</tr>").next().expect("the row's end")
+}
+
 async fn clients_page(api: &Api, cookie: &str) -> (StatusCode, String) {
     let response = client()
         .get(api.admin_url("/clients"))
@@ -979,7 +987,7 @@ async fn declared_and_console_clients() -> DeclaredClients {
 #[tokio::test]
 async fn declared_clients_and_keys_are_marked_and_have_no_console_controls() {
     let fixture = declared_and_console_clients().await;
-    let (_, _) = issue_json(&fixture.api, &fixture.token, fixture.console_client_id).await;
+    issue_json(&fixture.api, &fixture.token, fixture.console_client_id).await;
 
     let listed = clients_json(&fixture.api, &fixture.token).await;
     let declared = client_named(&listed, "frontend");
@@ -988,12 +996,28 @@ async fn declared_clients_and_keys_are_marked_and_have_no_console_controls() {
     let console = client_named(&listed, "backend");
     assert_eq!(console["declared"], json!(false));
     assert_eq!(console["keys"][0]["declared"], json!(false));
+    let declared_prefix = declared["keys"][0]["prefix"]
+        .as_str()
+        .expect("the Declared key's prefix");
+    let console_prefix = console["keys"][0]["prefix"]
+        .as_str()
+        .expect("the Console key's prefix");
 
     let (status, page) = clients_page(&fixture.api, &fixture.cookie).await;
     assert_eq!(status, StatusCode::OK);
     assert!(
-        page.matches("declared").count() >= 2,
-        "the page marks the Declared Client and its key: {page}"
+        page.contains("<td>frontend <span class=\"declared\">declared</span></td>"),
+        "the page marks the Declared Client: {page}"
+    );
+    let declared_row = key_row(&page, declared_prefix);
+    assert!(
+        declared_row.contains("declared"),
+        "the page marks the Declared key: {declared_row}"
+    );
+    let console_row = key_row(&page, console_prefix);
+    assert!(
+        console_row.contains("active"),
+        "the Console-issued key is active: {console_row}"
     );
     assert!(
         !page.contains(&format!(
