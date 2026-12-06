@@ -172,10 +172,10 @@ devenv test
 
 1. `sqlx migrate run`, so the query macros compile;
 2. `cargo fmt --check`;
-3. `cargo clippy --workspace --all-targets -- -D warnings`;
-4. `cargo test --workspace`: the unit tests, the Worker's end-to-end tests in `worker/tests/worker.rs` and `runway-api`'s in `api/tests/*.rs`, one file per feature;
+3. `CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets`;
+4. `cargo test --workspace` under the same `CARGO_BUILD_WARNINGS=deny`, so a rustc warning in a test target fails too: the unit tests, the Worker's end-to-end tests in `worker/tests/worker.rs` and `runway-api`'s in `api/tests/*.rs`, one file per feature;
 5. `nix run .#schema-test`, the [schema harness](#testing-the-schema);
-6. the Nix linters: `nixfmt --check` on every tracked `.nix` file, `statix check .` and `deadnix --fail .`;
+6. the Nix linters: `nix fmt -- --ci` (the flake's `nixfmt-tree` over the whole tree), `statix check .` and `deadnix --fail .`;
 7. `nix flake check`, which builds the `runway` package with its unit tests, proves the NixOS module imports and evaluates, and runs the NixOS VM test: a machine with the module's Worker and `runway-api` on local Postgres 18 and RustFS, which checks the Heartbeat, both loopback ports, the units' hardening and `runway-create-admin`.
 
 `nix flake check` and the schema harness test the tree that git tracks, so `git add` a new file before running them.
