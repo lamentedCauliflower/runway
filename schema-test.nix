@@ -1,14 +1,20 @@
-{ pkgs }:
-pkgs.writeShellApplication {
+{
+  coreutils,
+  lib,
+  postgresql_18,
+  sqlx-cli,
+  writeShellApplication,
+}:
+writeShellApplication {
   name = "schema-test";
   runtimeInputs = [
-    pkgs.postgresql_18
-    pkgs.sqlx-cli
-    pkgs.coreutils
+    postgresql_18
+    sqlx-cli
+    coreutils
   ];
   text = ''
-    export RUNWAY_MIGRATIONS="${./migrations}"
-    export RUNWAY_TESTS="${./tests}"
+    export RUNWAY_MIGRATIONS=${lib.escapeShellArg "${./migrations}"}
+    export RUNWAY_TESTS=${lib.escapeShellArg "${./tests}"}
   ''
   + builtins.readFile ./scripts/schema-test.sh;
 }
