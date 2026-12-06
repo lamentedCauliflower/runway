@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT a.id AS \"id!\",\n                   a.login::text AS \"login!\",\n                   a.created_at AS \"created_at!\",\n                   EXISTS (\n                     SELECT 1 FROM admin_disabled d WHERE d.admin_id = a.id\n                   ) AS \"disabled!\"\n              FROM admin a\n             ORDER BY a.id\n            ",
+  "query": "\n            SELECT a.id AS \"id!\",\n                   a.login::text AS \"login!\",\n                   a.created_at AS \"created_at!\",\n                   EXISTS (\n                     SELECT 1 FROM admin_disabled d WHERE d.admin_id = a.id\n                   ) AS \"disabled!\",\n                   EXISTS (\n                     SELECT 1 FROM admin_declared d WHERE d.admin_id = a.id\n                   ) AS \"declared!\"\n              FROM admin a\n             ORDER BY a.id\n            ",
   "describe": {
     "columns": [
       {
@@ -36,6 +36,12 @@
         "name": "disabled!",
         "type_info": "Bool",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "declared!",
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -45,8 +51,9 @@
       false,
       null,
       false,
+      null,
       null
     ]
   },
-  "hash": "ea05ba9837dbaca97cc6a502f9653d11d04698f1ef85844eebb60cf763731afd"
+  "hash": "8cedbd0dbb2f2e53a1587f0b4ad1b5008985fd5b0fad0cfc2f9022910375fbc5"
 }

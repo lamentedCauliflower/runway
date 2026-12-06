@@ -7,12 +7,13 @@ mod harness;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use harness::{Api, TestEnv, create_admin, error_code, fresh_env, start_output};
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
 use reqwest::redirect::Policy;
+use runway_storage::admin::DisableAdminError;
 use runway_storage::clients::generate_api_key;
 use serde_json::{Value, json};
 
@@ -253,6 +254,307 @@ fn output(output: &std::process::Output) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     )
+}
+
+// ---- Declared Admins are read-only in the Admin Console ----
+
+/// A declared Admin and their session cookie, from a start that reconciles
+/// the declaration.
+async fn declared_alan(env: &TestEnv, declaration: &Declaration) -> (Api, String) {
+    declaration.write(&declaration_of(
+        json!({ "alan": admin("admin-password.alan") }),
+        json!({}),
+    ));
+    declaration.credential("admin-password.alan", "alan password");
+    let api = Api::start(env, &declaration.envs()).await;
+    let cookie = sign_in_ok(&api, "alan", "alan password").await;
+    (api, cookie)
+}
+
+async fn admins_page(api: &Api, cookie: &str) -> (StatusCode, String) {
+    let response = client()
+        .get(api.admin_url("/admins"))
+        .header(COOKIE, cookie)
+        .send()
+        .await
+        .expect("GET /admins");
+    let status = response.status();
+    (status, response.text().await.expect("the Admins page"))
+}
+
+/// The table row that starts at `marker`: the marker to the row's end.
+fn page_row<'a>(page: &'a str, marker: &str) -> &'a str {
+    let start = page
+        .find(marker)
+        .unwrap_or_else(|| panic!("the page lists {marker}: {page}"));
+    page[start..].split("</tr>").next().expect("the row's end")
+}
+
+/// Create an Admin through the HTML form, as the signed-in Admin.
+async fn create_console_admin(api: &Api, cookie: &str, login: &str) {
+    let (_, page) = admins_page(api, cookie).await;
+    let csrf = csrf_token(&page);
+    let body = serde_urlencoded::to_string([
+        ("login", login),
+        ("password", "console password"),
+        ("csrf_token", csrf.as_str()),
+    ])
+    .expect("a URL-encoded create form");
+    let response = client()
+        .post(api.admin_url("/admins"))
+        .header(COOKIE, cookie)
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
+        .await
+        .expect("POST /admins");
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "creating {login}");
+}
+
+async fn admins_json(api: &Api, token: &str) -> Value {
+    let response = client()
+        .get(api.admin_url("/api/admins"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("GET /api/admins");
+    assert_eq!(response.status(), StatusCode::OK);
+    response.json().await.expect("a JSON Admin list")
+}
+
+fn admin_item(admins: &Value, login: &str) -> Value {
+    admins["items"]
+        .as_array()
+        .expect("the Admin list's items")
+        .iter()
+        .find(|item| item["login"] == login)
+        .unwrap_or_else(|| panic!("the Admin list names {login}: {admins}"))
+        .clone()
+}
+
+fn admin_id(admins: &Value, login: &str) -> i64 {
+    admin_item(admins, login)["id"]
+        .as_i64()
+        .expect("the Admin's id")
+}
+
+async fn disable_json(api: &Api, token: &str, id: i64) -> reqwest::Response {
+    client()
+        .post(api.admin_url(&format!("/api/admins/{id}/disable")))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("POST /api/admins/{id}/disable")
+}
+
+#[tokio::test]
+async fn a_declared_admin_is_marked_declared_in_the_json_list_and_on_the_admins_page() {
+    let env = fresh_env().await;
+    let declaration = Declaration::new();
+    let (api, alan_cookie) = declared_alan(&env, &declaration).await;
+    create_console_admin(&api, &alan_cookie, "bea").await;
+    create_console_admin(&api, &alan_cookie, "carol").await;
+
+    let token = json_session(&api, "bea", "console password").await;
+    let admins = admins_json(&api, &token).await;
+    assert_eq!(admin_item(&admins, "alan")["declared"], json!(true));
+    assert_eq!(admin_item(&admins, "bea")["declared"], json!(false));
+    assert_eq!(admin_item(&admins, "carol")["declared"], json!(false));
+
+    let alan = admin_id(&admins, "alan");
+    let carol = admin_id(&admins, "carol");
+    let bea_cookie = sign_in_ok(&api, "bea", "console password").await;
+    let (status, page) = admins_page(&api, &bea_cookie).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        page_row(&page, "<td>alan").contains("declared"),
+        "the page marks alan declared: {page}"
+    );
+    assert!(
+        page_row(&page, "<td>carol").contains("enabled"),
+        "the page calls carol enabled: {page}"
+    );
+    assert!(
+        !page.contains(&format!("action=\"/admins/{alan}/disable\"")),
+        "the page offers no disable form for the Declared Admin: {page}"
+    );
+    assert!(
+        page.contains(&format!("action=\"/admins/{carol}/disable\"")),
+        "the page still offers a disable form for a Console Admin: {page}"
+    );
+    api.sigterm().await;
+}
+
+#[tokio::test]
+async fn the_json_api_refuses_to_disable_a_declared_admin_with_409_declared() {
+    let env = fresh_env().await;
+    let declaration = Declaration::new();
+    let (api, alan_cookie) = declared_alan(&env, &declaration).await;
+    create_console_admin(&api, &alan_cookie, "bea").await;
+
+    let token = json_session(&api, "bea", "console password").await;
+    let alan = admin_id(&admins_json(&api, &token).await, "alan");
+    let response = disable_json(&api, &token, alan).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(error_code(response).await, "declared");
+
+    sign_in_ok(&api, "alan", "alan password").await;
+    let entries = audit(&api, &token).await;
+    assert!(
+        !entries["items"]
+            .as_array()
+            .expect("audit entries")
+            .iter()
+            .any(|entry| entry["kind"] == "admin_disabled"),
+        "a refused disable writes no audit entry: {entries}"
+    );
+    api.sigterm().await;
+}
+
+#[tokio::test]
+async fn the_html_form_refuses_to_disable_a_declared_admin_with_a_message() {
+    let env = fresh_env().await;
+    let declaration = Declaration::new();
+    let (api, alan_cookie) = declared_alan(&env, &declaration).await;
+    create_console_admin(&api, &alan_cookie, "bea").await;
+
+    let bea_cookie = sign_in_ok(&api, "bea", "console password").await;
+    let token = json_session(&api, "bea", "console password").await;
+    let alan = admin_id(&admins_json(&api, &token).await, "alan");
+    let (_, page) = admins_page(&api, &bea_cookie).await;
+    let response = form_post(
+        &api,
+        &format!("/admins/{alan}/disable"),
+        &bea_cookie,
+        &csrf_token(&page),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let page = response.text().await.expect("the refusal page");
+    assert!(
+        page.contains("Declared") && page.contains("cannot be disabled"),
+        "the form shows the refusal: {page}"
+    );
+
+    sign_in_ok(&api, "alan", "alan password").await;
+    let entries = audit(&api, &token).await;
+    assert!(
+        !entries["items"]
+            .as_array()
+            .expect("audit entries")
+            .iter()
+            .any(|entry| entry["kind"] == "admin_disabled"),
+        "a refused disable writes no audit entry: {entries}"
+    );
+    api.sigterm().await;
+}
+
+/// The storage-level race 0024's trigger exists for: a declare commits after
+/// the disable's pre-check and before its INSERT, so only the trigger sees it,
+/// and its CONSTRAINT name is what turns the refusal into `Declared`.
+#[tokio::test]
+async fn a_declare_landing_mid_disable_answers_declared_from_the_trigger() {
+    let env = fresh_env().await;
+    let hash = runway_storage::admin::hash_password("a password").expect("a password hash");
+    let bea = env
+        .storage
+        .create_admin("bea", &hash)
+        .await
+        .expect("create bea");
+    let alan = env
+        .storage
+        .create_admin("alan", &hash)
+        .await
+        .expect("create alan");
+
+    // The declaration transaction marks alan Declared, uncommitted, and holds
+    // his row, so the disable's pre-check cannot see the mark and its INSERT
+    // waits at the trigger's lock.
+    let mut declare = env.pool.begin().await.expect("begin the declare");
+    sqlx::query("SELECT 1 FROM admin WHERE id = $1 FOR UPDATE")
+        .bind(alan)
+        .execute(&mut *declare)
+        .await
+        .expect("lock alan's row");
+    sqlx::query("INSERT INTO admin_declared (admin_id) VALUES ($1)")
+        .bind(alan)
+        .execute(&mut *declare)
+        .await
+        .expect("declare alan");
+
+    let storage = env.storage.clone();
+    let disable = tokio::spawn(async move { storage.disable_admin(bea, alan).await });
+
+    // Commit the declare only once the disable's INSERT is blocked on it, or
+    // the disable could have read the mark in its pre-check instead.
+    let mut blocked = false;
+    for _ in 0..200 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+              WHERE datname = current_database()
+                AND state = 'active' AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&env.pool)
+        .await
+        .expect("read the waiting backends");
+        if waiting > 0 {
+            blocked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(blocked, "the disable's INSERT waits at the trigger's lock");
+    declare.commit().await.expect("commit the declare");
+
+    match disable.await.expect("the disable task") {
+        Err(DisableAdminError::Declared) => {}
+        other => panic!("a declare landing mid-disable answers Declared: {other:?}"),
+    }
+    let disabled: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM admin_disabled WHERE admin_id = $1")
+            .bind(alan)
+            .fetch_one(&env.pool)
+            .await
+            .expect("read alan's disable");
+    assert_eq!(disabled, 0, "the refused disable writes no mark");
+    let logged: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM admin_action WHERE kind = 'admin_disabled'")
+            .fetch_one(&env.pool)
+            .await
+            .expect("read the audit log");
+    assert_eq!(logged, 0, "the refused disable writes no audit entry");
+}
+
+#[tokio::test]
+async fn a_console_admin_is_still_disabled_through_the_json_api_and_the_html_form() {
+    let env = fresh_env().await;
+    let declaration = Declaration::new();
+    let (api, alan_cookie) = declared_alan(&env, &declaration).await;
+    create_console_admin(&api, &alan_cookie, "bea").await;
+    create_console_admin(&api, &alan_cookie, "carol").await;
+    create_console_admin(&api, &alan_cookie, "dave").await;
+
+    let token = json_session(&api, "bea", "console password").await;
+    let admins = admins_json(&api, &token).await;
+    let carol = admin_id(&admins, "carol");
+    let dave = admin_id(&admins, "dave");
+
+    let response = disable_json(&api, &token, carol).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_sign_in_fails(&api, "carol", "console password").await;
+
+    let bea_cookie = sign_in_ok(&api, "bea", "console password").await;
+    let (_, page) = admins_page(&api, &bea_cookie).await;
+    let response = form_post(
+        &api,
+        &format!("/admins/{dave}/disable"),
+        &bea_cookie,
+        &csrf_token(&page),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_sign_in_fails(&api, "dave", "console password").await;
+    api.sigterm().await;
 }
 
 #[tokio::test]
@@ -890,10 +1192,7 @@ fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
 
 /// The table row of the key with `prefix`: its prefix cell to the row's end.
 fn key_row<'a>(page: &'a str, prefix: &str) -> &'a str {
-    let start = page
-        .find(&format!("<code>{prefix}</code>"))
-        .unwrap_or_else(|| panic!("the page lists the key {prefix}: {page}"));
-    page[start..].split("</tr>").next().expect("the row's end")
+    page_row(page, &format!("<code>{prefix}</code>"))
 }
 
 async fn clients_page(api: &Api, cookie: &str) -> (StatusCode, String) {

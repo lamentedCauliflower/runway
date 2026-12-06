@@ -259,6 +259,11 @@ async fn disabling_an_admin_ends_their_cookie_and_bearer_sessions_and_they_canno
         .expect("POST /api/admins");
     assert_eq!(created.status(), StatusCode::CREATED);
     let created: Value = created.json().await.expect("the created Admin");
+    assert_eq!(
+        created["declared"],
+        serde_json::json!(false),
+        "a Console-created Admin is not declared"
+    );
     let bob_id = created["id"].as_i64().expect("bob's id");
 
     let bob_cookie = sign_in_ok(&api, "bob", "bob password").await;
@@ -853,14 +858,18 @@ async fn the_admin_openapi_document_lists_the_new_actions() {
     assert!(document["paths"]["/api/admins"]["post"].is_object());
     assert!(document["paths"]["/api/admins/{id}/disable"]["post"].is_object());
     assert!(document["paths"]["/api/audit"]["get"].is_object());
-    for schema in ["ClientItem", "ApiKeyItem"] {
+    for schema in ["AdminSummary", "ClientItem", "ApiKeyItem"] {
         assert_eq!(
             document["components"]["schemas"][schema]["properties"]["declared"]["type"],
             serde_json::json!("boolean"),
             "{schema} documents its declared field"
         );
     }
-    for path in ["/api/clients/{id}/keys", "/api/keys/{id}/revoke"] {
+    for path in [
+        "/api/admins/{id}/disable",
+        "/api/clients/{id}/keys",
+        "/api/keys/{id}/revoke",
+    ] {
         assert!(
             document["paths"][path]["post"]["responses"]["409"].is_object(),
             "{path} documents its 409 response"

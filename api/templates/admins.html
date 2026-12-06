@@ -13,9 +13,9 @@
 <tr>
 <td>{{ admin.login }}{% if admin.is_self %} (you){% endif %}</td>
 <td>{{ admin.created_at }}</td>
-<td>{% if admin.disabled %}disabled{% else %}enabled{% endif %}</td>
+<td>{% if admin.declared %}declared{% else if admin.disabled %}disabled{% else %}enabled{% endif %}</td>
 <td>
-{% if !admin.disabled && !admin.is_self %}
+{% if !admin.disabled && !admin.declared && !admin.is_self %}
 <form method="post" action="/admins/{{ admin.id }}/disable">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 <button type="submit">Disable</button>

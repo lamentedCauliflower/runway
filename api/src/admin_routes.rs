@@ -299,6 +299,9 @@ pub struct AdminSummary {
     pub login: String,
     pub created_at: String,
     pub disabled: bool,
+    /// Whether the host's configuration declares the Admin, which makes them
+    /// read-only in the Console (ADR 0013).
+    pub declared: bool,
 }
 
 /// The Admins the JSON API lists, enabled and disabled.
@@ -348,6 +351,7 @@ fn summary(admin: AdminRow) -> AdminSummary {
         login: admin.login,
         created_at: time_text(admin.created_at),
         disabled: admin.disabled,
+        declared: admin.declared,
     }
 }
 
@@ -359,6 +363,7 @@ fn admin_views(admins: Vec<AdminRow>, session: &AdminSession) -> Vec<AdminRowVie
             login: admin.login,
             created_at: time_text(admin.created_at),
             disabled: admin.disabled,
+            declared: admin.declared,
             is_self: admin.id == session.id,
         })
         .collect()
@@ -775,6 +780,9 @@ fn disable_admin_error(error: DisableAdminError) -> ApiError {
         DisableAdminError::AlreadyDisabled => {
             ApiError::new(StatusCode::CONFLICT, "already_disabled", error.to_string())
         }
+        DisableAdminError::Declared => {
+            ApiError::new(StatusCode::CONFLICT, "declared", error.to_string())
+        }
         DisableAdminError::Other(err) => ApiError::internal(err),
     }
 }
@@ -833,7 +841,8 @@ pub async fn post_admin(
 }
 
 /// `POST /api/admins/{id}/disable`: disable an Admin, with its
-/// `admin_disabled` audit entry. Disabling is final.
+/// `admin_disabled` audit entry. Disabling is final, and a Declared Admin is
+/// refused with 409 `declared`.
 #[utoipa::path(
     post,
     path = "/api/admins/{id}/disable",
@@ -843,7 +852,7 @@ pub async fn post_admin(
         (status = 401, body = ErrorBody),
         (status = 403, body = ErrorBody),
         (status = 404, body = ErrorBody),
-        (status = 409, body = ErrorBody),
+        (status = 409, description = "the Admin is Declared and read-only (`declared`), already disabled (`already_disabled`), or the actor is the Admin (`cannot_disable_self`)", body = ErrorBody),
         (status = 500, body = ErrorBody),
     )
 )]
