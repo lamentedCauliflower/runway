@@ -32,6 +32,8 @@
         }
       );
 
+      formatter = forEachSystem (pkgs: _system: pkgs.nixfmt-tree);
+
       checks = forEachSystem (
         pkgs: _system: {
           nixos-worker = import ./nix/vm-test.nix { inherit pkgs self; };

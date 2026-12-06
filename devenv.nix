@@ -127,11 +127,12 @@ in
 
   enterTest = ''
     sqlx migrate run
+    export CARGO_BUILD_WARNINGS=deny
     cargo fmt --check
-    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy --workspace --all-targets
     cargo test --workspace
     nix run .#schema-test
-    nixfmt --check $(git ls-files '*.nix')
+    nix fmt -- --ci
     statix check .
     deadnix --fail .
     nix flake check

@@ -232,7 +232,7 @@ let
         echo "runway-create-admin must run as root" >&2
         exit 1
       fi
-      exec ${config.systemd.package}/bin/systemd-run \
+      exec ${lib.getExe' config.systemd.package "systemd-run"} \
         --quiet --pipe --wait --collect \
         --description=${lib.escapeShellArg "Runway: create an Admin"} \
         ${
@@ -257,6 +257,7 @@ let
   rustfsEnvironmentFile = "/run/runway-rustfs/environment";
   rustfsEnvironment = pkgs.writeShellApplication {
     name = "runway-rustfs-environment";
+    runtimeInputs = [ pkgs.coreutils ];
     text = ''
       printf 'RUSTFS_ACCESS_KEY=%s\nRUSTFS_SECRET_KEY=%s\n' \
         ${lib.escapeShellArg cfg.s3.accessKeyId} \

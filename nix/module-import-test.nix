@@ -138,7 +138,7 @@ let
   externalScripts = [
     external.systemd.services.runway-worker.serviceConfig.ExecStart
     external.systemd.services.runway-api.serviceConfig.ExecStart
-    "${createAdmin}/bin/runway-create-admin"
+    (lib.getExe createAdmin)
   ];
 
   loadCredentialFlag = credential: "--property=${lib.escapeShellArg "LoadCredential=${credential}"}";
