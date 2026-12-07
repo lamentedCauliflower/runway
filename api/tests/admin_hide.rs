@@ -28,7 +28,7 @@ async fn store_both(env: &TestEnv, image: &SeededImage, label: &str) -> String {
     let thumbnail = bytes(&format!("{label} thumbnail"));
     env.storage
         .store_rendition(
-            image.image_id,
+            runway_storage::ImageId::new(image.image_id),
             RenditionKind::Thumbnail,
             &thumbnail,
             512,
@@ -40,7 +40,7 @@ async fn store_both(env: &TestEnv, image: &SeededImage, label: &str) -> String {
     let full = bytes(&format!("{label} full"));
     env.storage
         .store_rendition(
-            image.image_id,
+            runway_storage::ImageId::new(image.image_id),
             RenditionKind::Full,
             &full,
             1200,

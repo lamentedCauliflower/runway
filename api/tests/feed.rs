@@ -48,14 +48,21 @@ async fn seed_stored_image(
     let id = seed_image_at(env, image_collection, reference, position, listed).await;
     let full = bytes(&format!("{reference} full"));
     env.storage
-        .store_rendition(id, RenditionKind::Full, &full, FULL.0, FULL.1, CONTENT_TYPE)
+        .store_rendition(
+            runway_storage::ImageId::new(id),
+            RenditionKind::Full,
+            &full,
+            FULL.0,
+            FULL.1,
+            CONTENT_TYPE,
+        )
         .await
         .expect("store the full Rendition");
     if thumbnail {
         let thumbnail = bytes(&format!("{reference} thumbnail"));
         env.storage
             .store_rendition(
-                id,
+                runway_storage::ImageId::new(id),
                 RenditionKind::Thumbnail,
                 &thumbnail,
                 THUMBNAIL.0,

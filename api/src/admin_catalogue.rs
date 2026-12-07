@@ -13,7 +13,7 @@ use runway_storage::admin::{
     DesignerMergeError, HideRecordError, MergeCandidate, RecordKind, RejectMergeCandidateError,
 };
 use runway_storage::catalogue::CatalogueCity;
-use runway_storage::{CollectionId, DesignerId, Season, SeasonTerm};
+use runway_storage::{CollectionId, DesignerId, ImageCollectionId, ImageId, Season, SeasonTerm};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -229,7 +229,8 @@ pub struct CollectionMergeRequest {
 /// One Image Collection in a list, marked when Hidden.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct ImageCollectionItem {
-    pub id: i64,
+    #[schema(value_type = i64)]
+    pub id: ImageCollectionId,
     pub kind: String,
     pub source_ref: String,
     pub hidden: HideState,
@@ -257,7 +258,8 @@ pub struct RenditionItem {
 /// One Image with whatever Renditions are stored.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct ImageItem {
-    pub id: i64,
+    #[schema(value_type = i64)]
+    pub id: ImageId,
     pub position: i32,
     pub listed: bool,
     pub last_seen_at: String,
@@ -1407,13 +1409,18 @@ async fn collection_detail(
         return Err(ApiError::not_found());
     };
     let page_size = page_size(query.page_size.as_deref())?;
-    let after = query.cursor.as_deref().map(cursor::decode_id).transpose()?;
+    let after = query
+        .cursor
+        .as_deref()
+        .map(cursor::decode_id)
+        .transpose()?
+        .map(ImageCollectionId::new);
     let image_collections = state
         .storage
         .admin_collection_image_collections(id, after, page_size)
         .await
         .map_err(|error| ApiError::internal(error.into()))?;
-    let next_cursor = image_collections.next.map(cursor::encode_id);
+    let next_cursor = image_collections.next.map(|id| cursor::encode_id(id.get()));
     Ok((
         collection_item(collection),
         image_collections
@@ -1470,7 +1477,7 @@ pub async fn image_collection(
 async fn render_image_collection_page(
     state: &AdminState,
     session: &AdminSession,
-    id: i64,
+    id: ImageCollectionId,
     query: &PageQuery,
     error: &str,
     status: StatusCode,
@@ -1504,7 +1511,7 @@ async fn render_image_collection_page(
 
 async fn image_collection_detail(
     state: &AdminState,
-    id: i64,
+    id: ImageCollectionId,
     query: &PageQuery,
 ) -> Result<
     (
@@ -1585,7 +1592,7 @@ pub async fn image(
 async fn render_image_page(
     state: &AdminState,
     session: &AdminSession,
-    id: i64,
+    id: ImageId,
     error: &str,
     status: StatusCode,
 ) -> Result<Response, ApiError> {
@@ -1601,7 +1608,7 @@ async fn render_image_page(
     )
 }
 
-async fn image_detail(state: &AdminState, id: i64) -> Result<ImageDetail, ApiError> {
+async fn image_detail(state: &AdminState, id: ImageId) -> Result<ImageDetail, ApiError> {
     let Some(detail) = state
         .storage
         .admin_image(id)
@@ -1656,10 +1663,19 @@ async fn render_record_page(
             .await
         }
         RecordKind::ImageCollection => {
-            render_image_collection_page(state, session, id, &empty_page_query(), error, status)
-                .await
+            render_image_collection_page(
+                state,
+                session,
+                ImageCollectionId::new(id),
+                &empty_page_query(),
+                error,
+                status,
+            )
+            .await
         }
-        RecordKind::Image => render_image_page(state, session, id, error, status).await,
+        RecordKind::Image => {
+            render_image_page(state, session, ImageId::new(id), error, status).await
+        }
     };
     result.unwrap_or_else(|error| error.into_response())
 }

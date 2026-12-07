@@ -6,7 +6,7 @@ use std::num::ParseIntError;
 use std::str::FromStr;
 
 macro_rules! id {
-    ($(#[$meta:meta])* $name:ident) => {
+    ($(#[$meta:meta])* $name:ident over $integer:ty) => {
         $(#[$meta])*
         #[derive(
             Debug,
@@ -23,22 +23,22 @@ macro_rules! id {
         )]
         #[sqlx(transparent)]
         #[serde(transparent)]
-        pub struct $name(i64);
+        pub struct $name($integer);
 
         impl $name {
             /// The id with this value. Call it where Postgres, a cursor or a
             /// query string has parsed an integer into a record id.
-            pub const fn new(id: i64) -> Self {
+            pub const fn new(id: $integer) -> Self {
                 Self(id)
             }
 
             /// The integer Postgres and JSON use for this id.
-            pub const fn get(self) -> i64 {
+            pub const fn get(self) -> $integer {
                 self.0
             }
         }
 
-        impl From<$name> for i64 {
+        impl From<$name> for $integer {
             fn from(id: $name) -> Self {
                 id.0
             }
@@ -62,12 +62,27 @@ macro_rules! id {
 
 id! {
     /// A Designer's id.
-    DesignerId
+    DesignerId over i64
 }
 
 id! {
     /// A Collection's id.
-    CollectionId
+    CollectionId over i64
+}
+
+id! {
+    /// An Image Collection's id.
+    ImageCollectionId over i64
+}
+
+id! {
+    /// An Image's id.
+    ImageId over i64
+}
+
+id! {
+    /// A Source's id.
+    SourceId over i16
 }
 
 #[cfg(test)]
@@ -79,5 +94,36 @@ mod tests {
         let id: DesignerId = "42".parse().expect("a whole number is an id");
         assert_eq!(id.get(), 42);
         assert_eq!(id.to_string(), "42");
+    }
+
+    #[test]
+    fn every_catalogue_id_parses_and_prints_as_its_integer() {
+        let collection: CollectionId = "1".parse().expect("a whole number is an id");
+        let image_collection: ImageCollectionId = "2".parse().expect("a whole number is an id");
+        let image: ImageId = "3".parse().expect("a whole number is an id");
+        let source: SourceId = "4".parse().expect("a smallint is a Source id");
+        assert_eq!(
+            (
+                collection.get(),
+                image_collection.get(),
+                image.get(),
+                source.get()
+            ),
+            (1, 2, 3, 4)
+        );
+        assert_eq!(
+            (
+                collection.to_string(),
+                image_collection.to_string(),
+                image.to_string(),
+                source.to_string()
+            ),
+            (
+                "1".to_string(),
+                "2".to_string(),
+                "3".to_string(),
+                "4".to_string()
+            )
+        );
     }
 }

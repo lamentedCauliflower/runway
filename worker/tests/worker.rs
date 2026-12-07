@@ -935,7 +935,9 @@ async fn image_renditions(
     source_ref: &str,
 ) -> Vec<Rendition> {
     storage
-        .image_renditions(image_id(settings, source_ref).await)
+        .image_renditions(runway_storage::ImageId::new(
+            image_id(settings, source_ref).await,
+        ))
         .await
         .unwrap_or_else(|err| panic!("read Image {source_ref}'s Renditions: {err}"))
 }

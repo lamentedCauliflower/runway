@@ -53,7 +53,7 @@ async fn seed_stored_image(
     let thumbnail_sha = hex(&Sha256::digest(&thumbnail_bytes));
     env.storage
         .store_rendition(
-            id,
+            runway_storage::ImageId::new(id),
             RenditionKind::Thumbnail,
             &thumbnail_bytes,
             THUMBNAIL.0,
@@ -66,7 +66,7 @@ async fn seed_stored_image(
     let full_sha = hex(&Sha256::digest(&full_bytes));
     env.storage
         .store_rendition(
-            id,
+            runway_storage::ImageId::new(id),
             RenditionKind::Full,
             &full_bytes,
             FULL.0,

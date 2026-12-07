@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 
 use crate::{
-    Bytes, Category, CollectionId, Designer, DesignerId, Gender, ImageCollectionKind, Season,
-    SeasonTerm, Storage,
+    Bytes, Category, CollectionId, Designer, DesignerId, Gender, ImageCollectionId,
+    ImageCollectionKind, ImageId, Season, SeasonTerm, Storage,
 };
 
 /// Why reading the Catalogue failed.
@@ -58,7 +58,7 @@ pub struct CatalogueCollection {
 /// One of a Collection's visible Image Collections.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectionImageCollection {
-    pub id: i64,
+    pub id: ImageCollectionId,
     pub kind: ImageCollectionKind,
 }
 
@@ -84,7 +84,7 @@ pub struct CatalogueRendition {
 /// Collection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogueImage {
-    pub id: i64,
+    pub id: ImageId,
     pub position: i32,
     pub image_collection: CollectionImageCollection,
     pub collection: CatalogueCollection,
@@ -96,7 +96,7 @@ pub struct CatalogueImage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImagePosition {
     pub position: i32,
-    pub id: i64,
+    pub id: ImageId,
 }
 
 /// One page of an Image Collection's Images, in position order, and the
@@ -133,9 +133,9 @@ pub struct NewestImagePosition {
     pub season_year: i16,
     pub season_term: SeasonTerm,
     pub collection_id: CollectionId,
-    pub image_collection_id: i64,
+    pub image_collection_id: ImageCollectionId,
     pub position: i32,
-    pub id: i64,
+    pub id: ImageId,
 }
 
 /// One page of the newest-first Image feed and where to continue.
@@ -150,7 +150,7 @@ pub struct NewestImagePage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShuffleImagePosition {
     pub key: i64,
-    pub id: i64,
+    pub id: ImageId,
     pub start_key: i64,
     pub wrapped: bool,
 }
@@ -741,7 +741,7 @@ impl Storage {
             image_collections: image_collections
                 .into_iter()
                 .map(|row| CollectionImageCollection {
-                    id: row.id,
+                    id: ImageCollectionId::new(row.id),
                     kind: row.kind,
                 })
                 .collect(),
@@ -754,13 +754,13 @@ impl Storage {
     /// Source no longer lists is still returned.
     pub async fn catalogue_image_collection_images(
         &self,
-        image_collection: i64,
+        image_collection: ImageCollectionId,
         after: Option<&ImagePosition>,
         limit: i64,
     ) -> Result<Option<ImagePage>, Error> {
         let visible = sqlx::query_scalar!(
             r#"SELECT image_collection_visible($1) AS "visible!""#,
-            image_collection
+            image_collection.get()
         )
         .fetch_one(&self.pool)
         .await
@@ -781,7 +781,7 @@ impl Storage {
         let next = if has_more {
             rows.last().map(|row| ImagePosition {
                 position: row.position,
-                id: row.id,
+                id: ImageId::new(row.id),
             })
         } else {
             None
@@ -794,7 +794,7 @@ impl Storage {
 
     /// One visible Image with both Renditions. `None` when the id is unknown,
     /// Hidden or short of a Rendition, so its detail answers 404.
-    pub async fn catalogue_image(&self, id: i64) -> Result<Option<CatalogueImage>, Error> {
+    pub async fn catalogue_image(&self, id: ImageId) -> Result<Option<CatalogueImage>, Error> {
         let mut rows = self
             .catalogue_image_rows(None, Some(std::slice::from_ref(&id)), None, 1)
             .await?;
@@ -930,9 +930,9 @@ impl Storage {
             after.map(|position| position.season_year),
             after.map(|position| position.season_term.as_str()),
             after.map(|position| position.collection_id.get()),
-            after.map(|position| position.image_collection_id),
+            after.map(|position| position.image_collection_id.get()),
             after.map(|position| position.position),
-            after.map(|position| position.id),
+            after.map(|position| position.id.get()),
             limit + 1
         )
         .fetch_all(&self.pool)
@@ -948,14 +948,14 @@ impl Storage {
                 season_year: row.season_year,
                 season_term: row.season_term,
                 collection_id: CollectionId::new(row.collection_id),
-                image_collection_id: row.image_collection_id,
+                image_collection_id: ImageCollectionId::new(row.image_collection_id),
                 position: row.position,
-                id: row.id,
+                id: ImageId::new(row.id),
             })
         } else {
             None
         };
-        let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+        let ids: Vec<ImageId> = rows.iter().map(|row| ImageId::new(row.id)).collect();
         Ok(NewestImagePage {
             images: self.catalogue_images_by_ids(&ids).await?,
             next,
@@ -985,7 +985,7 @@ impl Storage {
         // cursor is in the region below the start key, which the walk reaches
         // after one wrap of the fixed order.
         let (mut cursor_key, mut cursor_id, wrapped) = match after {
-            Some(position) => (position.key, position.id, position.wrapped),
+            Some(position) => (position.key, position.id.get(), position.wrapped),
             None => (start_key, i64::MIN, false),
         };
 
@@ -1003,7 +1003,7 @@ impl Storage {
                 rows.truncate(limit as usize);
                 next = rows.last().map(|&(key, id)| ShuffleImagePosition {
                     key,
-                    id,
+                    id: ImageId::new(id),
                     start_key,
                     wrapped: false,
                 });
@@ -1037,7 +1037,7 @@ impl Storage {
                     // starts at the first row of the wrapped region.
                     ShuffleImagePosition {
                         key: i64::MIN,
-                        id: i64::MIN,
+                        id: ImageId::new(i64::MIN),
                         start_key,
                         wrapped: true,
                     }
@@ -1045,7 +1045,7 @@ impl Storage {
                     let &(key, id) = rows.last().expect("a full page");
                     ShuffleImagePosition {
                         key,
-                        id,
+                        id: ImageId::new(id),
                         start_key,
                         wrapped: true,
                     }
@@ -1054,7 +1054,7 @@ impl Storage {
                 rows.extend(rest);
             }
         }
-        let ids: Vec<i64> = rows.iter().map(|(_, id)| *id).collect();
+        let ids: Vec<ImageId> = rows.iter().map(|(_, id)| ImageId::new(*id)).collect();
         Ok(ShuffleImagePage {
             images: self.catalogue_images_by_ids(&ids).await?,
             next,
@@ -1162,11 +1162,11 @@ impl Storage {
         Ok(rows.into_iter().map(|row| (row.key, row.id)).collect())
     }
 
-    async fn catalogue_images_by_ids(&self, ids: &[i64]) -> Result<Vec<CatalogueImage>, Error> {
+    async fn catalogue_images_by_ids(&self, ids: &[ImageId]) -> Result<Vec<CatalogueImage>, Error> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut images: HashMap<i64, CatalogueImage> = self
+        let mut images: HashMap<ImageId, CatalogueImage> = self
             .catalogue_images(ids)
             .await?
             .into_iter()
@@ -1177,7 +1177,7 @@ impl Storage {
 
     /// Up to 100 visible Images by id, each with both Renditions. An id that
     /// is unknown, Hidden or short of a Rendition is simply absent.
-    pub async fn catalogue_images(&self, ids: &[i64]) -> Result<Vec<CatalogueImage>, Error> {
+    pub async fn catalogue_images(&self, ids: &[ImageId]) -> Result<Vec<CatalogueImage>, Error> {
         let rows = self
             .catalogue_image_rows(None, Some(ids), None, ids.len() as i64)
             .await?;
@@ -1190,11 +1190,12 @@ impl Storage {
     /// list, the Image filter one or more Images, and `after` pages a list.
     async fn catalogue_image_rows(
         &self,
-        image_collection: Option<i64>,
-        images: Option<&[i64]>,
+        image_collection: Option<ImageCollectionId>,
+        images: Option<&[ImageId]>,
         after: Option<&ImagePosition>,
         limit: i64,
     ) -> Result<Vec<ImageRow>, Error> {
+        let images: Option<Vec<i64>> = images.map(|ids| ids.iter().map(|id| id.get()).collect());
         sqlx::query_as!(
             ImageRow,
             r#"
@@ -1286,11 +1287,11 @@ impl Storage {
               LEFT JOIN city ct ON ct.id = cc.city_id
              ORDER BY p.position, p.id
             "#,
-            image_collection,
+            image_collection.map(ImageCollectionId::get),
             after.map(|position| position.position),
-            after.map(|position| position.id),
+            after.map(|position| position.id.get()),
             limit,
-            images
+            images.as_deref()
         )
         .fetch_all(&self.pool)
         .await
@@ -1330,10 +1331,10 @@ struct ImageRow {
 
 fn image_from_row(row: ImageRow) -> CatalogueImage {
     CatalogueImage {
-        id: row.id,
+        id: ImageId::new(row.id),
         position: row.position,
         image_collection: CollectionImageCollection {
-            id: row.image_collection_id,
+            id: ImageCollectionId::new(row.image_collection_id),
             kind: row.image_collection_kind,
         },
         collection: CatalogueCollection {

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use runway_storage::{Bytes, ProgressCounts, Storage};
+use runway_storage::{Bytes, ProgressCounts, SourceId, Storage};
 use tokio::task::JoinHandle;
 
 use crate::politeness::Politeness;
@@ -41,7 +41,7 @@ pub struct Progress {
 /// What `Progress::start` needs besides the Storage.
 #[derive(Debug)]
 pub struct Start {
-    pub source_id: i16,
+    pub source_id: SourceId,
     pub source: &'static str,
     pub politeness: Politeness,
     pub budget: Option<Bytes>,
@@ -50,7 +50,7 @@ pub struct Start {
 
 struct Inner {
     storage: Storage,
-    source_id: i16,
+    source_id: SourceId,
     source: &'static str,
     politeness: Politeness,
     /// `RUNWAY_STORAGE_BUDGET`, read once at startup.

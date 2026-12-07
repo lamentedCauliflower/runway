@@ -4,7 +4,7 @@ use std::fmt;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use runway_storage::Storage;
+use runway_storage::{SourceId, Storage};
 
 use crate::order::CrawlOrder;
 use crate::progress::Progress;
@@ -17,7 +17,7 @@ use crate::shutdown::Shutdown;
 pub struct Crawl<S> {
     pub source: S,
     pub storage: Storage,
-    pub source_id: i16,
+    pub source_id: SourceId,
     pub order: CrawlOrder,
     pub lease: Duration,
     pub refresh_interval: Duration,

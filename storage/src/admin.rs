@@ -8,7 +8,9 @@ use chrono::{DateTime, Utc};
 use sqlx::{AssertSqlSafe, PgConnection};
 use std::collections::HashMap;
 
-use crate::{Bytes, CollectionId, DesignerId, Storage, WorkQueue};
+use crate::{
+    Bytes, CollectionId, DesignerId, ImageCollectionId, ImageId, SourceId, Storage, WorkQueue,
+};
 
 /// A PHC string a login that does not exist is verified against, so an unknown
 /// login takes as long as a wrong password.
@@ -1852,18 +1854,21 @@ impl Storage {
 
 impl Storage {
     /// The id of the Source a name names, or `None` when there is none.
-    pub async fn source_id(&self, name: &str) -> Result<Option<i16>, Error> {
-        sqlx::query_scalar!("SELECT id FROM source WHERE name = $1::text", name)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(Error::database(format!("reading the Source {name}")))
+    pub async fn source_id(&self, name: &str) -> Result<Option<SourceId>, Error> {
+        Ok(
+            sqlx::query_scalar!("SELECT id FROM source WHERE name = $1::text", name)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(Error::database(format!("reading the Source {name}")))?
+                .map(SourceId::new),
+        )
     }
 
     /// One page of a queue's failed units for a Source, newest first, ending
     /// before `before` when that is given.
     pub async fn failed_work(
         &self,
-        source_id: i16,
+        source_id: SourceId,
         queue: WorkQueue,
         before: Option<i64>,
         limit: i64,
@@ -1881,7 +1886,7 @@ impl Storage {
                  ORDER BY id DESC
                  LIMIT $3
                 "#,
-                source_id,
+                source_id.get(),
                 before,
                 limit + 1
             )
@@ -1907,7 +1912,7 @@ impl Storage {
                  ORDER BY id DESC
                  LIMIT $3
                 "#,
-                source_id,
+                source_id.get(),
                 before,
                 limit + 1
             )
@@ -1933,7 +1938,7 @@ impl Storage {
                  ORDER BY id DESC
                  LIMIT $3
                 "#,
-                source_id,
+                source_id.get(),
                 before,
                 limit + 1
             )
@@ -1964,7 +1969,7 @@ impl Storage {
     pub async fn retry_failed_work(
         &self,
         actor_id: i64,
-        source_id: i16,
+        source_id: SourceId,
         queue: WorkQueue,
     ) -> Result<usize, RetryFailedWorkError> {
         let mut tx = self
@@ -2002,7 +2007,7 @@ impl Storage {
     pub async fn retry_failed_work_unit(
         &self,
         actor_id: i64,
-        source_id: i16,
+        source_id: SourceId,
         queue: WorkQueue,
         work_id: i64,
     ) -> Result<usize, RetryFailedWorkError> {
@@ -2020,7 +2025,7 @@ impl Storage {
                        AND state = 'failed'
                     "#,
                     work_id,
-                    source_id
+                    source_id.get()
                 )
                 .fetch_optional(&mut *tx)
                 .await
@@ -2037,7 +2042,7 @@ impl Storage {
                          WHERE state IN ('queued', 'running')
                      DO NOTHING
                      RETURNING id",
-                    source_id,
+                    source_id.get(),
                     failed.url,
                     failed.order_key
                 )
@@ -2057,7 +2062,7 @@ impl Storage {
                        AND state = 'failed'
                     "#,
                     work_id,
-                    source_id
+                    source_id.get()
                 )
                 .fetch_optional(&mut *tx)
                 .await
@@ -2073,7 +2078,7 @@ impl Storage {
                          WHERE state IN ('queued', 'running')
                      DO NOTHING
                      RETURNING id",
-                    source_id,
+                    source_id.get(),
                     failed.image_collection_ref,
                     failed.order_key
                 )
@@ -2090,7 +2095,7 @@ impl Storage {
                        AND state = 'failed'
                     "#,
                     work_id,
-                    source_id
+                    source_id.get()
                 )
                 .fetch_optional(&mut *tx)
                 .await
@@ -2107,7 +2112,7 @@ impl Storage {
                          WHERE state IN ('queued', 'running')
                      DO NOTHING
                      RETURNING id",
-                    source_id,
+                    source_id.get(),
                     failed.image_ref,
                     failed.order_key
                 )
@@ -2133,7 +2138,7 @@ impl Storage {
 async fn record_failed_work_retried(
     conn: &mut PgConnection,
     actor_id: i64,
-    source_id: i16,
+    source_id: SourceId,
     queue: WorkQueue,
     enqueued: usize,
     work_id: Option<i64>,
@@ -2150,7 +2155,7 @@ async fn record_failed_work_retried(
     sqlx::query!(
         "INSERT INTO admin_action_source (action_id, source_id) VALUES ($1, $2)",
         action,
-        source_id
+        source_id.get()
     )
     .execute(&mut *conn)
     .await
@@ -2284,7 +2289,7 @@ pub struct AdminCollectionPage {
 /// An Image Collection with its Source's reference and its Hide state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminImageCollection {
-    pub id: i64,
+    pub id: ImageCollectionId,
     pub kind: ImageCollectionKind,
     pub source_ref: String,
     pub collection_id: CollectionId,
@@ -2295,7 +2300,7 @@ pub struct AdminImageCollection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminImageCollectionPage {
     pub image_collections: Vec<AdminImageCollection>,
-    pub next: Option<i64>,
+    pub next: Option<ImageCollectionId>,
 }
 
 /// One stored size of an Image, named by the hex of its sha256.
@@ -2311,7 +2316,7 @@ pub struct AdminRendition {
 /// An Image as the Console shows it, with whatever Renditions are stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminImage {
-    pub id: i64,
+    pub id: ImageId,
     pub position: i32,
     pub listed: bool,
     pub last_seen_at: chrono::DateTime<chrono::Utc>,
@@ -2408,8 +2413,10 @@ impl Storage {
         match kind {
             RecordKind::Designer => self.designer_hide(DesignerId::new(id)).await,
             RecordKind::Collection => self.collection_hide(CollectionId::new(id)).await,
-            RecordKind::ImageCollection => self.image_collection_hide(id).await,
-            RecordKind::Image => self.image_hide(id).await,
+            RecordKind::ImageCollection => {
+                self.image_collection_hide(ImageCollectionId::new(id)).await
+            }
+            RecordKind::Image => self.image_hide(ImageId::new(id)).await,
         }
     }
 
@@ -2730,7 +2737,7 @@ impl Storage {
 
     /// The Hide that applies to an Image Collection, its Collection or that
     /// Collection's Designer.
-    async fn image_collection_hide(&self, id: i64) -> Result<AdminHide, Error> {
+    async fn image_collection_hide(&self, id: ImageCollectionId) -> Result<AdminHide, Error> {
         let row = sqlx::query_as!(
             HideRow,
             r#"
@@ -2793,7 +2800,7 @@ impl Storage {
               JOIN admin a ON a.id = hide.hidden_by
              LIMIT 1
             "#,
-            id
+            id.get()
         )
         .fetch_optional(&self.pool)
         .await
@@ -2805,7 +2812,7 @@ impl Storage {
 
     /// The Hide that applies to an Image, its Image Collection, Collection or
     /// that Collection's Designer.
-    async fn image_hide(&self, id: i64) -> Result<AdminHide, Error> {
+    async fn image_hide(&self, id: ImageId) -> Result<AdminHide, Error> {
         let row = sqlx::query_as!(
             HideRow,
             r#"
@@ -2888,7 +2895,7 @@ impl Storage {
               JOIN admin a ON a.id = hide.hidden_by
              LIMIT 1
             "#,
-            id
+            id.get()
         )
         .fetch_optional(&self.pool)
         .await
@@ -3286,7 +3293,7 @@ impl Storage {
     pub async fn admin_collection_image_collections(
         &self,
         collection: CollectionId,
-        after: Option<i64>,
+        after: Option<ImageCollectionId>,
         limit: i64,
     ) -> Result<AdminImageCollectionPage, Error> {
         let mut rows = sqlx::query!(
@@ -3302,7 +3309,7 @@ impl Storage {
              LIMIT $3
             "#,
             collection.get(),
-            after,
+            after.map(ImageCollectionId::get),
             limit + 1
         )
         .fetch_all(&self.pool)
@@ -3314,15 +3321,20 @@ impl Storage {
         if has_more {
             rows.truncate(limit as usize);
         }
-        let next = has_more.then(|| rows.last().expect("a full page").id);
+        let next = has_more.then(|| {
+            let row = rows.last().expect("a full page");
+            ImageCollectionId::new(row.id)
+        });
         let mut image_collections = Vec::with_capacity(rows.len());
         for row in rows {
             image_collections.push(AdminImageCollection {
-                id: row.id,
+                id: ImageCollectionId::new(row.id),
                 kind: row.kind,
                 source_ref: row.source_ref,
                 collection_id: CollectionId::new(row.collection_id),
-                hide: self.image_collection_hide(row.id).await?,
+                hide: self
+                    .image_collection_hide(ImageCollectionId::new(row.id))
+                    .await?,
             });
         }
         Ok(AdminImageCollectionPage {
@@ -3334,7 +3346,7 @@ impl Storage {
     /// One Image Collection, Hidden or not, or `None` when the id names none.
     pub async fn admin_image_collection(
         &self,
-        id: i64,
+        id: ImageCollectionId,
     ) -> Result<Option<AdminImageCollection>, Error> {
         let row = sqlx::query!(
             r#"
@@ -3345,7 +3357,7 @@ impl Storage {
               FROM image_collection
              WHERE id = $1
             "#,
-            id
+            id.get()
         )
         .fetch_optional(&self.pool)
         .await
@@ -3354,7 +3366,7 @@ impl Storage {
         )))?;
         match row {
             Some(row) => Ok(Some(AdminImageCollection {
-                id: row.id,
+                id: ImageCollectionId::new(row.id),
                 kind: row.kind,
                 source_ref: row.source_ref,
                 collection_id: CollectionId::new(row.collection_id),
@@ -3368,7 +3380,7 @@ impl Storage {
     /// and unlisted ones included, after `after`.
     pub async fn admin_image_collection_images(
         &self,
-        image_collection: i64,
+        image_collection: ImageCollectionId,
         after: Option<&ImagePosition>,
         limit: i64,
     ) -> Result<AdminImagePage, Error> {
@@ -3406,9 +3418,9 @@ impl Storage {
              ORDER BY i.position, i.id
              LIMIT $4
             "#,
-            image_collection,
+            image_collection.get(),
             after.map(|position| position.position),
-            after.map(|position| position.id),
+            after.map(|position| position.id.get()),
             limit + 1
         )
         .fetch_all(&self.pool)
@@ -3423,7 +3435,7 @@ impl Storage {
         let next = if has_more {
             rows.last().map(|row| ImagePosition {
                 position: row.position,
-                id: row.id,
+                id: ImageId::new(row.id),
             })
         } else {
             None
@@ -3431,13 +3443,13 @@ impl Storage {
         let mut images = Vec::with_capacity(rows.len());
         for row in rows {
             images.push(AdminImage {
-                id: row.id,
+                id: ImageId::new(row.id),
                 position: row.position,
                 listed: row.listed,
                 last_seen_at: row.last_seen_at,
                 source_ref: row.source_ref,
                 source_url: row.source_url,
-                hide: self.image_hide(row.id).await?,
+                hide: self.image_hide(ImageId::new(row.id)).await?,
                 thumbnail: admin_rendition(
                     row.thumbnail_sha256,
                     row.thumbnail_width,
@@ -3458,7 +3470,7 @@ impl Storage {
     }
 
     /// One Image with the records above it, or `None` when the id names none.
-    pub async fn admin_image(&self, id: i64) -> Result<Option<AdminImageDetail>, Error> {
+    pub async fn admin_image(&self, id: ImageId) -> Result<Option<AdminImageDetail>, Error> {
         let row = sqlx::query!(
             r#"
             SELECT i.id AS "id!",
@@ -3493,7 +3505,7 @@ impl Storage {
               LEFT JOIN stored_object sf ON sf.sha256 = rf.sha256
              WHERE i.id = $1
             "#,
-            id
+            id.get()
         )
         .fetch_optional(&self.pool)
         .await
@@ -3511,13 +3523,13 @@ impl Storage {
         };
         Ok(Some(AdminImageDetail {
             image: AdminImage {
-                id: row.id,
+                id: ImageId::new(row.id),
                 position: row.position,
                 listed: row.listed,
                 last_seen_at: row.last_seen_at,
                 source_ref: row.source_ref,
                 source_url: row.source_url,
-                hide: self.image_hide(row.id).await?,
+                hide: self.image_hide(ImageId::new(row.id)).await?,
                 thumbnail: admin_rendition(
                     row.thumbnail_sha256,
                     row.thumbnail_width,
@@ -3534,11 +3546,13 @@ impl Storage {
                 ),
             },
             image_collection: AdminImageCollection {
-                id: row.image_collection_id,
+                id: ImageCollectionId::new(row.image_collection_id),
                 kind: row.image_collection_kind,
                 source_ref: row.image_collection_source_ref,
                 collection_id: CollectionId::new(row.collection_id),
-                hide: self.image_collection_hide(row.image_collection_id).await?,
+                hide: self
+                    .image_collection_hide(ImageCollectionId::new(row.image_collection_id))
+                    .await?,
             },
             collection,
         }))
@@ -3548,7 +3562,7 @@ impl Storage {
     /// Hidden and unlisted Images included. 0016's rendition_sha256_idx serves
     /// the lookup.
     pub async fn admin_images_by_rendition(&self, sha256: &[u8]) -> Result<Vec<AdminImage>, Error> {
-        let ids = sqlx::query_scalar!(
+        let ids: Vec<ImageId> = sqlx::query_scalar!(
             r#"
             SELECT image_id AS "image_id!"
               FROM rendition
@@ -3561,7 +3575,10 @@ impl Storage {
         .await
         .map_err(Error::database(
             "reading the Images with a stored object for the Console",
-        ))?;
+        ))?
+        .into_iter()
+        .map(ImageId::new)
+        .collect();
         let mut images = Vec::with_capacity(ids.len());
         for id in ids {
             if let Some(detail) = self.admin_image(id).await? {

@@ -10,7 +10,7 @@ use runway_storage::catalogue::{
     CatalogueCity, CatalogueCollection, CatalogueCollectionDetail, CatalogueImage,
     CatalogueRendition, CollectionFilter, CollectionImageCollection, ImageFeedFilter,
 };
-use runway_storage::{CollectionId, DesignerId};
+use runway_storage::{CollectionId, DesignerId, ImageCollectionId, ImageId};
 use std::collections::HashMap;
 use utoipa::ToSchema;
 
@@ -320,7 +320,7 @@ pub async fn image_collection_images(
     Path(id): Path<String>,
     Query(query): Query<ImageQuery>,
 ) -> Result<Json<ImageList>, ApiError> {
-    let Ok(id) = id.parse::<i64>() else {
+    let Ok(id) = id.parse::<ImageCollectionId>() else {
         return Err(ApiError::not_found());
     };
     let page_size = page_size(query.page_size.as_deref())?;
@@ -366,7 +366,7 @@ pub async fn image(
     State(state): State<CatalogueState>,
     Path(id): Path<String>,
 ) -> Result<Json<ImageItem>, ApiError> {
-    let Ok(id) = id.parse::<i64>() else {
+    let Ok(id) = id.parse::<ImageId>() else {
         return Err(ApiError::not_found());
     };
     let found = state
@@ -403,7 +403,7 @@ pub async fn images_batch(
         .catalogue_images(&ids)
         .await
         .map_err(|error| ApiError::internal(error.into()))?;
-    let mut found: HashMap<i64, CatalogueImage> =
+    let mut found: HashMap<ImageId, CatalogueImage> =
         found.into_iter().map(|image| (image.id, image)).collect();
     let mut items = Vec::with_capacity(ids.len());
     let mut missing = Vec::new();
@@ -534,13 +534,13 @@ pub struct BatchQuery {
 
 /// The ids `GET /v1/images/batch` asked for: 1 to 100 whole numbers, each once
 /// and in the order asked.
-fn batch_ids(value: Option<&str>) -> Result<Vec<i64>, ApiError> {
+fn batch_ids(value: Option<&str>) -> Result<Vec<ImageId>, ApiError> {
     let Some(value) = value else {
         return Err(invalid_ids("ids is required"));
     };
     let mut asked = Vec::new();
     for part in value.split(',') {
-        let Ok(id) = part.trim().parse::<i64>() else {
+        let Ok(id) = part.trim().parse::<ImageId>() else {
             return Err(invalid_ids(format!("ids must be whole numbers: {part:?}")));
         };
         asked.push(id);
@@ -845,7 +845,8 @@ pub struct CollectionList {
 /// One of a Collection's Image Collections.
 #[derive(Debug, serde::Serialize, ToSchema)]
 pub struct ImageCollectionItem {
-    pub id: i64,
+    #[schema(value_type = i64)]
+    pub id: ImageCollectionId,
     pub kind: ImageCollectionKind,
 }
 
@@ -893,7 +894,8 @@ pub struct ImageRenditions {
 /// One Image, with its position, its Image Collection and its Collection.
 #[derive(Debug, serde::Serialize, ToSchema)]
 pub struct ImageItem {
-    pub id: i64,
+    #[schema(value_type = i64)]
+    pub id: ImageId,
     /// The 0-based position in the Image Collection.
     pub position: i32,
     pub image_collection: ImageCollectionItem,
@@ -916,7 +918,8 @@ pub struct ImageBatch {
     pub items: Vec<ImageItem>,
     /// The requested ids that are unknown, Hidden or short of a Rendition, in
     /// the order asked.
-    pub missing: Vec<i64>,
+    #[schema(value_type = Vec<i64>)]
+    pub missing: Vec<ImageId>,
 }
 
 impl From<CatalogueCollection> for CollectionItem {

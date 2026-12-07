@@ -106,7 +106,7 @@ async fn run() -> Result<()> {
     tracing::info!(
         step = "source",
         source = source.name(),
-        source_id,
+        source_id = source_id.get(),
         "Source registered"
     );
 
