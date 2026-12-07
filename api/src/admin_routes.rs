@@ -23,6 +23,7 @@ use runway_storage::admin::{
     AdminAction, AdminRow, CreateAdminError, DisableAdminError, SourceControlError,
 };
 use runway_storage::budget;
+use runway_storage::{AdminActionId, AdminId};
 
 /// The one message a wrong password, an unknown login and a disabled Admin
 /// all answer, so sign-in says nothing about which.
@@ -313,7 +314,8 @@ pub struct CreateAdminRequest {
 /// One Admin in the JSON API's list.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AdminSummary {
-    pub id: i64,
+    #[schema(value_type = i64)]
+    pub id: AdminId,
     pub login: String,
     pub created_at: String,
     pub disabled: bool,
@@ -342,7 +344,8 @@ pub struct AuditTarget {
 /// One entry of the audit log.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AuditEntry {
-    pub id: i64,
+    #[schema(value_type = i64)]
+    pub id: AdminActionId,
     /// The login of the Admin who acted.
     pub admin: String,
     /// When the action was recorded, in RFC 3339.
@@ -484,7 +487,11 @@ pub async fn disable_admin_form(
     Extension(session): Extension<AdminSession>,
     Path(id): Path<i64>,
 ) -> Response {
-    match state.storage.disable_admin(session.id, id).await {
+    match state
+        .storage
+        .disable_admin(session.id, AdminId::new(id))
+        .await
+    {
         Ok(()) => see_other("/admins"),
         Err(error) => {
             if let DisableAdminError::Database(ref err) = error {
@@ -886,7 +893,11 @@ pub async fn post_disable_admin(
     Extension(session): Extension<AdminSession>,
     Path(id): Path<i64>,
 ) -> Response {
-    match state.storage.disable_admin(session.id, id).await {
+    match state
+        .storage
+        .disable_admin(session.id, AdminId::new(id))
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => disable_admin_error(error).into_response(),
     }

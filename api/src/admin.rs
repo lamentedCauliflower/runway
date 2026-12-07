@@ -20,8 +20,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use hmac::{Hmac, KeyInit, Mac};
-use runway_storage::Storage;
 pub use runway_storage::admin::{hash_password, verify_password};
+use runway_storage::{AdminId, Storage};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 
@@ -40,7 +40,7 @@ const CSRF_BODY_LIMIT: usize = 64 * 1024;
 /// The Admin behind a request, set by [`require_session`].
 #[derive(Clone, Debug)]
 pub struct AdminSession {
-    pub id: i64,
+    pub id: AdminId,
     pub login: String,
     /// The raw session token, from the cookie or the bearer header.
     pub token: SecretString,
@@ -53,7 +53,7 @@ pub async fn authenticate(
     storage: &Storage,
     login: &str,
     password: &SecretString,
-) -> Result<Option<(i64, String)>> {
+) -> Result<Option<(AdminId, String)>> {
     let credentials = storage.admin_credentials(login).await?;
     let hash = credentials
         .as_ref()
@@ -91,7 +91,7 @@ pub fn token_hash(token: &SecretString) -> Vec<u8> {
 /// was disabled meanwhile.
 pub async fn open_session(
     storage: &Storage,
-    admin_id: i64,
+    admin_id: AdminId,
     lifetime: Duration,
 ) -> Result<Option<SecretString>> {
     let (token, hash) = new_session_token()?;

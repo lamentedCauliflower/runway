@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use runway_storage::clients::{
     ApiKey, Client, IssueApiKeyError, RegisterClientError, RevokeApiKeyError,
 };
+use runway_storage::{ApiKeyId, ClientId};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -28,7 +29,8 @@ pub struct RegisterClientRequest {
 /// secret.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct ApiKeyItem {
-    pub id: i64,
+    #[schema(value_type = i64)]
+    pub id: ApiKeyId,
     pub prefix: String,
     pub created_at: String,
     /// Whether the key is revoked; a revoked key stops working at once.
@@ -42,7 +44,8 @@ pub struct ApiKeyItem {
 /// One Client and its keys.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct ClientItem {
-    pub id: i64,
+    #[schema(value_type = i64)]
+    pub id: ClientId,
     pub name: String,
     pub created_at: String,
     /// Whether the configuration declares the Client; new keys are issued only
@@ -60,8 +63,10 @@ pub struct ClientList {
 /// A newly issued key. `key` is the full key, shown only in this response.
 #[derive(Serialize, ToSchema)]
 pub struct IssuedKeyItem {
-    pub id: i64,
-    pub client_id: i64,
+    #[schema(value_type = i64)]
+    pub id: ApiKeyId,
+    #[schema(value_type = i64)]
+    pub client_id: ClientId,
     pub prefix: String,
     pub created_at: String,
     /// The full key. It is not stored and can never be shown again.
@@ -106,7 +111,7 @@ fn client_item(client: Client) -> ClientItem {
     }
 }
 
-fn parse_id(id: &str) -> Result<i64, ApiError> {
+fn parse_id<T: std::str::FromStr>(id: &str) -> Result<T, ApiError> {
     id.parse().map_err(|_| ApiError::not_found())
 }
 
@@ -413,8 +418,8 @@ mod tests {
     #[test]
     fn issued_key_debug_does_not_print_the_key() {
         let item = IssuedKeyItem {
-            id: 1,
-            client_id: 2,
+            id: ApiKeyId::new(1),
+            client_id: ClientId::new(2),
             prefix: "prefix00".to_string(),
             created_at: "2026-01-01 00:00:00 UTC".to_string(),
             key: "the-issued-api-key".to_string(),

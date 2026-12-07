@@ -85,6 +85,26 @@ id! {
     SourceId over i16
 }
 
+id! {
+    /// An Admin's id.
+    AdminId over i64
+}
+
+id! {
+    /// A Client's id.
+    ClientId over i64
+}
+
+id! {
+    /// An API key's id.
+    ApiKeyId over i64
+}
+
+id! {
+    /// An audit action's id.
+    AdminActionId over i64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,6 +143,32 @@ mod tests {
                 "2".to_string(),
                 "3".to_string(),
                 "4".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn every_console_id_parses_and_prints_as_its_integer() {
+        let admin: AdminId = "5".parse().expect("a whole number is an id");
+        let client: ClientId = "6".parse().expect("a whole number is an id");
+        let api_key: ApiKeyId = "7".parse().expect("a whole number is an id");
+        let action: AdminActionId = "8".parse().expect("a whole number is an id");
+        assert_eq!(
+            (admin.get(), client.get(), api_key.get(), action.get()),
+            (5, 6, 7, 8)
+        );
+        assert_eq!(
+            (
+                admin.to_string(),
+                client.to_string(),
+                api_key.to_string(),
+                action.to_string()
+            ),
+            (
+                "5".to_string(),
+                "6".to_string(),
+                "7".to_string(),
+                "8".to_string()
             )
         );
     }

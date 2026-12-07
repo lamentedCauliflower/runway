@@ -9,7 +9,8 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use std::collections::HashMap;
 
 use crate::{
-    Bytes, CollectionId, DesignerId, ImageCollectionId, ImageId, SourceId, Storage, WorkQueue,
+    AdminActionId, AdminId, Bytes, CollectionId, DesignerId, ImageCollectionId, ImageId, SourceId,
+    Storage, WorkQueue,
 };
 
 /// A PHC string a login that does not exist is verified against, so an unknown
@@ -59,7 +60,7 @@ pub fn verify_password(password_hash: Option<&str>, password: &str) -> bool {
 /// and whether they are disabled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminCredentials {
-    pub id: i64,
+    pub id: AdminId,
     pub login: String,
     pub password_hash: String,
     pub enabled: bool,
@@ -162,8 +163,8 @@ impl Storage {
         &self,
         login: &str,
         password_hash: &str,
-    ) -> Result<i64, CreateAdminError> {
-        sqlx::query_scalar!(
+    ) -> Result<AdminId, CreateAdminError> {
+        let id = sqlx::query_scalar!(
             "INSERT INTO admin (login, password_hash) VALUES ($1::text, $2::text)
              RETURNING id",
             login,
@@ -178,7 +179,8 @@ impl Storage {
                 _ => CreateAdminError::Database(error),
             },
             _ => CreateAdminError::Database(error),
-        })
+        })?;
+        Ok(AdminId::new(id))
     }
 
     /// The Admin with this login, disabled or not, or `None` when no Admin has
@@ -202,7 +204,7 @@ impl Storage {
         .map_err(Error::database(format!("reading the Admin {login:?}")))
         .map(|row| {
             row.map(|row| AdminCredentials {
-                id: row.id,
+                id: AdminId::new(row.id),
                 login: row.login,
                 password_hash: row.password_hash,
                 enabled: row.enabled,
@@ -211,10 +213,10 @@ impl Storage {
     }
 
     /// The login of an Admin by id, for a session's request.
-    pub async fn admin_login(&self, admin_id: i64) -> Result<Option<String>, Error> {
+    pub async fn admin_login(&self, admin_id: AdminId) -> Result<Option<String>, Error> {
         sqlx::query_scalar!(
             "SELECT login::text AS \"login!\" FROM admin WHERE id = $1",
-            admin_id
+            admin_id.get()
         )
         .fetch_optional(&self.pool)
         .await
@@ -225,7 +227,7 @@ impl Storage {
     /// Admin is disabled: `admin_session_admin_enabled` refused the insert.
     pub async fn create_admin_session(
         &self,
-        admin_id: i64,
+        admin_id: AdminId,
         token_hash: &[u8],
         expires_at: DateTime<Utc>,
     ) -> Result<bool, Error> {
@@ -237,7 +239,7 @@ impl Storage {
             "INSERT INTO admin_session (token_hash, admin_id, expires_at)
              VALUES ($1::sha256_digest, $2, $3)",
             token_hash,
-            admin_id,
+            admin_id.get(),
             expires_at
         )
         .execute(&self.pool)
@@ -256,7 +258,7 @@ impl Storage {
     /// The Admin a live session belongs to. This is the only authentication:
     /// `admin_session_admin()` (0008) ignores an expired session and a disabled
     /// Admin.
-    pub async fn admin_session_admin(&self, token_hash: &[u8]) -> Result<Option<i64>, Error> {
+    pub async fn admin_session_admin(&self, token_hash: &[u8]) -> Result<Option<AdminId>, Error> {
         sqlx::query_scalar!(
             r#"SELECT admin_session_admin($1::sha256_digest) AS "admin_id""#,
             token_hash
@@ -264,6 +266,7 @@ impl Storage {
         .fetch_one(&self.pool)
         .await
         .map_err(Error::database("reading the Admin of a session"))
+        .map(|id| id.map(AdminId::new))
     }
 
     /// Sign out: delete the session, if it is still there.
@@ -423,7 +426,7 @@ impl Storage {
 /// whether the host's configuration declares them (ADR 0013).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminRow {
-    pub id: i64,
+    pub id: AdminId,
     pub login: String,
     pub created_at: DateTime<Utc>,
     pub disabled: bool,
@@ -443,8 +446,8 @@ pub struct AdminActionTarget {
 /// record for its kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminAction {
-    pub id: i64,
-    pub admin_id: i64,
+    pub id: AdminActionId,
+    pub admin_id: AdminId,
     pub admin_login: String,
     pub acted_at: DateTime<Utc>,
     pub kind: String,
@@ -456,7 +459,7 @@ pub struct AdminAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminActionPage {
     pub actions: Vec<AdminAction>,
-    pub next: Option<i64>,
+    pub next: Option<AdminActionId>,
 }
 
 /// One Designer of a Merge Candidate, with what the Console shows for it.
@@ -712,7 +715,7 @@ impl Storage {
     /// `admin_created` audit entry naming both in the same transaction.
     pub async fn create_admin_by(
         &self,
-        actor_id: i64,
+        actor_id: AdminId,
         login: &str,
         password_hash: &str,
     ) -> Result<AdminRow, CreateAdminError> {
@@ -733,7 +736,7 @@ impl Storage {
         let action: i64 = sqlx::query_scalar!(
             "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'admin_created')
              RETURNING id",
-            actor_id
+            actor_id.get()
         )
         .fetch_one(&mut *tx)
         .await
@@ -748,7 +751,7 @@ impl Storage {
         .map_err(CreateAdminError::Database)?;
         tx.commit().await.map_err(CreateAdminError::Database)?;
         Ok(AdminRow {
-            id: created.id,
+            id: AdminId::new(created.id),
             login: login.to_string(),
             created_at: created.created_at,
             disabled: false,
@@ -761,8 +764,8 @@ impl Storage {
     /// trigger ends the disabled Admin's sessions in that transaction too.
     pub async fn disable_admin(
         &self,
-        actor_id: i64,
-        target_id: i64,
+        actor_id: AdminId,
+        target_id: AdminId,
     ) -> Result<(), DisableAdminError> {
         if actor_id == target_id {
             return Err(DisableAdminError::SelfDisable);
@@ -783,7 +786,7 @@ impl Storage {
               FROM admin a
              WHERE a.id = $1
             "#,
-            target_id
+            target_id.get()
         )
         .fetch_optional(&mut *tx)
         .await
@@ -799,7 +802,7 @@ impl Storage {
         }
         sqlx::query!(
             "INSERT INTO admin_disabled (admin_id) VALUES ($1)",
-            target_id
+            target_id.get()
         )
         .execute(&mut *tx)
         .await
@@ -816,7 +819,7 @@ impl Storage {
         let action: i64 = sqlx::query_scalar!(
             "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'admin_disabled')
              RETURNING id",
-            actor_id
+            actor_id.get()
         )
         .fetch_one(&mut *tx)
         .await
@@ -824,7 +827,7 @@ impl Storage {
         sqlx::query!(
             "INSERT INTO admin_action_admin (action_id, admin_id) VALUES ($1, $2)",
             action,
-            target_id
+            target_id.get()
         )
         .execute(&mut *tx)
         .await
@@ -837,7 +840,11 @@ impl Storage {
     /// `source_paused` audit entry naming the Source in the same transaction.
     /// An already paused Source stays paused and nothing is logged, because
     /// the action changed nothing.
-    pub async fn pause_source(&self, actor_id: i64, name: &str) -> Result<(), SourceControlError> {
+    pub async fn pause_source(
+        &self,
+        actor_id: AdminId,
+        name: &str,
+    ) -> Result<(), SourceControlError> {
         self.set_source_pause(actor_id, name, true).await
     }
 
@@ -845,7 +852,11 @@ impl Storage {
     /// `source_resumed` audit entry naming the Source in the same transaction.
     /// A Source that was not paused stays as it is and nothing is logged,
     /// because there was nothing to resume.
-    pub async fn resume_source(&self, actor_id: i64, name: &str) -> Result<(), SourceControlError> {
+    pub async fn resume_source(
+        &self,
+        actor_id: AdminId,
+        name: &str,
+    ) -> Result<(), SourceControlError> {
         self.set_source_pause(actor_id, name, false).await
     }
 
@@ -853,7 +864,7 @@ impl Storage {
     /// write neither when the Source was already in that state.
     async fn set_source_pause(
         &self,
-        actor_id: i64,
+        actor_id: AdminId,
         name: &str,
         pause: bool,
     ) -> Result<(), SourceControlError> {
@@ -872,7 +883,7 @@ impl Storage {
                 "INSERT INTO source_pause (source_id, paused_by) VALUES ($1, $2)
              ON CONFLICT (source_id) DO NOTHING",
                 source,
-                actor_id
+                actor_id.get()
             )
             .execute(&mut *tx)
             .await
@@ -892,7 +903,7 @@ impl Storage {
             sqlx::query_scalar!(
                 "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'source_paused')
              RETURNING id",
-                actor_id
+                actor_id.get()
             )
             .fetch_one(&mut *tx)
             .await
@@ -901,7 +912,7 @@ impl Storage {
             sqlx::query_scalar!(
                 "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'source_resumed')
              RETURNING id",
-                actor_id
+                actor_id.get()
             )
             .fetch_one(&mut *tx)
             .await
@@ -925,7 +936,7 @@ impl Storage {
     /// same transaction. The override replaces any earlier one.
     pub async fn set_storage_budget(
         &self,
-        actor_id: i64,
+        actor_id: AdminId,
         budget: Bytes,
     ) -> Result<(), SourceControlError> {
         let mut tx = self
@@ -943,7 +954,7 @@ impl Storage {
                     set_by = EXCLUDED.set_by,
                     set_at = EXCLUDED.set_at",
             budget.get(),
-            actor_id
+            actor_id.get()
         )
         .execute(&mut *tx)
         .await
@@ -953,7 +964,7 @@ impl Storage {
         let action: i64 = sqlx::query_scalar!(
             "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'storage_budget_set')
              RETURNING id",
-            actor_id
+            actor_id.get()
         )
         .fetch_one(&mut *tx)
         .await
@@ -979,7 +990,7 @@ impl Storage {
     /// Clear the Storage Budget override on behalf of the signed-in Admin,
     /// with the `storage_budget_cleared` audit entry in the same transaction.
     /// `RUNWAY_STORAGE_BUDGET` applies again.
-    pub async fn clear_storage_budget(&self, actor_id: i64) -> Result<(), SourceControlError> {
+    pub async fn clear_storage_budget(&self, actor_id: AdminId) -> Result<(), SourceControlError> {
         let mut tx = self
             .pool
             .begin()
@@ -995,7 +1006,7 @@ impl Storage {
             ))?;
         sqlx::query!(
             "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'storage_budget_cleared')",
-            actor_id
+            actor_id.get()
         )
         .execute(&mut *tx)
         .await
@@ -1014,7 +1025,7 @@ impl Storage {
     /// their audit entries commit in one transaction, or not at all.
     pub async fn merge_designers(
         &self,
-        actor_id: i64,
+        actor_id: AdminId,
         survivor: DesignerId,
         merged: DesignerId,
     ) -> Result<(), DesignerMergeError> {
@@ -1026,7 +1037,7 @@ impl Storage {
     /// `merge_candidate_approved` audit entry in place of `designers_merged`.
     pub async fn approve_merge_candidate(
         &self,
-        actor_id: i64,
+        actor_id: AdminId,
         survivor: DesignerId,
         merged: DesignerId,
     ) -> Result<(), DesignerMergeError> {
@@ -1036,7 +1047,7 @@ impl Storage {
 
     async fn merge_designers_as(
         &self,
-        actor_id: i64,
+        actor_id: AdminId,
         survivor: DesignerId,
         merged: DesignerId,
         kind: &str,
@@ -1183,7 +1194,7 @@ impl Storage {
             "INSERT INTO admin_action (admin_id, kind)
              VALUES ($1, $2::admin_action_kind)
              RETURNING id",
-            actor_id,
+            actor_id.get(),
             kind as _
         )
         .fetch_one(&mut *tx)
@@ -1220,7 +1231,7 @@ impl Storage {
                 "INSERT INTO admin_action (admin_id, kind)
                  VALUES ($1, 'collections_merged')
                  RETURNING id",
-                actor_id
+                actor_id.get()
             )
             .fetch_one(&mut *tx)
             .await
@@ -1430,7 +1441,7 @@ impl Storage {
     /// again in either order changes nothing.
     pub async fn reject_merge_candidate(
         &self,
-        actor_id: i64,
+        actor_id: AdminId,
         designer: DesignerId,
         other: DesignerId,
     ) -> Result<(), RejectMergeCandidateError> {
@@ -1463,7 +1474,7 @@ impl Storage {
              RETURNING designer_id",
             lower.get(),
             higher.get(),
-            actor_id
+            actor_id.get()
         )
         .fetch_optional(&mut *tx)
         .await
@@ -1478,7 +1489,7 @@ impl Storage {
             "INSERT INTO admin_action (admin_id, kind)
              VALUES ($1, 'merge_candidate_rejected')
              RETURNING id",
-            actor_id
+            actor_id.get()
         )
         .fetch_one(&mut *tx)
         .await
@@ -1504,7 +1515,7 @@ impl Storage {
     /// and have the same Designer once both Designer Merge chains are resolved.
     pub async fn merge_collections(
         &self,
-        actor_id: i64,
+        actor_id: AdminId,
         survivor: CollectionId,
         merged: CollectionId,
     ) -> Result<(), CollectionMergeError> {
@@ -1642,7 +1653,7 @@ impl Storage {
         let action = sqlx::query_scalar!(
             "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'collections_merged')
              RETURNING id",
-            actor_id
+            actor_id.get()
         )
         .fetch_one(&mut *tx)
         .await
@@ -1686,7 +1697,7 @@ impl Storage {
         .map(|rows| {
             rows.into_iter()
                 .map(|row| AdminRow {
-                    id: row.id,
+                    id: AdminId::new(row.id),
                     login: row.login,
                     created_at: row.created_at,
                     disabled: row.disabled,
@@ -1700,7 +1711,7 @@ impl Storage {
     /// each with the targets and parameters its kind recorded.
     pub async fn admin_actions(
         &self,
-        before: Option<i64>,
+        before: Option<AdminActionId>,
         limit: i64,
     ) -> Result<AdminActionPage, Error> {
         let rows = sqlx::query!(
@@ -1716,7 +1727,7 @@ impl Storage {
              ORDER BY a.id DESC
              LIMIT $2
             "#,
-            before,
+            before.map(|id| id.get()),
             limit + 1
         )
         .fetch_all(&self.pool)
@@ -1726,8 +1737,8 @@ impl Storage {
         let mut actions: Vec<AdminAction> = rows
             .into_iter()
             .map(|row| AdminAction {
-                id: row.id,
-                admin_id: row.admin_id,
+                id: AdminActionId::new(row.id),
+                admin_id: AdminId::new(row.admin_id),
                 admin_login: row.admin_login,
                 acted_at: row.acted_at,
                 kind: row.kind,
@@ -1741,7 +1752,7 @@ impl Storage {
         } else {
             None
         };
-        let ids: Vec<i64> = actions.iter().map(|action| action.id).collect();
+        let ids: Vec<i64> = actions.iter().map(|action| action.id.get()).collect();
         if ids.is_empty() {
             return Ok(AdminActionPage {
                 actions,
@@ -1833,7 +1844,7 @@ impl Storage {
         .map_err(Error::database("reading the audit log's parameters"))?;
 
         for target in targets {
-            if let Some(action) = actions.iter_mut().find(|a| a.id == target.action_id) {
+            if let Some(action) = actions.iter_mut().find(|a| a.id.get() == target.action_id) {
                 action.targets.push(AdminActionTarget {
                     kind: target.kind,
                     id: target.id,
@@ -1842,7 +1853,10 @@ impl Storage {
             }
         }
         for parameter in parameters {
-            if let Some(action) = actions.iter_mut().find(|a| a.id == parameter.action_id) {
+            if let Some(action) = actions
+                .iter_mut()
+                .find(|a| a.id.get() == parameter.action_id)
+            {
                 action.parameters.push(parameter.parameter);
             }
         }
@@ -1968,7 +1982,7 @@ impl Storage {
     /// Returns how many units became pending.
     pub async fn retry_failed_work(
         &self,
-        actor_id: i64,
+        actor_id: AdminId,
         source_id: SourceId,
         queue: WorkQueue,
     ) -> Result<usize, RetryFailedWorkError> {
@@ -2006,7 +2020,7 @@ impl Storage {
     /// is not enqueued twice, so its count is 0.
     pub async fn retry_failed_work_unit(
         &self,
-        actor_id: i64,
+        actor_id: AdminId,
         source_id: SourceId,
         queue: WorkQueue,
         work_id: i64,
@@ -2137,7 +2151,7 @@ impl Storage {
 /// one-unit retry, the unit it named, in the caller's transaction.
 async fn record_failed_work_retried(
     conn: &mut PgConnection,
-    actor_id: i64,
+    actor_id: AdminId,
     source_id: SourceId,
     queue: WorkQueue,
     enqueued: usize,
@@ -2147,7 +2161,7 @@ async fn record_failed_work_retried(
         "INSERT INTO admin_action (admin_id, kind)
          VALUES ($1, 'failed_work_retried')
          RETURNING id",
-        actor_id
+        actor_id.get()
     )
     .fetch_one(&mut *conn)
     .await
@@ -2426,7 +2440,7 @@ impl Storage {
     /// state is answered.
     pub async fn hide_record(
         &self,
-        actor_id: i64,
+        actor_id: AdminId,
         kind: RecordKind,
         id: i64,
         reason: Option<&str>,
@@ -2493,7 +2507,7 @@ impl Storage {
         );
         sqlx::query(AssertSqlSafe(hide_query))
             .bind(id)
-            .bind(actor_id)
+            .bind(actor_id.get())
             .execute(&mut *tx)
             .await
             .map_err(HideRecordError::Database)?;
@@ -2514,7 +2528,7 @@ impl Storage {
         let action = sqlx::query_scalar!(
             "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'record_hidden')
              RETURNING id",
-            actor_id
+            actor_id.get()
         )
         .fetch_one(&mut *tx)
         .await
@@ -2561,7 +2575,7 @@ impl Storage {
     /// transaction. A record with no Hidden row of its own is unchanged.
     pub async fn unhide_record(
         &self,
-        actor_id: i64,
+        actor_id: AdminId,
         kind: RecordKind,
         id: i64,
     ) -> Result<AdminHide, HideRecordError> {
@@ -2601,7 +2615,7 @@ impl Storage {
         let action = sqlx::query_scalar!(
             "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'record_unhidden')
              RETURNING id",
-            actor_id
+            actor_id.get()
         )
         .fetch_one(&mut *tx)
         .await
