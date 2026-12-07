@@ -7,6 +7,7 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::response::{Html, IntoResponse, Response};
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -31,13 +32,22 @@ const SIGN_IN_FAILED: &str = "The login or password is incorrect.";
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct SignInRequest {
     pub login: String,
-    pub password: String,
+    #[schema(value_type = String)]
+    pub password: SecretString,
 }
 
 /// The token a JSON sign-in answers with.
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Serialize, ToSchema)]
 pub struct SessionToken {
     pub token: String,
+}
+
+impl std::fmt::Debug for SessionToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionToken")
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// The Admin a request is signed in as.
@@ -98,7 +108,11 @@ pub async fn sign_in(
         }
         Err(err) => return ApiError::internal(err).into_response(),
     };
-    let cookie = admin::session_cookie(&token, state.session_lifetime, admin::is_secure(&headers));
+    let cookie = admin::session_cookie(
+        token.expose_secret(),
+        state.session_lifetime,
+        admin::is_secure(&headers),
+    );
     let mut response = (StatusCode::SEE_OTHER, [(header::LOCATION, "/")]).into_response();
     response.headers_mut().insert(header::SET_COOKIE, cookie);
     response
@@ -195,7 +209,10 @@ pub async fn post_session(
         .into_response();
     };
     match admin::open_session(&state.storage, admin_id, state.session_lifetime).await {
-        Ok(Some(token)) => Json(SessionToken { token }).into_response(),
+        Ok(Some(token)) => Json(SessionToken {
+            token: token.expose_secret().to_string(),
+        })
+        .into_response(),
         Ok(None) => ApiError::new(
             StatusCode::UNAUTHORIZED,
             "invalid_credentials",
@@ -289,7 +306,8 @@ fn time_text(acted_at: chrono::DateTime<chrono::Utc>) -> String {
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateAdminRequest {
     pub login: String,
-    pub password: String,
+    #[schema(value_type = String)]
+    pub password: SecretString,
 }
 
 /// One Admin in the JSON API's list.
@@ -426,7 +444,7 @@ pub async fn create_admin_form(
     Extension(session): Extension<AdminSession>,
     axum::Form(request): axum::Form<CreateAdminRequest>,
 ) -> Response {
-    if request.password.is_empty() {
+    if request.password.expose_secret().is_empty() {
         return render_admins(
             &state,
             &session,
@@ -435,7 +453,7 @@ pub async fn create_admin_form(
         )
         .await;
     }
-    let hash = match admin::hash_password(&request.password) {
+    let hash = match admin::hash_password(request.password.expose_secret()) {
         Ok(hash) => hash,
         Err(err) => return ApiError::internal(err).into_response(),
     };
@@ -822,11 +840,11 @@ pub async fn post_admin(
     Extension(session): Extension<AdminSession>,
     Json(request): Json<CreateAdminRequest>,
 ) -> Response {
-    if request.password.is_empty() {
+    if request.password.expose_secret().is_empty() {
         return ApiError::bad_request("invalid_password", "the initial password cannot be empty")
             .into_response();
     }
-    let hash = match admin::hash_password(&request.password) {
+    let hash = match admin::hash_password(request.password.expose_secret()) {
         Ok(hash) => hash,
         Err(err) => return ApiError::internal(err).into_response(),
     };
@@ -909,4 +927,19 @@ pub async fn get_audit(
             .collect(),
         next_cursor,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_token_debug_does_not_print_the_token() {
+        let token = SessionToken {
+            token: "the-session-token".to_string(),
+        };
+        let debug = format!("{token:?}");
+        assert!(!debug.contains("the-session-token"), "{debug}");
+        assert!(debug.contains("REDACTED"), "{debug}");
+    }
 }

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::StatusCode;
 use runway_storage::{Settings, Storage};
+use secrecy::ExposeSecret;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::migrate::Migrator;
@@ -95,7 +96,7 @@ pub async fn fresh_env() -> TestEnv {
         s3_region: "us-east-1".to_string(),
         s3_bucket: format!("runway-api-test-{run}-{process}-{id}"),
         s3_access_key_id: services.access_key.clone(),
-        s3_secret_access_key: services.secret_key.clone(),
+        s3_secret_access_key: services.secret_key.clone().into(),
     };
     let storage = Storage::connect(&settings)
         .await
@@ -156,7 +157,7 @@ pub fn command(test_env: &TestEnv) -> Command {
         )
         .env(
             "RUNWAY_S3_SECRET_ACCESS_KEY",
-            &test_env.settings.s3_secret_access_key,
+            test_env.settings.s3_secret_access_key.expose_secret(),
         )
         .env("RUST_LOG", "info");
     command

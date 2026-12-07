@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use axum::http::{Method, header};
 use runway_storage::Storage;
 use runway_storage::admin::CreateAdminError;
+use secrecy::{ExposeSecret, SecretString};
 use tokio::net::TcpListener;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing_subscriber::EnvFilter;
@@ -199,18 +200,22 @@ async fn create_admin() -> Result<()> {
         bail!("usage: runway-api create-admin <login>");
     };
 
-    let mut password = String::new();
-    std::io::Read::read_to_string(&mut std::io::stdin(), &mut password)
+    let mut input = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)
         .context("reading the password from stdin")?;
-    let password = password.trim_end_matches(['\r', '\n']);
-    if password.is_empty() {
+    // The String is moved into the secret, so no copy of the password is left
+    // behind for the runtime to hand out.
+    let length = input.trim_end_matches(['\r', '\n']).len();
+    input.truncate(length);
+    let password = SecretString::from(input);
+    if password.expose_secret().is_empty() {
         bail!("the password read from stdin is empty");
     }
 
     let settings = Settings::from_env()?;
     let storage = Storage::connect(&settings.storage).await?;
     storage.migrate().await?;
-    let hash = admin::hash_password(password)?;
+    let hash = admin::hash_password(password.expose_secret())?;
     let id = storage
         .create_admin(&login, &hash)
         .await

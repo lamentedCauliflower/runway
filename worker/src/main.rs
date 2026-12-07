@@ -276,7 +276,7 @@ fn settings() -> Result<Settings> {
         s3_region: or_default("RUNWAY_S3_REGION", "us-east-1"),
         s3_bucket: or_default("RUNWAY_S3_BUCKET", "runway"),
         s3_access_key_id: required("RUNWAY_S3_ACCESS_KEY_ID")?,
-        s3_secret_access_key: required("RUNWAY_S3_SECRET_ACCESS_KEY")?,
+        s3_secret_access_key: required("RUNWAY_S3_SECRET_ACCESS_KEY")?.into(),
     })
 }
 

@@ -9,6 +9,7 @@ use aws_sdk_s3::Client as S3;
 use aws_sdk_s3::config::{Credentials, Region};
 use aws_sdk_s3::primitives::ByteStream;
 use chrono::{DateTime, Utc};
+use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use sqlx::postgres::{PgPool, PgPoolOptions};
@@ -29,7 +30,21 @@ pub struct Settings {
     pub s3_region: String,
     pub s3_bucket: String,
     pub s3_access_key_id: String,
-    pub s3_secret_access_key: String,
+    pub s3_secret_access_key: SecretString,
+}
+
+// The database URL may hold a password, so it is a secret here too.
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Settings")
+            .field("database_url", &"[REDACTED]")
+            .field("s3_endpoint", &self.s3_endpoint)
+            .field("s3_region", &self.s3_region)
+            .field("s3_bucket", &self.s3_bucket)
+            .field("s3_access_key_id", &self.s3_access_key_id)
+            .field("s3_secret_access_key", &self.s3_secret_access_key)
+            .finish()
+    }
 }
 
 /// The four terms a Season may add to its year, or the year alone.
@@ -365,7 +380,7 @@ impl Storage {
             .context("connecting to Postgres")?;
         let credentials = Credentials::new(
             &settings.s3_access_key_id,
-            &settings.s3_secret_access_key,
+            settings.s3_secret_access_key.expose_secret(),
             None,
             None,
             "runway",
@@ -2032,4 +2047,28 @@ fn object_key(sha256: &[u8]) -> String {
         write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
     }
     format!("objects/{}/{hex}", &hex[..2])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> Settings {
+        Settings {
+            database_url: "postgres://runway:the-db-password@localhost/runway".to_string(),
+            s3_endpoint: "http://127.0.0.1:9000".to_string(),
+            s3_region: "us-east-1".to_string(),
+            s3_bucket: "runway".to_string(),
+            s3_access_key_id: "access-key".to_string(),
+            s3_secret_access_key: "the-s3-secret".into(),
+        }
+    }
+
+    #[test]
+    fn settings_debug_does_not_print_secrets() {
+        let debug = format!("{:?}", settings());
+        assert!(!debug.contains("the-s3-secret"), "{debug}");
+        assert!(!debug.contains("the-db-password"), "{debug}");
+        assert!(debug.contains("REDACTED"), "{debug}");
+    }
 }

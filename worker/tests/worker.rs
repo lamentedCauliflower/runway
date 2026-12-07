@@ -15,6 +15,7 @@ use runway_storage::{
     Category, City, Gender, Image, ImageCollectionKind, Rendition, RenditionKind, Season,
     SeasonTerm, Settings, Storage,
 };
+use secrecy::ExposeSecret;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::migrate::Migrator;
@@ -570,7 +571,7 @@ async fn fresh_env() -> TestEnv {
             s3_region: "us-east-1".to_string(),
             s3_bucket: format!("runway-test-{run}-{process}-{id}"),
             s3_access_key_id: services.access_key.clone(),
-            s3_secret_access_key: services.secret_key.clone(),
+            s3_secret_access_key: services.secret_key.clone().into(),
         },
     }
 }
@@ -630,7 +631,7 @@ fn worker_command_with_options(
         .env("RUNWAY_S3_ACCESS_KEY_ID", &settings.s3_access_key_id)
         .env(
             "RUNWAY_S3_SECRET_ACCESS_KEY",
-            &settings.s3_secret_access_key,
+            settings.s3_secret_access_key.expose_secret(),
         )
         .env("RUNWAY_FIRSTVIEW_BASE_URL", fake.base_url())
         // The suite asserts request orders, so a crawl is sequential unless a
@@ -837,7 +838,7 @@ fn assert_every_line_is_json(logs: &[String]) {
 fn s3_client(settings: &Settings) -> S3 {
     let credentials = Credentials::new(
         &settings.s3_access_key_id,
-        &settings.s3_secret_access_key,
+        settings.s3_secret_access_key.expose_secret(),
         None,
         None,
         "runway-test",
@@ -1151,7 +1152,7 @@ fn settings_without_postgres() -> Settings {
         s3_region: "us-east-1".to_string(),
         s3_bucket: "runway".to_string(),
         s3_access_key_id: "runway".to_string(),
-        s3_secret_access_key: "runway-secret".to_string(),
+        s3_secret_access_key: "runway-secret".into(),
     }
 }
 

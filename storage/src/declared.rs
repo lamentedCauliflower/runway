@@ -7,16 +7,18 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail};
+use secrecy::{ExposeSecret, SecretString};
 use sqlx::{Postgres, Transaction};
 
 use crate::Storage;
 use crate::admin::{hash_password, verify_password};
 
 /// An Admin the host's configuration declares, with the password its
-/// credential holds. It deliberately has no `Debug`: the password is a secret.
+/// credential holds.
+#[derive(Debug)]
 pub struct DeclaredAdmin {
     pub login: String,
-    pub password: String,
+    pub password: SecretString,
 }
 
 /// A Client the host's configuration declares, with the API keys it declares.
@@ -316,7 +318,7 @@ async fn declare_key(
 
 async fn insert_admin(tx: &mut Transaction<'_, Postgres>, declared: &DeclaredAdmin) -> Result<i64> {
     let password = declared.password.clone();
-    let hash = tokio::task::spawn_blocking(move || hash_password(&password))
+    let hash = tokio::task::spawn_blocking(move || hash_password(password.expose_secret()))
         .await
         .context("hashing a Declared Admin's password")??;
     sqlx::query_scalar!(
@@ -345,10 +347,10 @@ async fn declare_admin(tx: &mut Transaction<'_, Postgres>, id: i64) -> Result<()
 async fn replace_password(
     tx: &mut Transaction<'_, Postgres>,
     id: i64,
-    password: &str,
+    password: &SecretString,
 ) -> Result<()> {
-    let password = password.to_string();
-    let hash = tokio::task::spawn_blocking(move || hash_password(&password))
+    let password = password.clone();
+    let hash = tokio::task::spawn_blocking(move || hash_password(password.expose_secret()))
         .await
         .context("hashing a Declared Admin's password")??;
     // 0025 ends this Admin's sessions in the same transaction.
@@ -363,10 +365,28 @@ async fn replace_password(
     Ok(())
 }
 
-async fn verifies(password_hash: &str, password: &str) -> Result<bool> {
+async fn verifies(password_hash: &str, password: &SecretString) -> Result<bool> {
     let password_hash = password_hash.to_string();
-    let password = password.to_string();
-    tokio::task::spawn_blocking(move || verify_password(Some(&password_hash), &password))
-        .await
-        .context("verifying a Declared Admin's password")
+    let password = password.clone();
+    tokio::task::spawn_blocking(move || {
+        verify_password(Some(&password_hash), password.expose_secret())
+    })
+    .await
+    .context("verifying a Declared Admin's password")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declared_admin_debug_does_not_print_the_password() {
+        let admin = DeclaredAdmin {
+            login: "alice".to_string(),
+            password: "the-admin-password".into(),
+        };
+        let debug = format!("{admin:?}");
+        assert!(!debug.contains("the-admin-password"), "{debug}");
+        assert!(debug.contains("REDACTED"), "{debug}");
+    }
 }
