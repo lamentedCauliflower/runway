@@ -1231,7 +1231,7 @@ impl Storage {
             .pool
             .begin()
             .await
-            .map_err(Error::database("reading Merge Candidates"))?;
+            .map_err(Error::database("beginning the Merge Candidates read"))?;
         sqlx::query("SELECT set_config('pg_trgm.similarity_threshold', $1::text, true)")
             .bind(threshold.to_string())
             .execute(&mut *tx)
@@ -1286,7 +1286,7 @@ impl Storage {
         .map_err(Error::database("reading Merge Candidates"))?;
         tx.commit()
             .await
-            .map_err(Error::database("reading Merge Candidates"))?;
+            .map_err(Error::database("committing the Merge Candidates read"))?;
 
         let has_more = rows.len() as i64 > limit;
         if has_more {
@@ -2371,7 +2371,7 @@ pub enum HideRecordError {
     Database(#[source] sqlx::Error),
     /// The record's Hide state could not be read.
     #[error(transparent)]
-    Lookup(#[from] Error),
+    Lookup(Error),
 }
 
 impl Storage {
@@ -3626,6 +3626,13 @@ mod tests {
                 operation: "committing the Storage Budget".to_string(),
                 source: sqlx::Error::RowNotFound,
             }),
+            Box::new(RejectMergeCandidateError::Database(
+                sqlx::Error::RowNotFound,
+            )),
+            Box::new(DesignerMergeError::Database(sqlx::Error::RowNotFound)),
+            Box::new(CollectionMergeError::Database(sqlx::Error::RowNotFound)),
+            Box::new(HideRecordError::Database(sqlx::Error::RowNotFound)),
+            Box::new(HideRecordError::Lookup(operation())),
             Box::new(operation()),
         ];
         for error in errors {

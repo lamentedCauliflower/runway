@@ -377,17 +377,15 @@ fn see_other(path: &str) -> Response {
 
 /// The status, code and message a failed Hide or Unhide answers with.
 fn hide_failure(error: HideRecordError) -> (StatusCode, &'static str, String) {
-    match &error {
-        HideRecordError::NotFound => (StatusCode::NOT_FOUND, "not_found", error.to_string()),
-        HideRecordError::MergedInto { .. } => {
-            (StatusCode::CONFLICT, "hidden_not_merged", error.to_string())
-        }
-        HideRecordError::InvalidReason => {
-            (StatusCode::BAD_REQUEST, "invalid_reason", error.to_string())
-        }
+    let message = error.to_string();
+    match error {
+        HideRecordError::NotFound => (StatusCode::NOT_FOUND, "not_found", message),
+        HideRecordError::MergedInto { .. } => (StatusCode::CONFLICT, "hidden_not_merged", message),
+        HideRecordError::InvalidReason => (StatusCode::BAD_REQUEST, "invalid_reason", message),
         other @ (HideRecordError::Database(_) | HideRecordError::Lookup(_)) => {
+            // Through anyhow so the log keeps the failed step and its cause.
             tracing::error!(
-                error = format!("{other:#}"),
+                error = format!("{:#}", anyhow::Error::from(other)),
                 "changing a record's Hidden state failed"
             );
             (
@@ -768,7 +766,7 @@ fn designer_merge_api_error(error: DesignerMergeError) -> ApiError {
         DesignerMergeError::Database(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
     };
     match error {
-        DesignerMergeError::Database(error) => ApiError::internal(error.into()),
+        error @ DesignerMergeError::Database(_) => ApiError::internal(error.into()),
         _ => ApiError::new(status, code, message),
     }
 }
@@ -1026,7 +1024,7 @@ fn reject_merge_candidate_api_error(error: RejectMergeCandidateError) -> ApiErro
         RejectMergeCandidateError::SameDesigner => {
             ApiError::new(StatusCode::CONFLICT, "invalid_pair", message)
         }
-        RejectMergeCandidateError::Database(error) => ApiError::internal(error.into()),
+        error @ RejectMergeCandidateError::Database(_) => ApiError::internal(error.into()),
     }
 }
 
@@ -1294,7 +1292,7 @@ fn collection_merge_api_error(error: CollectionMergeError) -> ApiError {
         CollectionMergeError::Database(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
     };
     match error {
-        CollectionMergeError::Database(error) => ApiError::internal(error.into()),
+        error @ CollectionMergeError::Database(_) => ApiError::internal(error.into()),
         _ => ApiError::new(status, code, message),
     }
 }
