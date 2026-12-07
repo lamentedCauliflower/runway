@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO admin_action_designer (action_id, designer_id, role)\n             VALUES ($1, $2, 'survivor'), ($1, $3, 'merged')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2ae1684d9b8f3bb27f6af6bf00feb2ef23ce0552c6a9ed53d9c29f8a8708e428"
+}

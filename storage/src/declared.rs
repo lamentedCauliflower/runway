@@ -172,8 +172,7 @@ async fn reconcile_admins(
     // The map now holds every Admin the file did not declare.
     for (login, current) in existing {
         if current.declared {
-            sqlx::query("DELETE FROM admin_declared WHERE admin_id = $1")
-                .bind(current.id)
+            sqlx::query!("DELETE FROM admin_declared WHERE admin_id = $1", current.id)
                 .execute(&mut **tx)
                 .await
                 .map_err(Error::database(format!("undeclaring the Admin {login:?}")))?;
@@ -238,24 +237,26 @@ async fn reconcile_clients(
 
     // Keys first: 0027's foreign key refuses to undeclare a Client that still
     // has a Declared key.
-    let undeclared =
-        sqlx::query("DELETE FROM api_key_declared WHERE api_key_id <> ALL($1::bigint[])")
-            .bind(declared_keys.as_slice())
-            .execute(&mut **tx)
-            .await
-            .map_err(Error::database(
-                "undeclaring the API keys that left the file",
-            ))?;
+    let undeclared = sqlx::query!(
+        "DELETE FROM api_key_declared WHERE api_key_id <> ALL($1::bigint[])",
+        declared_keys.as_slice()
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(Error::database(
+        "undeclaring the API keys that left the file",
+    ))?;
     changes.keys_undeclared += undeclared.rows_affected() as usize;
 
-    let undeclared =
-        sqlx::query("DELETE FROM client_declared WHERE client_id <> ALL($1::bigint[])")
-            .bind(declared_clients.as_slice())
-            .execute(&mut **tx)
-            .await
-            .map_err(Error::database(
-                "undeclaring the Clients that left the file",
-            ))?;
+    let undeclared = sqlx::query!(
+        "DELETE FROM client_declared WHERE client_id <> ALL($1::bigint[])",
+        declared_clients.as_slice()
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(Error::database(
+        "undeclaring the Clients that left the file",
+    ))?;
     changes.clients_undeclared += undeclared.rows_affected() as usize;
     Ok(())
 }

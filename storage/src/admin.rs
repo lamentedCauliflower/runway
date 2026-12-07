@@ -1028,21 +1028,21 @@ impl Storage {
             .await
             .map_err(|error| designer_merge_error(error, survivor, merged))?;
 
-        let merged_parent: Option<Option<i64>> =
-            sqlx::query_scalar("SELECT merged_into_id FROM designer WHERE id = $1")
-                .bind(merged)
+        let merged_parent =
+            sqlx::query_scalar!("SELECT merged_into_id FROM designer WHERE id = $1", merged)
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(|error| designer_merge_error(error, survivor, merged))?;
         let Some(merged_parent) = merged_parent else {
             return Err(DesignerMergeError::NotFound(merged));
         };
-        let survivor_parent: Option<Option<i64>> =
-            sqlx::query_scalar("SELECT merged_into_id FROM designer WHERE id = $1")
-                .bind(survivor)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|error| designer_merge_error(error, survivor, merged))?;
+        let survivor_parent = sqlx::query_scalar!(
+            "SELECT merged_into_id FROM designer WHERE id = $1",
+            survivor
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| designer_merge_error(error, survivor, merged))?;
         if survivor_parent.is_none() {
             return Err(DesignerMergeError::NotFound(survivor));
         }
@@ -1054,18 +1054,19 @@ impl Storage {
             return Err(DesignerMergeError::AlreadyMerged(merged));
         }
 
-        let visible: bool =
-            sqlx::query_scalar("SELECT designer_visible($1) AND designer_visible($2)")
-                .bind(survivor)
-                .bind(merged)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|error| designer_merge_error(error, survivor, merged))?;
-        if !visible {
+        let visible = sqlx::query_scalar!(
+            "SELECT designer_visible($1) AND designer_visible($2)",
+            survivor,
+            merged
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| designer_merge_error(error, survivor, merged))?;
+        if visible != Some(true) {
             return Err(DesignerMergeError::Hidden);
         }
 
-        let cycle: bool = sqlx::query_scalar(
+        let cycle = sqlx::query_scalar!(
             r#"
             WITH RECURSIVE chain (id, merged_into_id) AS (
                 SELECT d.id, d.merged_into_id
@@ -1078,13 +1079,13 @@ impl Storage {
             )
             SELECT EXISTS (SELECT 1 FROM chain WHERE id = $2)
             "#,
+            survivor,
+            merged
         )
-        .bind(survivor)
-        .bind(merged)
         .fetch_one(&mut *tx)
         .await
         .map_err(|error| designer_merge_error(error, survivor, merged))?;
-        if cycle {
+        if cycle == Some(true) {
             return Err(DesignerMergeError::Cycle { survivor, merged });
         }
 
@@ -1094,7 +1095,7 @@ impl Storage {
         // when both sides have one. Read the sides before the loser points at
         // the survivor, or the loser's side would grow to include the
         // survivor.
-        let cascades = sqlx::query(
+        let cascades = sqlx::query!(
             r#"
             WITH RECURSIVE
                 loser_designers (id) AS (
@@ -1138,74 +1139,78 @@ impl Storage {
              WHERE s.rank = 1
              ORDER BY l.id
             "#,
+            survivor,
+            merged
         )
-        .bind(survivor)
-        .bind(merged)
         .fetch_all(&mut *tx)
         .await
         .map_err(|error| designer_merge_error(error, survivor, merged))?;
 
-        sqlx::query("UPDATE designer SET merged_into_id = $1 WHERE id = $2")
-            .bind(survivor)
-            .bind(merged)
-            .execute(&mut *tx)
-            .await
-            .map_err(|error| designer_merge_error(error, survivor, merged))?;
+        sqlx::query!(
+            "UPDATE designer SET merged_into_id = $1 WHERE id = $2",
+            survivor,
+            merged
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| designer_merge_error(error, survivor, merged))?;
 
-        let designers_action: i64 = sqlx::query_scalar(
+        // The action kind is a Postgres enum that the two callers pass as a
+        // string, and the macro has no mapping for the enum type; `as _` binds
+        // it as text, which is what the runtime query did.
+        let designers_action = sqlx::query_scalar!(
             "INSERT INTO admin_action (admin_id, kind)
              VALUES ($1, $2::admin_action_kind)
              RETURNING id",
+            actor_id,
+            kind as _
         )
-        .bind(actor_id)
-        .bind(kind)
         .fetch_one(&mut *tx)
         .await
         .map_err(|error| designer_merge_error(error, survivor, merged))?;
-        sqlx::query(
+        sqlx::query!(
             "INSERT INTO admin_action_designer (action_id, designer_id, role)
              VALUES ($1, $2, 'survivor'), ($1, $3, 'merged')",
+            designers_action,
+            survivor,
+            merged
         )
-        .bind(designers_action)
-        .bind(survivor)
-        .bind(merged)
         .execute(&mut *tx)
         .await
         .map_err(|error| designer_merge_error(error, survivor, merged))?;
 
         for cascade in cascades {
-            use sqlx::Row;
-            let merged_collection: i64 = cascade.get("merged_id");
-            let survivor_collection: i64 = cascade.get("survivor_id");
-            let updated: Option<i64> = sqlx::query_scalar(
+            let merged_collection = cascade.merged_id;
+            let survivor_collection = cascade.survivor_id;
+            let updated = sqlx::query_scalar!(
                 "UPDATE collection SET merged_into_id = $1
                   WHERE id = $2 AND merged_into_id IS NULL
                  RETURNING id",
+                survivor_collection,
+                merged_collection
             )
-            .bind(survivor_collection)
-            .bind(merged_collection)
             .fetch_optional(&mut *tx)
             .await
             .map_err(|error| designer_merge_error(error, survivor, merged))?;
             if updated.is_none() {
                 continue;
             }
-            let action: i64 = sqlx::query_scalar(
+            let action = sqlx::query_scalar!(
                 "INSERT INTO admin_action (admin_id, kind)
                  VALUES ($1, 'collections_merged')
                  RETURNING id",
+                actor_id
             )
-            .bind(actor_id)
             .fetch_one(&mut *tx)
             .await
             .map_err(|error| designer_merge_error(error, survivor, merged))?;
-            sqlx::query(
+            sqlx::query!(
                 "INSERT INTO admin_action_collection (action_id, collection_id, role)
                  VALUES ($1, $2, 'survivor'), ($1, $3, 'merged')",
+                action,
+                survivor_collection,
+                merged_collection
             )
-            .bind(action)
-            .bind(survivor_collection)
-            .bind(merged_collection)
             .execute(&mut *tx)
             .await
             .map_err(|error| designer_merge_error(error, survivor, merged))?;
@@ -1230,11 +1235,13 @@ impl Storage {
             .begin()
             .await
             .map_err(Error::database("beginning the Merge Candidates read"))?;
-        sqlx::query("SELECT set_config('pg_trgm.similarity_threshold', $1::text, true)")
-            .bind(threshold.to_string())
-            .execute(&mut *tx)
-            .await
-            .map_err(Error::database("setting the Merge Candidate threshold"))?;
+        let _ = sqlx::query_scalar!(
+            "SELECT set_config('pg_trgm.similarity_threshold', $1::text, true)",
+            threshold.to_string()
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(Error::database("setting the Merge Candidate threshold"))?;
         let mut rows = sqlx::query!(
             r#"
             WITH candidates AS (
@@ -1414,27 +1421,29 @@ impl Storage {
             .begin()
             .await
             .map_err(RejectMergeCandidateError::Database)?;
-        let found: Vec<i64> = sqlx::query_scalar("SELECT id FROM designer WHERE id = ANY($1)")
-            .bind(vec![designer, other])
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(RejectMergeCandidateError::Database)?;
+        let found = sqlx::query_scalar!(
+            "SELECT id FROM designer WHERE id = ANY($1)",
+            &[designer, other]
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(RejectMergeCandidateError::Database)?;
         for id in [designer, other] {
             if !found.contains(&id) {
                 return Err(RejectMergeCandidateError::NotFound(id));
             }
         }
         let (lower, higher) = (designer.min(other), designer.max(other));
-        let inserted: Option<i64> = sqlx::query_scalar(
+        let inserted = sqlx::query_scalar!(
             "INSERT INTO merge_candidate_rejection
                     (designer_id, other_designer_id, rejected_by)
              VALUES ($1, $2, $3)
              ON CONFLICT (designer_id, other_designer_id) DO NOTHING
              RETURNING designer_id",
+            lower,
+            higher,
+            actor_id
         )
-        .bind(lower)
-        .bind(higher)
-        .bind(actor_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(RejectMergeCandidateError::Database)?;
@@ -1444,22 +1453,22 @@ impl Storage {
                 .map_err(RejectMergeCandidateError::Database)?;
             return Ok(());
         }
-        let action: i64 = sqlx::query_scalar(
+        let action = sqlx::query_scalar!(
             "INSERT INTO admin_action (admin_id, kind)
              VALUES ($1, 'merge_candidate_rejected')
              RETURNING id",
+            actor_id
         )
-        .bind(actor_id)
         .fetch_one(&mut *tx)
         .await
         .map_err(RejectMergeCandidateError::Database)?;
-        sqlx::query(
+        sqlx::query!(
             "INSERT INTO admin_action_designer (action_id, designer_id, role)
              VALUES ($1, $2, 'subject'), ($1, $3, 'subject')",
+            action,
+            lower,
+            higher
         )
-        .bind(action)
-        .bind(lower)
-        .bind(higher)
         .execute(&mut *tx)
         .await
         .map_err(RejectMergeCandidateError::Database)?;
@@ -1484,21 +1493,23 @@ impl Storage {
             .await
             .map_err(|error| collection_merge_error(error, survivor, merged))?;
 
-        let merged_parent: Option<Option<i64>> =
-            sqlx::query_scalar("SELECT merged_into_id FROM collection WHERE id = $1")
-                .bind(merged)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|error| collection_merge_error(error, survivor, merged))?;
+        let merged_parent = sqlx::query_scalar!(
+            "SELECT merged_into_id FROM collection WHERE id = $1",
+            merged
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| collection_merge_error(error, survivor, merged))?;
         let Some(merged_parent) = merged_parent else {
             return Err(CollectionMergeError::NotFound(merged));
         };
-        let survivor_parent: Option<Option<i64>> =
-            sqlx::query_scalar("SELECT merged_into_id FROM collection WHERE id = $1")
-                .bind(survivor)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|error| collection_merge_error(error, survivor, merged))?;
+        let survivor_parent = sqlx::query_scalar!(
+            "SELECT merged_into_id FROM collection WHERE id = $1",
+            survivor
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| collection_merge_error(error, survivor, merged))?;
         if survivor_parent.is_none() {
             return Err(CollectionMergeError::NotFound(survivor));
         }
@@ -1510,18 +1521,19 @@ impl Storage {
             return Err(CollectionMergeError::AlreadyMerged(merged));
         }
 
-        let visible: bool =
-            sqlx::query_scalar("SELECT collection_visible($1) AND collection_visible($2)")
-                .bind(survivor)
-                .bind(merged)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|error| collection_merge_error(error, survivor, merged))?;
-        if !visible {
+        let visible = sqlx::query_scalar!(
+            "SELECT collection_visible($1) AND collection_visible($2)",
+            survivor,
+            merged
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| collection_merge_error(error, survivor, merged))?;
+        if visible != Some(true) {
             return Err(CollectionMergeError::Hidden);
         }
 
-        let cycle: bool = sqlx::query_scalar(
+        let cycle = sqlx::query_scalar!(
             r#"
             WITH RECURSIVE chain (id, merged_into_id) AS (
                 SELECT c.id, c.merged_into_id
@@ -1534,17 +1546,17 @@ impl Storage {
             )
             SELECT EXISTS (SELECT 1 FROM chain WHERE id = $2)
             "#,
+            survivor,
+            merged
         )
-        .bind(survivor)
-        .bind(merged)
         .fetch_one(&mut *tx)
         .await
         .map_err(|error| collection_merge_error(error, survivor, merged))?;
-        if cycle {
+        if cycle == Some(true) {
             return Err(CollectionMergeError::Cycle { survivor, merged });
         }
 
-        let row = sqlx::query(
+        let row = sqlx::query!(
             r#"
             WITH RECURSIVE
                 survivor_chain (id, merged_into_id) AS (
@@ -1575,31 +1587,30 @@ impl Storage {
               FROM collection s, collection m
              WHERE s.id = $1 AND m.id = $2
             "#,
+            survivor,
+            merged
         )
-        .bind(survivor)
-        .bind(merged)
         .fetch_one(&mut *tx)
         .await
         .map_err(|error| collection_merge_error(error, survivor, merged))?;
-        use sqlx::Row;
         for (field, same) in [
-            ("Season", row.get::<bool, _>("same_season")),
-            ("Category", row.get::<bool, _>("same_category")),
-            ("Gender", row.get::<bool, _>("same_gender")),
-            ("the Designer", row.get::<bool, _>("same_designer")),
+            ("Season", row.same_season.unwrap_or(false)),
+            ("Category", row.same_category.unwrap_or(false)),
+            ("Gender", row.same_gender.unwrap_or(false)),
+            ("the Designer", row.same_designer.unwrap_or(false)),
         ] {
             if !same {
                 return Err(CollectionMergeError::Mismatch(field));
             }
         }
 
-        let updated: Option<i64> = sqlx::query_scalar(
+        let updated = sqlx::query_scalar!(
             "UPDATE collection SET merged_into_id = $1
               WHERE id = $2 AND merged_into_id IS NULL
              RETURNING id",
+            survivor,
+            merged
         )
-        .bind(survivor)
-        .bind(merged)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|error| collection_merge_error(error, survivor, merged))?;
@@ -1607,21 +1618,21 @@ impl Storage {
             return Err(CollectionMergeError::AlreadyMerged(merged));
         }
 
-        let action: i64 = sqlx::query_scalar(
+        let action = sqlx::query_scalar!(
             "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'collections_merged')
              RETURNING id",
+            actor_id
         )
-        .bind(actor_id)
         .fetch_one(&mut *tx)
         .await
         .map_err(|error| collection_merge_error(error, survivor, merged))?;
-        sqlx::query(
+        sqlx::query!(
             "INSERT INTO admin_action_collection (action_id, collection_id, role)
              VALUES ($1, $2, 'survivor'), ($1, $3, 'merged')",
+            action,
+            survivor,
+            merged
         )
-        .bind(action)
-        .bind(survivor)
-        .bind(merged)
         .execute(&mut *tx)
         .await
         .map_err(|error| collection_merge_error(error, survivor, merged))?;
@@ -2474,11 +2485,11 @@ impl Storage {
                 .map_err(HideRecordError::Database)?;
         }
 
-        let action: i64 = sqlx::query_scalar(
+        let action = sqlx::query_scalar!(
             "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'record_hidden')
              RETURNING id",
+            actor_id
         )
-        .bind(actor_id)
         .fetch_one(&mut *tx)
         .await
         .map_err(HideRecordError::Database)?;
@@ -2503,12 +2514,14 @@ impl Storage {
             .await
             .map_err(HideRecordError::Database)?;
         if let Some(reason) = reason {
-            sqlx::query("INSERT INTO admin_action_hide_reason (action_id, reason) VALUES ($1, $2)")
-                .bind(action)
-                .bind(reason)
-                .execute(&mut *tx)
-                .await
-                .map_err(HideRecordError::Database)?;
+            sqlx::query!(
+                "INSERT INTO admin_action_hide_reason (action_id, reason) VALUES ($1, $2)",
+                action,
+                reason
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(HideRecordError::Database)?;
         }
 
         tx.commit().await.map_err(HideRecordError::Database)?;
@@ -2559,11 +2572,11 @@ impl Storage {
                 .map_err(HideRecordError::Lookup);
         }
 
-        let action: i64 = sqlx::query_scalar(
+        let action = sqlx::query_scalar!(
             "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'record_unhidden')
              RETURNING id",
+            actor_id
         )
-        .bind(actor_id)
         .fetch_one(&mut *tx)
         .await
         .map_err(HideRecordError::Database)?;

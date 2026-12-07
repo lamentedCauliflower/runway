@@ -37,12 +37,11 @@ pub(crate) async fn run(pool: &PgPool) -> Result<(), Error> {
         .map_err(Error::database("taking a connection for the migrations"))?;
     let lock_id = lock_id(&mut conn).await?;
     loop {
-        let taken: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-            .bind(lock_id)
+        let taken = sqlx::query_scalar!("SELECT pg_try_advisory_lock($1)", lock_id)
             .fetch_one(&mut *conn)
             .await
             .map_err(Error::database("taking the migration lock"))?;
-        if taken {
+        if taken.unwrap_or(false) {
             break;
         }
         tokio::time::sleep(POLL).await;
@@ -52,9 +51,8 @@ pub(crate) async fn run(pool: &PgPool) -> Result<(), Error> {
     // A session lock would stay on this connection in the pool, blocking every
     // later migration in this process and every other, so release it on both
     // paths.
-    sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(lock_id)
-        .execute(&mut *conn)
+    let _ = sqlx::query_scalar!("SELECT pg_advisory_unlock($1)", lock_id)
+        .fetch_one(&mut *conn)
         .await
         .map_err(Error::database("releasing the migration lock"))?;
     migrated
@@ -76,13 +74,12 @@ async fn under_lock(conn: &mut PgConnection) -> Result<(), Error> {
 /// the pending migrations create, so that they can run again. An index of an
 /// applied migration is never dropped: its migration will not build it again.
 async fn drop_invalid_indexes(conn: &mut PgConnection) -> Result<(), Error> {
-    let table_exists: bool =
-        sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(Error::database("looking for the migrations table"))?;
-    let applied: Vec<i64> = if table_exists {
-        sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success")
+    let table_exists = sqlx::query_scalar!("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(Error::database("looking for the migrations table"))?;
+    let applied: Vec<i64> = if table_exists.unwrap_or(false) {
+        sqlx::query_scalar!("SELECT version FROM _sqlx_migrations WHERE success")
             .fetch_all(&mut *conn)
             .await
             .map_err(Error::database("reading the applied migrations"))?
@@ -99,7 +96,7 @@ async fn drop_invalid_indexes(conn: &mut PgConnection) -> Result<(), Error> {
         return Ok(());
     }
 
-    let drops: Vec<String> = sqlx::query_scalar(
+    let drops = sqlx::query_scalar!(
         "SELECT format('DROP INDEX CONCURRENTLY %I', c.relname)
            FROM pg_index i
            JOIN pg_class c ON c.oid = i.indexrelid
@@ -107,14 +104,14 @@ async fn drop_invalid_indexes(conn: &mut PgConnection) -> Result<(), Error> {
           WHERE NOT i.indisvalid
             AND n.nspname = current_schema()
             AND c.relname = ANY($1)",
+        &names
     )
-    .bind(&names)
     .fetch_all(&mut *conn)
     .await
     .map_err(Error::database(
         "looking for the INVALID indexes the pending migrations build",
     ))?;
-    for drop in drops {
+    for drop in drops.into_iter().flatten() {
         sqlx::query(AssertSqlSafe(drop))
             .execute(&mut *conn)
             .await
@@ -147,12 +144,13 @@ fn concurrent_index_names(migration: &Migration) -> Vec<String> {
 /// sqlx's lock id for this database, so that its blocking lock and this
 /// polling lock are the same lock.
 async fn lock_id(conn: &mut PgConnection) -> Result<i64, Error> {
-    let database: String = sqlx::query_scalar("SELECT current_database()")
+    let database = sqlx::query_scalar!("SELECT current_database()")
         .fetch_one(&mut *conn)
         .await
         .map_err(Error::database(
             "reading the database name for the migration lock",
         ))?;
+    let database = database.expect("current_database() is never NULL");
     Ok(LOCK_FACTOR * i64::from(crc32_iso_hdlc(database.as_bytes())))
 }
 

@@ -1167,7 +1167,7 @@ impl Storage {
         }
 
         // A reordered show moves positions past each other before it settles.
-        sqlx::query("SET CONSTRAINTS image_listed_position_excl DEFERRED")
+        sqlx::query!("SET CONSTRAINTS image_listed_position_excl DEFERRED")
             .execute(&mut *tx)
             .await
             .map_err(Error::database("deferring the Image position constraint"))?;

@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO merge_candidate_rejection\n                    (designer_id, other_designer_id, rejected_by)\n             VALUES ($1, $2, $3)\n             ON CONFLICT (designer_id, other_designer_id) DO NOTHING\n             RETURNING designer_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "designer_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "merge_candidate_rejection",
+            "name": "designer_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d2704ff88bdcb3188e4ae5eee8221c7a5f179a7cb9754ba1ca7dcb929e65c2a2"
+}

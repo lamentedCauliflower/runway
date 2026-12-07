@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH RECURSIVE chain (id, merged_into_id) AS (\n                SELECT c.id, c.merged_into_id\n                  FROM collection c\n                 WHERE c.id = $1\n                UNION\n                SELECT c.id, c.merged_into_id\n                  FROM collection c\n                  JOIN chain ON c.id = chain.merged_into_id\n            )\n            SELECT EXISTS (SELECT 1 FROM chain WHERE id = $2)\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "5846ae515b7aa4fb1d355fce087da252906a156c0189ea53df7933f36d8821de"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SET CONSTRAINTS image_listed_position_excl DEFERRED",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "37a3f6357371e9a206ecd429da20f12f0ab2795798135fc912b21638cf4fb47f"
+}
