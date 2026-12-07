@@ -634,7 +634,9 @@ impl Storage {
             .begin()
             .await
             .context("starting the failed Fetches' retry")?;
-        let enqueued = enqueue_failed_fetches(&mut tx, source_id).await?;
+        let enqueued = enqueue_failed_fetches(&mut tx, source_id)
+            .await
+            .context("enqueuing the failed Fetches again")?;
         tx.commit()
             .await
             .context("committing the failed Fetches' retry")?;
@@ -1299,7 +1301,9 @@ impl Storage {
             .begin()
             .await
             .context("starting the failed downloads' retry")?;
-        let enqueued = enqueue_failed_downloads(&mut tx, source_id).await?;
+        let enqueued = enqueue_failed_downloads(&mut tx, source_id)
+            .await
+            .context("enqueuing the failed Image downloads again")?;
         tx.commit()
             .await
             .context("committing the failed downloads' retry")?;
@@ -1917,7 +1921,7 @@ async fn upsert_image_collection(
 pub(crate) async fn enqueue_failed_listing_pages(
     conn: &mut PgConnection,
     source_id: i16,
-) -> Result<usize> {
+) -> Result<usize, sqlx::Error> {
     let enqueued = sqlx::query_scalar!(
         r#"
         INSERT INTO listing_page_work (source_id, url, order_key)
@@ -1934,15 +1938,14 @@ pub(crate) async fn enqueue_failed_listing_pages(
         source_id
     )
     .fetch_all(&mut *conn)
-    .await
-    .context("enqueuing the failed listing pages again")?;
+    .await?;
     Ok(enqueued.len())
 }
 
 pub(crate) async fn enqueue_failed_fetches(
     conn: &mut PgConnection,
     source_id: i16,
-) -> Result<usize> {
+) -> Result<usize, sqlx::Error> {
     let enqueued = sqlx::query_scalar!(
         r#"
         INSERT INTO image_collection_fetch_work
@@ -1967,15 +1970,14 @@ pub(crate) async fn enqueue_failed_fetches(
         source_id
     )
     .fetch_all(&mut *conn)
-    .await
-    .context("enqueuing the failed Fetches again")?;
+    .await?;
     Ok(enqueued.len())
 }
 
 pub(crate) async fn enqueue_failed_downloads(
     conn: &mut PgConnection,
     source_id: i16,
-) -> Result<usize> {
+) -> Result<usize, sqlx::Error> {
     let enqueued = sqlx::query_scalar!(
         r#"
         INSERT INTO image_download_work (source_id, image_ref, order_key)
@@ -1996,8 +1998,7 @@ pub(crate) async fn enqueue_failed_downloads(
         source_id
     )
     .fetch_all(&mut *conn)
-    .await
-    .context("enqueuing the failed Image downloads again")?;
+    .await?;
     Ok(enqueued.len())
 }
 

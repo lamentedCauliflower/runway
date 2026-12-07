@@ -65,33 +65,38 @@ pub struct AdminCredentials {
 }
 
 /// Why the CLI could not create an Admin, phrased for the Operator.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum CreateAdminError {
     /// The login does not match the `login_name` domain.
+    #[error(
+        "the login {0:?} is invalid: use one lower-case letter, then up to 62 of a-z, 0-9, '.', '_' or '-'"
+    )]
     InvalidLogin(String),
     /// Another Admin already holds the login.
+    #[error("the login {0:?} is already taken")]
     TakenLogin(String),
-    Other(anyhow::Error),
+    /// The database could not be written.
+    #[error("creating the Admin failed")]
+    Database(#[source] sqlx::Error),
 }
 
-impl std::fmt::Display for CreateAdminError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidLogin(login) => write!(
-                f,
-                "the login {login:?} is invalid: use one lower-case letter, then up to 62 of a-z, 0-9, '.', '_' or '-'"
-            ),
-            Self::TakenLogin(login) => write!(f, "the login {login:?} is already taken"),
-            Self::Other(_) => write!(f, "creating the Admin failed"),
-        }
-    }
+/// Why an Admin Console storage operation failed.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The database could not be read or written.
+    #[error("{operation}")]
+    Database {
+        operation: String,
+        #[source]
+        source: sqlx::Error,
+    },
 }
 
-impl std::error::Error for CreateAdminError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Other(error) => Some(error.as_ref()),
-            _ => None,
+impl Error {
+    fn database(operation: impl Into<String>) -> impl FnOnce(sqlx::Error) -> Self {
+        move |source| Self::Database {
+            operation: operation.into(),
+            source,
         }
     }
 }
@@ -166,15 +171,15 @@ impl Storage {
             sqlx::Error::Database(database) => match database.constraint() {
                 Some("admin_login_key") => CreateAdminError::TakenLogin(login.to_string()),
                 Some("login_name_format") => CreateAdminError::InvalidLogin(login.to_string()),
-                _ => CreateAdminError::Other(anyhow::Error::new(error)),
+                _ => CreateAdminError::Database(error),
             },
-            _ => CreateAdminError::Other(anyhow::Error::new(error)),
+            _ => CreateAdminError::Database(error),
         })
     }
 
     /// The Admin with this login, disabled or not, or `None` when no Admin has
     /// it. Sign-in verifies the password before it reads `enabled`.
-    pub async fn admin_credentials(&self, login: &str) -> Result<Option<AdminCredentials>> {
+    pub async fn admin_credentials(&self, login: &str) -> Result<Option<AdminCredentials>, Error> {
         sqlx::query!(
             r#"
             SELECT a.id AS "id!",
@@ -190,7 +195,7 @@ impl Storage {
         )
         .fetch_optional(&self.pool)
         .await
-        .with_context(|| format!("reading the Admin {login:?}"))
+        .map_err(Error::database(format!("reading the Admin {login:?}")))
         .map(|row| {
             row.map(|row| AdminCredentials {
                 id: row.id,
@@ -202,14 +207,14 @@ impl Storage {
     }
 
     /// The login of an Admin by id, for a session's request.
-    pub async fn admin_login(&self, admin_id: i64) -> Result<Option<String>> {
+    pub async fn admin_login(&self, admin_id: i64) -> Result<Option<String>, Error> {
         sqlx::query_scalar!(
             "SELECT login::text AS \"login!\" FROM admin WHERE id = $1",
             admin_id
         )
         .fetch_optional(&self.pool)
         .await
-        .context("reading an Admin's login")
+        .map_err(Error::database("reading an Admin's login"))
     }
 
     /// Open a session, after deleting the expired ones. `false` means the
@@ -219,11 +224,11 @@ impl Storage {
         admin_id: i64,
         token_hash: &[u8],
         expires_at: DateTime<Utc>,
-    ) -> Result<bool> {
+    ) -> Result<bool, Error> {
         sqlx::query!("DELETE FROM admin_session WHERE expires_at <= now()")
             .execute(&self.pool)
             .await
-            .context("deleting the expired sessions")?;
+            .map_err(Error::database("deleting the expired sessions"))?;
         match sqlx::query!(
             "INSERT INTO admin_session (token_hash, admin_id, expires_at)
              VALUES ($1::sha256_digest, $2, $3)",
@@ -240,32 +245,32 @@ impl Storage {
             {
                 Ok(false)
             }
-            Err(error) => Err(error).context("opening a session"),
+            Err(error) => Err(error).map_err(Error::database("opening a session")),
         }
     }
 
     /// The Admin a live session belongs to. This is the only authentication:
     /// `admin_session_admin()` (0008) ignores an expired session and a disabled
     /// Admin.
-    pub async fn admin_session_admin(&self, token_hash: &[u8]) -> Result<Option<i64>> {
+    pub async fn admin_session_admin(&self, token_hash: &[u8]) -> Result<Option<i64>, Error> {
         sqlx::query_scalar!(
             r#"SELECT admin_session_admin($1::sha256_digest) AS "admin_id""#,
             token_hash
         )
         .fetch_one(&self.pool)
         .await
-        .context("reading the Admin of a session")
+        .map_err(Error::database("reading the Admin of a session"))
     }
 
     /// Sign out: delete the session, if it is still there.
-    pub async fn delete_admin_session(&self, token_hash: &[u8]) -> Result<()> {
+    pub async fn delete_admin_session(&self, token_hash: &[u8]) -> Result<(), Error> {
         sqlx::query!(
             "DELETE FROM admin_session WHERE token_hash = $1::sha256_digest",
             token_hash
         )
         .execute(&self.pool)
         .await
-        .context("ending a session")?;
+        .map_err(Error::database("ending a session"))?;
         Ok(())
     }
 
@@ -529,87 +534,51 @@ pub struct FailedWorkPage {
     pub next: Option<i64>,
 }
 
-/// Why an Admin could not retry one failed unit.
-#[derive(Debug)]
+/// Why an Admin could not retry a failed unit.
+#[derive(Debug, thiserror::Error)]
 pub enum RetryFailedWorkError {
     /// No failed unit of that queue has this id for the Source.
+    #[error("no failed unit has that id")]
     NotFound,
-    Other(anyhow::Error),
-}
-
-impl std::fmt::Display for RetryFailedWorkError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotFound => write!(f, "no failed unit has that id"),
-            Self::Other(_) => write!(f, "retrying the failed unit failed"),
-        }
-    }
-}
-
-impl std::error::Error for RetryFailedWorkError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Other(error) => Some(error.as_ref()),
-            _ => None,
-        }
-    }
+    /// The database could not be read or written.
+    #[error("retrying the failed unit failed")]
+    Database(#[source] sqlx::Error),
 }
 
 fn retry_error(error: sqlx::Error) -> RetryFailedWorkError {
-    RetryFailedWorkError::Other(anyhow::Error::new(error))
+    RetryFailedWorkError::Database(error)
 }
 
 /// Why an Admin could not disable another.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum DisableAdminError {
     /// An Admin may not disable themself, so the last one is never locked out.
+    #[error("an Admin cannot disable themself")]
     SelfDisable,
     /// No Admin has this id.
+    #[error("no Admin has that id")]
     NotFound,
     /// The Admin is disabled already, and a disable is final.
+    #[error("that Admin is disabled already")]
     AlreadyDisabled,
     /// The host's configuration declares the Admin, and a Declared Admin is
     /// read-only in the Console (ADR 0013).
+    #[error("that Admin is Declared and cannot be disabled")]
     Declared,
-    Other(anyhow::Error),
-}
-
-impl std::fmt::Display for DisableAdminError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SelfDisable => write!(f, "an Admin cannot disable themself"),
-            Self::NotFound => write!(f, "no Admin has that id"),
-            Self::AlreadyDisabled => write!(f, "that Admin is disabled already"),
-            Self::Declared => write!(f, "that Admin is Declared and cannot be disabled"),
-            Self::Other(_) => write!(f, "disabling the Admin failed"),
-        }
-    }
-}
-
-impl std::error::Error for DisableAdminError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Other(error) => Some(error.as_ref()),
-            _ => None,
-        }
-    }
+    /// The database could not be written.
+    #[error("disabling the Admin failed")]
+    Database(#[source] sqlx::Error),
 }
 
 /// Why a Source control action failed.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum SourceControlError {
     /// No Source has this name.
+    #[error("there is no Source named {0:?}")]
     NotFound(String),
-    Other(anyhow::Error),
-}
-
-impl std::fmt::Display for SourceControlError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotFound(name) => write!(f, "there is no Source named {name:?}"),
-            Self::Other(_) => write!(f, "the Source action failed"),
-        }
-    }
+    /// The database could not be read or written.
+    #[error("the Source action failed")]
+    Database(#[source] sqlx::Error),
 }
 
 /// Why a manual Designer Merge was refused. Each has a message an Admin can
@@ -651,15 +620,6 @@ impl std::fmt::Display for DesignerMergeError {
     }
 }
 
-impl std::error::Error for SourceControlError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Other(error) => Some(error.as_ref()),
-            _ => None,
-        }
-    }
-}
-
 impl std::error::Error for DesignerMergeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -670,7 +630,7 @@ impl std::error::Error for DesignerMergeError {
 }
 
 fn source_control_error(error: sqlx::Error) -> SourceControlError {
-    SourceControlError::Other(anyhow::Error::new(error))
+    SourceControlError::Database(error)
 }
 
 /// Why a manual Collection Merge was refused. Each has a message an Admin can
@@ -761,9 +721,9 @@ fn create_admin_error(login: &str, error: sqlx::Error) -> CreateAdminError {
         sqlx::Error::Database(database) => match database.constraint() {
             Some("admin_login_key") => CreateAdminError::TakenLogin(login.to_string()),
             Some("login_name_format") => CreateAdminError::InvalidLogin(login.to_string()),
-            _ => CreateAdminError::Other(anyhow::Error::new(error)),
+            _ => CreateAdminError::Database(error),
         },
-        _ => CreateAdminError::Other(anyhow::Error::new(error)),
+        _ => CreateAdminError::Database(error),
     }
 }
 
@@ -780,7 +740,7 @@ impl Storage {
             .pool
             .begin()
             .await
-            .map_err(|error| CreateAdminError::Other(anyhow::Error::new(error)))?;
+            .map_err(CreateAdminError::Database)?;
         let created = sqlx::query!(
             "INSERT INTO admin (login, password_hash) VALUES ($1::text, $2::text)
              RETURNING id, created_at",
@@ -797,7 +757,7 @@ impl Storage {
         )
         .fetch_one(&mut *tx)
         .await
-        .map_err(|error| CreateAdminError::Other(anyhow::Error::new(error)))?;
+        .map_err(CreateAdminError::Database)?;
         sqlx::query!(
             "INSERT INTO admin_action_admin (action_id, admin_id) VALUES ($1, $2)",
             action,
@@ -805,10 +765,8 @@ impl Storage {
         )
         .execute(&mut *tx)
         .await
-        .map_err(|error| CreateAdminError::Other(anyhow::Error::new(error)))?;
-        tx.commit()
-            .await
-            .map_err(|error| CreateAdminError::Other(anyhow::Error::new(error)))?;
+        .map_err(CreateAdminError::Database)?;
+        tx.commit().await.map_err(CreateAdminError::Database)?;
         Ok(AdminRow {
             id: created.id,
             login: login.to_string(),
@@ -833,7 +791,7 @@ impl Storage {
             .pool
             .begin()
             .await
-            .map_err(|error| DisableAdminError::Other(anyhow::Error::new(error)))?;
+            .map_err(DisableAdminError::Database)?;
         let target = sqlx::query!(
             r#"
             SELECT EXISTS (
@@ -849,7 +807,7 @@ impl Storage {
         )
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|error| DisableAdminError::Other(anyhow::Error::new(error)))?;
+        .map_err(DisableAdminError::Database)?;
         let Some(target) = target else {
             return Err(DisableAdminError::NotFound);
         };
@@ -873,7 +831,7 @@ impl Storage {
             {
                 return DisableAdminError::Declared;
             }
-            DisableAdminError::Other(anyhow::Error::new(error))
+            DisableAdminError::Database(error)
         })?;
         let action: i64 = sqlx::query_scalar!(
             "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'admin_disabled')
@@ -882,7 +840,7 @@ impl Storage {
         )
         .fetch_one(&mut *tx)
         .await
-        .map_err(|error| DisableAdminError::Other(anyhow::Error::new(error)))?;
+        .map_err(DisableAdminError::Database)?;
         sqlx::query!(
             "INSERT INTO admin_action_admin (action_id, admin_id) VALUES ($1, $2)",
             action,
@@ -890,10 +848,8 @@ impl Storage {
         )
         .execute(&mut *tx)
         .await
-        .map_err(|error| DisableAdminError::Other(anyhow::Error::new(error)))?;
-        tx.commit()
-            .await
-            .map_err(|error| DisableAdminError::Other(anyhow::Error::new(error)))?;
+        .map_err(DisableAdminError::Database)?;
+        tx.commit().await.map_err(DisableAdminError::Database)?;
         Ok(())
     }
 
@@ -981,12 +937,12 @@ impl Storage {
     /// Set the Storage Budget on behalf of the signed-in Admin, with the
     /// `storage_budget_set` audit entry recording the budget in bytes in the
     /// same transaction. The override replaces any earlier one.
-    pub async fn set_storage_budget(&self, actor_id: i64, budget: i64) -> Result<()> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .context("starting the Storage Budget transaction")?;
+    pub async fn set_storage_budget(
+        &self,
+        actor_id: i64,
+        budget: i64,
+    ) -> Result<(), SourceControlError> {
+        let mut tx = self.pool.begin().await.map_err(source_control_error)?;
         sqlx::query!(
             "INSERT INTO storage_budget_override (budget, set_by)
              VALUES ($1::bigint::byte_budget, $2)
@@ -999,7 +955,7 @@ impl Storage {
         )
         .execute(&mut *tx)
         .await
-        .context("writing the Storage Budget override")?;
+        .map_err(source_control_error)?;
         let action: i64 = sqlx::query_scalar!(
             "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'storage_budget_set')
              RETURNING id",
@@ -1007,7 +963,7 @@ impl Storage {
         )
         .fetch_one(&mut *tx)
         .await
-        .context("recording the storage_budget_set action")?;
+        .map_err(source_control_error)?;
         sqlx::query!(
             "INSERT INTO admin_action_storage_budget (action_id, budget)
              VALUES ($1, $2::bigint::byte_budget)",
@@ -1016,31 +972,27 @@ impl Storage {
         )
         .execute(&mut *tx)
         .await
-        .context("recording the Storage Budget parameter")?;
-        tx.commit().await.context("committing the Storage Budget")
+        .map_err(source_control_error)?;
+        tx.commit().await.map_err(source_control_error)
     }
 
     /// Clear the Storage Budget override on behalf of the signed-in Admin,
     /// with the `storage_budget_cleared` audit entry in the same transaction.
     /// `RUNWAY_STORAGE_BUDGET` applies again.
-    pub async fn clear_storage_budget(&self, actor_id: i64) -> Result<()> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .context("starting the Storage Budget transaction")?;
+    pub async fn clear_storage_budget(&self, actor_id: i64) -> Result<(), SourceControlError> {
+        let mut tx = self.pool.begin().await.map_err(source_control_error)?;
         sqlx::query!("DELETE FROM storage_budget_override")
             .execute(&mut *tx)
             .await
-            .context("clearing the Storage Budget override")?;
+            .map_err(source_control_error)?;
         sqlx::query!(
             "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'storage_budget_cleared')",
             actor_id
         )
         .execute(&mut *tx)
         .await
-        .context("recording the storage_budget_cleared action")?;
-        tx.commit().await.context("committing the Storage Budget")
+        .map_err(source_control_error)?;
+        tx.commit().await.map_err(source_control_error)
     }
 
     /// Merge one Designer into another and cascade the loser's Collections
@@ -1685,7 +1637,7 @@ impl Storage {
     }
 
     /// Every Admin, enabled or disabled, oldest first.
-    pub async fn admins(&self) -> Result<Vec<AdminRow>> {
+    pub async fn admins(&self) -> Result<Vec<AdminRow>, Error> {
         sqlx::query!(
             r#"
             SELECT a.id AS "id!",
@@ -1703,7 +1655,7 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .context("reading the Admins")
+        .map_err(Error::database("reading the Admins"))
         .map(|rows| {
             rows.into_iter()
                 .map(|row| AdminRow {
@@ -1719,7 +1671,11 @@ impl Storage {
 
     /// One page of the audit log, newest first: the actions before `before`,
     /// each with the targets and parameters its kind recorded.
-    pub async fn admin_actions(&self, before: Option<i64>, limit: i64) -> Result<AdminActionPage> {
+    pub async fn admin_actions(
+        &self,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<AdminActionPage, Error> {
         let rows = sqlx::query!(
             r#"
             SELECT a.id AS "id!",
@@ -1738,7 +1694,7 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .context("reading the audit log")?;
+        .map_err(Error::database("reading the audit log"))?;
 
         let mut actions: Vec<AdminAction> = rows
             .into_iter()
@@ -1823,7 +1779,7 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .context("reading the audit log's targets")?;
+        .map_err(Error::database("reading the audit log's targets"))?;
 
         let parameters = sqlx::query!(
             r#"
@@ -1847,7 +1803,7 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .context("reading the audit log's parameters")?;
+        .map_err(Error::database("reading the audit log's parameters"))?;
 
         for target in targets {
             if let Some(action) = actions.iter_mut().find(|a| a.id == target.action_id) {
@@ -1871,11 +1827,11 @@ impl Storage {
 
 impl Storage {
     /// The id of the Source a name names, or `None` when there is none.
-    pub async fn source_id(&self, name: &str) -> Result<Option<i16>> {
+    pub async fn source_id(&self, name: &str) -> Result<Option<i16>, Error> {
         sqlx::query_scalar!("SELECT id FROM source WHERE name = $1::text", name)
             .fetch_optional(&self.pool)
             .await
-            .with_context(|| format!("reading the Source {name}"))
+            .map_err(Error::database(format!("reading the Source {name}")))
     }
 
     /// One page of a queue's failed units for a Source, newest first, ending
@@ -1886,7 +1842,7 @@ impl Storage {
         queue: WorkQueue,
         before: Option<i64>,
         limit: i64,
-    ) -> Result<FailedWorkPage> {
+    ) -> Result<FailedWorkPage, Error> {
         let before = before.unwrap_or(i64::MAX);
         let mut units: Vec<FailedWorkUnit> = match queue {
             WorkQueue::ListingPage => sqlx::query!(
@@ -1906,7 +1862,7 @@ impl Storage {
             )
             .fetch_all(&self.pool)
             .await
-            .context("reading the failed listing pages")?
+            .map_err(Error::database("reading the failed listing pages"))?
             .into_iter()
             .map(|row| FailedWorkUnit {
                 id: row.id,
@@ -1932,7 +1888,7 @@ impl Storage {
             )
             .fetch_all(&self.pool)
             .await
-            .context("reading the failed Fetches")?
+            .map_err(Error::database("reading the failed Fetches"))?
             .into_iter()
             .map(|row| FailedWorkUnit {
                 id: row.id,
@@ -1958,7 +1914,7 @@ impl Storage {
             )
             .fetch_all(&self.pool)
             .await
-            .context("reading the failed Image downloads")?
+            .map_err(Error::database("reading the failed Image downloads"))?
             .into_iter()
             .map(|row| FailedWorkUnit {
                 id: row.id,
@@ -1985,19 +1941,23 @@ impl Storage {
         actor_id: i64,
         source_id: i16,
         queue: WorkQueue,
-    ) -> Result<usize> {
-        let mut tx = self.pool.begin().await.context("starting a retry")?;
+    ) -> Result<usize, RetryFailedWorkError> {
+        let mut tx = self.pool.begin().await.map_err(retry_error)?;
         let enqueued = match queue {
-            WorkQueue::ListingPage => {
-                crate::enqueue_failed_listing_pages(&mut tx, source_id).await?
-            }
-            WorkQueue::ImageCollectionFetch => {
-                crate::enqueue_failed_fetches(&mut tx, source_id).await?
-            }
-            WorkQueue::ImageDownload => crate::enqueue_failed_downloads(&mut tx, source_id).await?,
+            WorkQueue::ListingPage => crate::enqueue_failed_listing_pages(&mut tx, source_id)
+                .await
+                .map_err(retry_error)?,
+            WorkQueue::ImageCollectionFetch => crate::enqueue_failed_fetches(&mut tx, source_id)
+                .await
+                .map_err(retry_error)?,
+            WorkQueue::ImageDownload => crate::enqueue_failed_downloads(&mut tx, source_id)
+                .await
+                .map_err(retry_error)?,
         };
-        record_failed_work_retried(&mut tx, actor_id, source_id, queue, enqueued, None).await?;
-        tx.commit().await.context("committing a retry")?;
+        record_failed_work_retried(&mut tx, actor_id, source_id, queue, enqueued, None)
+            .await
+            .map_err(retry_error)?;
+        tx.commit().await.map_err(retry_error)?;
         Ok(enqueued)
     }
 
@@ -2114,7 +2074,7 @@ impl Storage {
         };
         record_failed_work_retried(&mut tx, actor_id, source_id, queue, enqueued, Some(work_id))
             .await
-            .map_err(RetryFailedWorkError::Other)?;
+            .map_err(retry_error)?;
         tx.commit().await.map_err(retry_error)?;
         Ok(enqueued)
     }
@@ -2129,7 +2089,7 @@ async fn record_failed_work_retried(
     queue: WorkQueue,
     enqueued: usize,
     work_id: Option<i64>,
-) -> Result<()> {
+) -> Result<(), sqlx::Error> {
     let action: i64 = sqlx::query_scalar!(
         "INSERT INTO admin_action (admin_id, kind)
          VALUES ($1, 'failed_work_retried')
@@ -2137,16 +2097,14 @@ async fn record_failed_work_retried(
         actor_id
     )
     .fetch_one(&mut *conn)
-    .await
-    .context("recording the retry action")?;
+    .await?;
     sqlx::query!(
         "INSERT INTO admin_action_source (action_id, source_id) VALUES ($1, $2)",
         action,
         source_id
     )
     .execute(&mut *conn)
-    .await
-    .context("recording the retry's Source")?;
+    .await?;
     sqlx::query!(
         "INSERT INTO admin_action_work_retry (action_id, queue, enqueued)
          VALUES ($1, $2::text::work_queue, $3::bigint::tally)",
@@ -2155,8 +2113,7 @@ async fn record_failed_work_retried(
         enqueued as i64
     )
     .execute(&mut *conn)
-    .await
-    .context("recording the retry's count")?;
+    .await?;
     if let Some(work_id) = work_id {
         match queue {
             WorkQueue::ListingPage => sqlx::query!(
@@ -2180,8 +2137,7 @@ async fn record_failed_work_retried(
             ),
         }
         .execute(&mut *conn)
-        .await
-        .context("recording the retried unit")?;
+        .await?;
     }
     Ok(())
 }
@@ -3629,5 +3585,26 @@ mod tests {
         let hash = PasswordError::Hash(argon2::password_hash::Error::PhcStringField);
         assert_eq!(hash.to_string(), "hashing the password");
         assert!(hash.source().is_some(), "a hash error keeps its cause");
+    }
+
+    #[test]
+    fn every_database_error_keeps_its_cause() {
+        let operation = || Error::Database {
+            operation: "reading the Admins".to_string(),
+            source: sqlx::Error::RowNotFound,
+        };
+        let errors: Vec<Box<dyn std::error::Error>> = vec![
+            Box::new(CreateAdminError::Database(sqlx::Error::RowNotFound)),
+            Box::new(DisableAdminError::Database(sqlx::Error::RowNotFound)),
+            Box::new(RetryFailedWorkError::Database(sqlx::Error::RowNotFound)),
+            Box::new(SourceControlError::Database(sqlx::Error::RowNotFound)),
+            Box::new(operation()),
+        ];
+        for error in errors {
+            assert!(
+                error.source().is_some(),
+                "{error:?} keeps its database cause"
+            );
+        }
     }
 }

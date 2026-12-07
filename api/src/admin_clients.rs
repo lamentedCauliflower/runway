@@ -118,7 +118,7 @@ fn register_client_error(error: RegisterClientError) -> ApiError {
         RegisterClientError::TakenName(_) => {
             ApiError::bad_request("taken_client_name", error.to_string())
         }
-        RegisterClientError::Database(error) => ApiError::internal(error.into()),
+        RegisterClientError::Database(error) => ApiError::internal(error),
     }
 }
 
@@ -128,8 +128,8 @@ fn issue_key_error(error: IssueApiKeyError) -> ApiError {
         IssueApiKeyError::Declared => {
             ApiError::new(StatusCode::CONFLICT, "declared", error.to_string())
         }
-        IssueApiKeyError::Database(error) => ApiError::internal(error.into()),
-        IssueApiKeyError::Random(error) => ApiError::internal(error.into()),
+        IssueApiKeyError::Database(error) => ApiError::internal(error),
+        IssueApiKeyError::Random(error) => ApiError::internal(error),
     }
 }
 
@@ -142,7 +142,7 @@ fn revoke_key_error(error: RevokeApiKeyError) -> ApiError {
         RevokeApiKeyError::Declared => {
             ApiError::new(StatusCode::CONFLICT, "declared", error.to_string())
         }
-        RevokeApiKeyError::Database(error) => ApiError::internal(error.into()),
+        RevokeApiKeyError::Database(error) => ApiError::internal(error),
     }
 }
 
@@ -152,7 +152,7 @@ async fn load_clients(state: &AdminState) -> Result<Vec<ClientItem>, ApiError> {
         .clients()
         .await
         .map(|clients| clients.into_iter().map(client_item).collect())
-        .map_err(|error| ApiError::internal(error.into()))
+        .map_err(ApiError::internal)
 }
 
 async fn render_clients(

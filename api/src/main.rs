@@ -10,7 +10,6 @@ use anyhow::{Context, Result};
 use axum::http::{Method, header};
 use clap::{Parser, Subcommand};
 use runway_storage::Storage;
-use runway_storage::admin::CreateAdminError;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::net::TcpListener;
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -216,10 +215,7 @@ async fn create_admin(login: &str) -> Result<()> {
     let id = storage
         .create_admin(login, &hash)
         .await
-        .map_err(|error| match error {
-            CreateAdminError::Other(error) => error,
-            error => anyhow::Error::new(error),
-        })?;
+        .map_err(anyhow::Error::new)?;
     println!("created Admin {login} (id {id})");
     Ok(())
 }

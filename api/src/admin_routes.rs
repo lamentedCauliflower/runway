@@ -455,7 +455,7 @@ pub async fn create_admin_form(
     }
     let hash = match admin::hash_password(request.password.expose_secret()) {
         Ok(hash) => hash,
-        Err(err) => return ApiError::internal(err.into()).into_response(),
+        Err(err) => return ApiError::internal(err).into_response(),
     };
     match state
         .storage
@@ -464,7 +464,7 @@ pub async fn create_admin_form(
     {
         Ok(_) => see_other("/admins"),
         Err(error) => {
-            if let CreateAdminError::Other(ref err) = error {
+            if let CreateAdminError::Database(ref err) = error {
                 tracing::error!(error = format!("{err:#}"), "creating an Admin failed");
             }
             render_admins(
@@ -487,7 +487,7 @@ pub async fn disable_admin_form(
     match state.storage.disable_admin(session.id, id).await {
         Ok(()) => see_other("/admins"),
         Err(error) => {
-            if let DisableAdminError::Other(ref err) = error {
+            if let DisableAdminError::Database(ref err) = error {
                 tracing::error!(error = format!("{err:#}"), "disabling an Admin failed");
             }
             let status = match error {
@@ -533,7 +533,7 @@ async fn source_control_form(
             )
             .await
         }
-        Err(SourceControlError::Other(err)) => ApiError::internal(err).into_response(),
+        Err(SourceControlError::Database(err)) => ApiError::internal(err).into_response(),
     }
 }
 
@@ -673,7 +673,7 @@ async fn source_control_json(
     match result {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(SourceControlError::NotFound(_)) => ApiError::not_found().into_response(),
-        Err(SourceControlError::Other(err)) => ApiError::internal(err).into_response(),
+        Err(SourceControlError::Database(err)) => ApiError::internal(err).into_response(),
     }
 }
 
@@ -783,7 +783,7 @@ fn create_admin_error(error: CreateAdminError) -> ApiError {
         CreateAdminError::InvalidLogin(_) | CreateAdminError::TakenLogin(_) => {
             ApiError::bad_request("invalid_login", error.to_string())
         }
-        CreateAdminError::Other(err) => ApiError::internal(err),
+        CreateAdminError::Database(err) => ApiError::internal(err),
     }
 }
 
@@ -801,7 +801,7 @@ fn disable_admin_error(error: DisableAdminError) -> ApiError {
         DisableAdminError::Declared => {
             ApiError::new(StatusCode::CONFLICT, "declared", error.to_string())
         }
-        DisableAdminError::Other(err) => ApiError::internal(err),
+        DisableAdminError::Database(err) => ApiError::internal(err),
     }
 }
 
@@ -846,7 +846,7 @@ pub async fn post_admin(
     }
     let hash = match admin::hash_password(request.password.expose_secret()) {
         Ok(hash) => hash,
-        Err(err) => return ApiError::internal(err.into()).into_response(),
+        Err(err) => return ApiError::internal(err).into_response(),
     };
     match state
         .storage
