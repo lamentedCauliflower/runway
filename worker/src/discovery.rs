@@ -32,7 +32,7 @@ pub async fn discover<S: Source + Clone + Send + Sync + 'static>(
         .collect::<Vec<_>>();
     let stale = crawl
         .storage
-        .stale_listings(crawl.source_id, &keys, crawl.refresh_interval.as_secs_f64())
+        .stale_listings(crawl.source_id, &keys, crawl.refresh_interval)
         .await?;
     for listing in &listings {
         if stale.iter().any(|key| key == listing.key.as_str()) && !walking.contains(&listing.key) {
@@ -45,7 +45,7 @@ pub async fn discover<S: Source + Clone + Send + Sync + 'static>(
     }
 
     let mut tasks = JoinSet::new();
-    for _ in 0..crawl.concurrency {
+    for _ in 0..crawl.concurrency.get() {
         tasks.spawn(discover_pages(crawl.clone()));
     }
     let mut discovered = 0;
@@ -71,7 +71,7 @@ async fn discover_pages<S: Source>(crawl: Crawl<S>) -> Result<usize> {
         }
         let Some(page) = crawl
             .storage
-            .claim_listing_page(crawl.source_id, crawl.lease_seconds)
+            .claim_listing_page(crawl.source_id, crawl.lease)
             .await?
         else {
             // Another task may still hold the lease on a page, or a backoff
@@ -104,7 +104,7 @@ async fn discover_pages<S: Source>(crawl: Crawl<S>) -> Result<usize> {
                         page.id,
                         &format!("{err:#}"),
                         crawl.retry.max_attempts,
-                        crawl.retry.delay(page.attempts).as_secs_f64(),
+                        crawl.retry.delay(page.attempts),
                     )
                     .await?;
                 crawl.progress.listing_page_failed(failed);

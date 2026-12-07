@@ -1,11 +1,12 @@
 //! Bounded retries: how long a failed unit waits before its next try.
 
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 /// Exponential backoff with full jitter (research §7 on #3).
 #[derive(Debug, Clone)]
 pub struct Retry {
-    pub max_attempts: i32,
+    pub max_attempts: NonZeroU32,
     pub base: Duration,
     pub cap: Duration,
 }
@@ -30,7 +31,7 @@ mod tests {
 
     fn retry() -> Retry {
         Retry {
-            max_attempts: 5,
+            max_attempts: NonZeroU32::new(5).expect("five tries"),
             base: Duration::from_secs(1),
             cap: Duration::from_secs(10),
         }

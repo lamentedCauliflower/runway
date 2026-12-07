@@ -1,6 +1,7 @@
 //! Politeness: one concurrency limit per Source, and a pause when it pushes
 //! back (ADR 0004).
 
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -12,7 +13,7 @@ use crate::retry::Retry;
 const SUCCESS_RUN: u32 = 20;
 
 /// The limit halves no further than this.
-const FLOOR: u32 = 1;
+const FLOOR: NonZeroU32 = NonZeroU32::MIN;
 
 /// A Source's concurrency limit and its pause, shared by every request the
 /// Worker makes to it: listing pages, Image Collection pages and images.
@@ -23,7 +24,7 @@ pub struct Politeness {
 
 #[derive(Debug)]
 struct Inner {
-    maximum: u32,
+    maximum: NonZeroU32,
     retry: Retry,
     state: Mutex<State>,
     changed: Notify,
@@ -31,7 +32,7 @@ struct Inner {
 
 #[derive(Debug)]
 struct State {
-    limit: u32,
+    limit: NonZeroU32,
     in_flight: u32,
     successes: u32,
     /// Push-backs in a row, which make the pause's backoff exponential.
@@ -40,8 +41,7 @@ struct State {
 }
 
 impl Politeness {
-    pub fn new(maximum: u32, retry: Retry) -> Self {
-        let maximum = maximum.max(FLOOR);
+    pub fn new(maximum: NonZeroU32, retry: Retry) -> Self {
         Self {
             inner: Arc::new(Inner {
                 maximum,
@@ -60,7 +60,7 @@ impl Politeness {
 
     /// The limit now, for a log line or a test.
     pub fn limit(&self) -> u32 {
-        self.inner.state.lock().expect("the limit").limit
+        self.inner.state.lock().expect("the limit").limit.get()
     }
 
     /// Wait for the pause to end and for a slot under the limit.
@@ -81,7 +81,7 @@ impl Politeness {
                     Some(_) => state.paused_until = None,
                     None => {}
                 }
-                if pause.is_none() && state.in_flight < state.limit {
+                if pause.is_none() && state.in_flight < state.limit.get() {
                     state.in_flight += 1;
                     return Permit {
                         politeness: self.clone(),
@@ -101,7 +101,7 @@ impl Politeness {
     pub fn pushed_back(&self, retry_after: Option<Duration>) {
         let (backoff, limit) = {
             let mut state = self.inner.state.lock().expect("the limit");
-            state.limit = (state.limit / 2).max(FLOOR);
+            state.limit = NonZeroU32::new(state.limit.get() / 2).unwrap_or(FLOOR);
             state.successes = 0;
             state.pushbacks = state.pushbacks.saturating_add(1);
             let backoff = self
@@ -117,7 +117,7 @@ impl Politeness {
             (backoff, state.limit)
         };
         tracing::info!(
-            concurrency = limit,
+            concurrency = limit.get(),
             pause_seconds = backoff.as_secs_f64(),
             "the Source pushed back; halving the limit and pausing"
         );
@@ -132,7 +132,8 @@ impl Politeness {
             state.pushbacks = 0;
             state.successes = state.successes.saturating_add(1);
             if state.successes >= SUCCESS_RUN && state.limit < self.inner.maximum {
-                state.limit += 1;
+                state.limit =
+                    NonZeroU32::new(state.limit.get() + 1).expect("below a non-zero maximum");
                 state.successes = 0;
                 true
             } else {
@@ -181,9 +182,9 @@ mod tests {
 
     fn politeness(maximum: u32) -> Politeness {
         Politeness::new(
-            maximum,
+            NonZeroU32::new(maximum).expect("a non-zero limit"),
             Retry {
-                max_attempts: 5,
+                max_attempts: NonZeroU32::new(5).expect("five tries"),
                 base: Duration::from_millis(10),
                 cap: Duration::from_millis(20),
             },

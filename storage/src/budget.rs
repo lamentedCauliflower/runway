@@ -1,8 +1,95 @@
-//! The Storage Budget: the most bytes of Renditions the catalogue may hold.
+//! The Storage Budget, and the byte-count type every byte quantity uses.
 //!
-//! `RUNWAY_STORAGE_BUDGET` is a whole number of bytes, or a number with a
-//! suffix: `KB`, `MB`, `GB`, `TB` are powers of 1000, and `KiB`, `MiB`, `GiB`,
-//! `TiB` are powers of 1024. Unset means no limit. The Admin Console's budget form and JSON API parse with [`parse`], so an Admin can set exactly what the Worker accepts in its environment.
+//! [`Bytes`] is a whole number of bytes, so a count carries its unit in its
+//! type: Rendition byte sizes, stored and added bytes, a Heartbeat's stored
+//! bytes, and the Storage Budget itself.
+//!
+//! `RUNWAY_STORAGE_BUDGET` is the most bytes of Renditions the catalogue may
+//! hold: a whole number of bytes, or a number with a suffix. `KB`, `MB`, `GB`,
+//! `TB` are powers of 1000, and `KiB`, `MiB`, `GiB`, `TiB` are powers of 1024.
+//! Unset means no limit. The Admin Console's budget form and JSON API parse
+//! with [`parse`], so an Admin can set exactly what the Worker accepts in its
+//! environment.
+
+use std::fmt;
+use std::ops::{Add, Div};
+
+/// A count of bytes, so a byte quantity carries its unit in its type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Bytes(i64);
+
+impl Bytes {
+    /// No bytes at all.
+    pub const ZERO: Self = Self(0);
+
+    /// The count as a non-negative whole number, or [`Negative`] for a
+    /// negative one.
+    pub const fn new(bytes: i64) -> Result<Self, Negative> {
+        if bytes < 0 {
+            Err(Negative(bytes))
+        } else {
+            Ok(Self(bytes))
+        }
+    }
+
+    /// The count as a whole number of bytes.
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+}
+
+/// Why a whole number is not a byte count: it is negative.
+#[derive(Debug, thiserror::Error)]
+#[error("a byte count cannot be negative: {0}")]
+pub struct Negative(i64);
+
+// `worker/tests/worker.rs` prints a Rendition's `byte_size` with `{}`, and
+// those end-to-end tests stay unmodified, so a `Bytes` prints as its number.
+impl fmt::Display for Bytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+// The tests of other crates compare (both ways), order, add and divide a byte
+// count against the `i64` their helpers take (`set_budget_override`,
+// `start_with_budget` and `heartbeat_budget` in `worker/tests/worker.rs`), as
+// do this module's tests of `parse`, so a `Bytes` does what the number it holds
+// does. `Add` and `Div` return the bare `i64` those helpers compare with, so
+// arithmetic drops the unit.
+impl PartialEq<i64> for Bytes {
+    fn eq(&self, other: &i64) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<Bytes> for i64 {
+    fn eq(&self, other: &Bytes) -> bool {
+        *self == other.0
+    }
+}
+
+impl PartialOrd<i64> for Bytes {
+    fn partial_cmp(&self, other: &i64) -> Option<std::cmp::Ordering> {
+        self.0.partial_cmp(other)
+    }
+}
+
+impl Add<i64> for Bytes {
+    type Output = i64;
+
+    fn add(self, other: i64) -> i64 {
+        self.0 + other
+    }
+}
+
+impl Div<i64> for Bytes {
+    type Output = i64;
+
+    fn div(self, other: i64) -> i64 {
+        self.0 / other
+    }
+}
 
 const UNITS: [(&str, u64); 8] = [
     ("KiB", 1 << 10),
@@ -44,13 +131,13 @@ pub enum Error {
 }
 
 /// The budget from `RUNWAY_STORAGE_BUDGET`, in bytes; `None` when unset.
-pub fn from_env() -> Result<Option<i64>, Error> {
+pub fn from_env() -> Result<Option<Bytes>, Error> {
     from_value(std::env::var(VARIABLE))
 }
 
 fn from_value(
     value: std::result::Result<String, std::env::VarError>,
-) -> Result<Option<i64>, Error> {
+) -> Result<Option<Bytes>, Error> {
     match value {
         Ok(value) => parse(&value)
             .map(Some)
@@ -64,7 +151,7 @@ fn from_value(
 }
 
 /// A whole number, then an optional unit; no unit means bytes.
-pub fn parse(value: &str) -> Result<i64, Error> {
+pub fn parse(value: &str) -> Result<Bytes, Error> {
     let (digits, unit) = UNITS
         .iter()
         .find_map(|(suffix, unit)| Some((value.strip_suffix(suffix)?, *unit)))
@@ -79,7 +166,7 @@ pub fn parse(value: &str) -> Result<i64, Error> {
         .ok_or_else(|| Error::TooLarge {
             value: value.to_string(),
         })?;
-    Ok(bytes as i64)
+    Ok(Bytes::new(bytes as i64).expect("checked against i64::MAX"))
 }
 
 #[cfg(test)]

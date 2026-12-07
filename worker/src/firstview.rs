@@ -486,9 +486,9 @@ mod tests {
             USER_AGENT,
             Duration::from_secs(30),
             Politeness::new(
-                8,
+                std::num::NonZeroU32::new(8).expect("eight requests"),
                 Retry {
-                    max_attempts: 5,
+                    max_attempts: std::num::NonZeroU32::new(5).expect("five tries"),
                     base: Duration::from_secs(1),
                     cap: Duration::from_secs(10),
                 },

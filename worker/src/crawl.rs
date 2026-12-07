@@ -1,6 +1,7 @@
 //! The crawl's settings, taken by every pool: Discovery, Fetch and Download.
 
 use std::fmt;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use runway_storage::Storage;
@@ -18,11 +19,11 @@ pub struct Crawl<S> {
     pub storage: Storage,
     pub source_id: i16,
     pub order: CrawlOrder,
-    pub lease_seconds: f64,
+    pub lease: Duration,
     pub refresh_interval: Duration,
     pub retry: Retry,
     pub recheck_age: Duration,
-    pub concurrency: u32,
+    pub concurrency: NonZeroU32,
     pub progress: Progress,
     pub shutdown: Shutdown,
 }
@@ -32,7 +33,7 @@ impl<S> fmt::Debug for Crawl<S> {
         f.debug_struct("Crawl")
             .field("source_id", &self.source_id)
             .field("order", &self.order)
-            .field("lease_seconds", &self.lease_seconds)
+            .field("lease", &self.lease)
             .field("refresh_interval", &self.refresh_interval)
             .field("retry", &self.retry)
             .field("recheck_age", &self.recheck_age)

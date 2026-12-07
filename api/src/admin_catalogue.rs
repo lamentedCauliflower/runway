@@ -356,7 +356,7 @@ fn rendition_item(rendition: runway_storage::admin::AdminRendition) -> Rendition
         sha256: rendition.sha256,
         width: rendition.width,
         height: rendition.height,
-        byte_size: rendition.byte_size,
+        byte_size: rendition.byte_size.get(),
         content_type: rendition.content_type,
     }
 }

@@ -42,7 +42,7 @@ pub async fn fetch<S: Source + Clone + Send + Sync + 'static>(
 
     let due = crawl
         .storage
-        .due_image_collection_rechecks(crawl.source_id, crawl.recheck_age.as_secs_f64())
+        .due_image_collection_rechecks(crawl.source_id, crawl.recheck_age)
         .await?;
     let mut rechecks = 0;
     for recheck in due {
@@ -62,7 +62,7 @@ pub async fn fetch<S: Source + Clone + Send + Sync + 'static>(
     }
 
     let mut tasks = JoinSet::new();
-    for _ in 0..crawl.concurrency {
+    for _ in 0..crawl.concurrency.get() {
         tasks.spawn(fetch_collections(crawl.clone(), deadline));
     }
     let mut fetched = 0;
@@ -86,7 +86,7 @@ async fn fetch_collections<S: Source>(crawl: Crawl<S>, deadline: Instant) -> Res
         }
         let Some(work) = crawl
             .storage
-            .claim_image_collection_fetch(crawl.source_id, crawl.lease_seconds)
+            .claim_image_collection_fetch(crawl.source_id, crawl.lease)
             .await?
         else {
             // Another task may still hold a lease on the last Fetch.
@@ -128,7 +128,7 @@ async fn fetch_collections<S: Source>(crawl: Crawl<S>, deadline: Instant) -> Res
                         work.id,
                         &format!("{err:#}"),
                         crawl.retry.max_attempts,
-                        crawl.retry.delay(work.attempts).as_secs_f64(),
+                        crawl.retry.delay(work.attempts),
                     )
                     .await?;
                 crawl.progress.fetch_failed(failed);

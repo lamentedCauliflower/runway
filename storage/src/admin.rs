@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{AssertSqlSafe, PgConnection};
 use std::collections::HashMap;
 
-use crate::{Storage, WorkQueue};
+use crate::{Bytes, Storage, WorkQueue};
 
 /// A PHC string a login that does not exist is verified against, so an unknown
 /// login takes as long as a wrong password.
@@ -113,8 +113,8 @@ pub struct WorkerHeartbeat {
     pub last_seen_at: DateTime<Utc>,
     pub concurrency: i64,
     pub images_stored: i64,
-    pub stored_bytes: i64,
-    pub storage_budget: Option<i64>,
+    pub stored_bytes: Bytes,
+    pub storage_budget: Option<Bytes>,
     pub listing_pages: HeartbeatQueueCounts,
     pub image_collection_fetches: HeartbeatQueueCounts,
     pub image_downloads: HeartbeatQueueCounts,
@@ -148,7 +148,7 @@ pub struct SourceWork {
 /// Everything the Workers dashboard shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkersDashboard {
-    pub storage_budget_override: Option<i64>,
+    pub storage_budget_override: Option<Bytes>,
     pub workers: Vec<WorkerHeartbeat>,
     pub sources: Vec<SourceWork>,
 }
@@ -323,8 +323,11 @@ impl Storage {
             last_seen_at: row.last_seen_at,
             concurrency: row.concurrency,
             images_stored: row.images_stored,
-            stored_bytes: row.stored_bytes,
-            storage_budget: row.storage_budget,
+            stored_bytes: Bytes::new(row.stored_bytes)
+                .expect("a Heartbeat's stored bytes are non-negative"),
+            storage_budget: row
+                .storage_budget
+                .map(|budget| Bytes::new(budget).expect("a Storage Budget is non-negative")),
             listing_pages: HeartbeatQueueCounts {
                 queued: row.listing_pages_queued,
                 failed: row.listing_pages_failed,
@@ -907,7 +910,7 @@ impl Storage {
     pub async fn set_storage_budget(
         &self,
         actor_id: i64,
-        budget: i64,
+        budget: Bytes,
     ) -> Result<(), SourceControlError> {
         let mut tx = self
             .pool
@@ -923,7 +926,7 @@ impl Storage {
                 SET budget = EXCLUDED.budget,
                     set_by = EXCLUDED.set_by,
                     set_at = EXCLUDED.set_at",
-            budget,
+            budget.get(),
             actor_id
         )
         .execute(&mut *tx)
@@ -945,7 +948,7 @@ impl Storage {
             "INSERT INTO admin_action_storage_budget (action_id, budget)
              VALUES ($1, $2::bigint::byte_budget)",
             action,
-            budget
+            budget.get()
         )
         .execute(&mut *tx)
         .await
@@ -2285,7 +2288,7 @@ pub struct AdminRendition {
     pub sha256: String,
     pub width: i32,
     pub height: i32,
-    pub byte_size: i64,
+    pub byte_size: Bytes,
     pub content_type: String,
 }
 
@@ -3596,7 +3599,7 @@ fn admin_rendition(
                 sha256: sha256.iter().map(|byte| format!("{byte:02x}")).collect(),
                 width,
                 height,
-                byte_size,
+                byte_size: Bytes::new(byte_size).expect("a stored object's byte size is positive"),
                 content_type,
             })
         }
