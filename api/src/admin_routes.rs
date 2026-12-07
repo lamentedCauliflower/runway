@@ -160,7 +160,7 @@ pub async fn sign_out(
         .delete_admin_session(&admin::token_hash(&session.token))
         .await
     {
-        return ApiError::internal(err).into_response();
+        return ApiError::internal(err.into()).into_response();
     }
     let mut response = (StatusCode::SEE_OTHER, [(header::LOCATION, "/sign-in")]).into_response();
     response.headers_mut().insert(
@@ -260,7 +260,7 @@ pub async fn delete_session(
         .delete_admin_session(&admin::token_hash(&session.token))
         .await
     {
-        return ApiError::internal(err).into_response();
+        return ApiError::internal(err.into()).into_response();
     }
     if session.via_bearer {
         return StatusCode::NO_CONTENT.into_response();
@@ -416,7 +416,7 @@ async fn render_admins(
 ) -> Response {
     let admins = match state.storage.admins().await {
         Ok(admins) => admins,
-        Err(err) => return ApiError::internal(err).into_response(),
+        Err(err) => return ApiError::internal(err.into()).into_response(),
     };
     let views = admin_views(admins, session);
     let csrf = admin::csrf_token(&session.token);
@@ -464,7 +464,7 @@ pub async fn create_admin_form(
     {
         Ok(_) => see_other("/admins"),
         Err(error) => {
-            if let CreateAdminError::Other(ref err) = error {
+            if let CreateAdminError::Database(ref err) = error {
                 tracing::error!(error = format!("{err:#}"), "creating an Admin failed");
             }
             render_admins(
@@ -487,7 +487,7 @@ pub async fn disable_admin_form(
     match state.storage.disable_admin(session.id, id).await {
         Ok(()) => see_other("/admins"),
         Err(error) => {
-            if let DisableAdminError::Other(ref err) = error {
+            if let DisableAdminError::Database(ref err) = error {
                 tracing::error!(error = format!("{err:#}"), "disabling an Admin failed");
             }
             let status = match error {
@@ -533,7 +533,9 @@ async fn source_control_form(
             )
             .await
         }
-        Err(SourceControlError::Other(err)) => ApiError::internal(err).into_response(),
+        Err(err @ SourceControlError::Database { .. }) => {
+            ApiError::internal(err.into()).into_response()
+        }
     }
 }
 
@@ -577,7 +579,7 @@ pub async fn set_budget_form(
     };
     match state.storage.set_storage_budget(session.id, budget).await {
         Ok(()) => see_other("/"),
-        Err(err) => ApiError::internal(err).into_response(),
+        Err(err) => ApiError::internal(err.into()).into_response(),
     }
 }
 
@@ -588,7 +590,7 @@ pub async fn clear_budget_form(
 ) -> Response {
     match state.storage.clear_storage_budget(session.id).await {
         Ok(()) => see_other("/"),
-        Err(err) => ApiError::internal(err).into_response(),
+        Err(err) => ApiError::internal(err.into()).into_response(),
     }
 }
 
@@ -673,7 +675,9 @@ async fn source_control_json(
     match result {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(SourceControlError::NotFound(_)) => ApiError::not_found().into_response(),
-        Err(SourceControlError::Other(err)) => ApiError::internal(err).into_response(),
+        Err(err @ SourceControlError::Database { .. }) => {
+            ApiError::internal(err.into()).into_response()
+        }
     }
 }
 
@@ -704,7 +708,7 @@ pub async fn put_storage_budget(
     };
     match state.storage.set_storage_budget(session.id, budget).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(err) => ApiError::internal(err).into_response(),
+        Err(err) => ApiError::internal(err.into()).into_response(),
     }
 }
 
@@ -726,7 +730,7 @@ pub async fn delete_storage_budget(
 ) -> Response {
     match state.storage.clear_storage_budget(session.id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(err) => ApiError::internal(err).into_response(),
+        Err(err) => ApiError::internal(err.into()).into_response(),
     }
 }
 
@@ -773,7 +777,7 @@ async fn read_audit(
         .storage
         .admin_actions(before, page_size)
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(|err| ApiError::internal(err.into()))?;
     let next_cursor = page.next.map(cursor::encode_audit);
     Ok((page.actions, next_cursor))
 }
@@ -783,7 +787,7 @@ fn create_admin_error(error: CreateAdminError) -> ApiError {
         CreateAdminError::InvalidLogin(_) | CreateAdminError::TakenLogin(_) => {
             ApiError::bad_request("invalid_login", error.to_string())
         }
-        CreateAdminError::Other(err) => ApiError::internal(err),
+        CreateAdminError::Database(err) => ApiError::internal(err.into()),
     }
 }
 
@@ -801,7 +805,7 @@ fn disable_admin_error(error: DisableAdminError) -> ApiError {
         DisableAdminError::Declared => {
             ApiError::new(StatusCode::CONFLICT, "declared", error.to_string())
         }
-        DisableAdminError::Other(err) => ApiError::internal(err),
+        DisableAdminError::Database(err) => ApiError::internal(err.into()),
     }
 }
 
@@ -816,7 +820,11 @@ fn disable_admin_error(error: DisableAdminError) -> ApiError {
     )
 )]
 pub async fn get_admins(State(state): State<AdminState>) -> Result<Json<AdminList>, ApiError> {
-    let admins = state.storage.admins().await.map_err(ApiError::internal)?;
+    let admins = state
+        .storage
+        .admins()
+        .await
+        .map_err(|err| ApiError::internal(err.into()))?;
     Ok(Json(AdminList {
         items: admins.into_iter().map(summary).collect(),
     }))

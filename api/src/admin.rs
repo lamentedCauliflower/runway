@@ -209,12 +209,12 @@ pub async fn require_session(
     let admin_id = match state.storage.admin_session_admin(&token_hash(&token)).await {
         Ok(Some(admin_id)) => admin_id,
         Ok(None) => return unauthenticated(&request),
-        Err(err) => return ApiError::internal(err).into_response(),
+        Err(err) => return ApiError::internal(err.into()).into_response(),
     };
     let login = match state.storage.admin_login(admin_id).await {
         Ok(Some(login)) => login,
         Ok(None) => return unauthenticated(&request),
-        Err(err) => return ApiError::internal(err).into_response(),
+        Err(err) => return ApiError::internal(err.into()).into_response(),
     };
     request.extensions_mut().insert(AdminSession {
         id: admin_id,

@@ -67,7 +67,7 @@ async fn source_id(state: &AdminState, source: &str) -> Result<i16, ApiError> {
         .storage
         .source_id(source)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(|err| ApiError::internal(err.into()))?
         .ok_or_else(ApiError::not_found)
 }
 
@@ -93,7 +93,7 @@ async fn read_page(
         .storage
         .failed_work(source_id, queue, before, page_size)
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(|err| ApiError::internal(err.into()))?;
     let next_cursor = page.next.map(cursor::encode_id);
     Ok((page.units.into_iter().map(item).collect(), next_cursor))
 }
@@ -118,7 +118,7 @@ fn redirect(path: String) -> Response {
 fn retry_error(error: RetryFailedWorkError) -> ApiError {
     match error {
         RetryFailedWorkError::NotFound => ApiError::not_found(),
-        RetryFailedWorkError::Other(error) => ApiError::internal(error),
+        error @ RetryFailedWorkError::Database { .. } => ApiError::internal(error.into()),
     }
 }
 
@@ -214,7 +214,7 @@ pub async fn retry_all_json(
         .storage
         .retry_failed_work(session.id, source_id, queue)
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(|err| ApiError::internal(err.into()))?;
     Ok(Json(RetryResult {
         queue: queue.as_str().to_string(),
         enqueued: enqueued as i64,
@@ -233,7 +233,7 @@ pub async fn retry_all_form(
         .storage
         .retry_failed_work(session.id, source_id, queue)
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(|err| ApiError::internal(err.into()))?;
     Ok(redirect(format!(
         "/sources/{source}/failed/{}",
         queue.as_str()
