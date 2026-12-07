@@ -612,7 +612,7 @@ pub async fn collections(
         .storage
         .catalogue_cities()
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(|error| ApiError::internal(error.into()))?;
     let cities: Vec<CityOption> = cities
         .into_iter()
         .map(|city| CityOption {

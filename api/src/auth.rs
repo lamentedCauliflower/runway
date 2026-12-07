@@ -27,7 +27,7 @@ pub async fn require_api_key(
     match state.storage.api_key_client(&hash).await {
         Ok(Some(_)) => next.run(request).await,
         Ok(None) => ApiError::unauthorized().into_response(),
-        Err(err) => ApiError::internal(err).into_response(),
+        Err(err) => ApiError::internal(err.into()).into_response(),
     }
 }
 
