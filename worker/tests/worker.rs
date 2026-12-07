@@ -12,8 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use aws_sdk_s3::Client as S3;
 use aws_sdk_s3::config::{Credentials, Region};
 use runway_storage::{
-    Category, City, Gender, Image, ImageCollectionKind, Rendition, RenditionKind, Season,
-    SeasonTerm, Settings, Storage,
+    Category, City, CollectionId, DesignerId, Gender, Image, ImageCollectionKind, Rendition,
+    RenditionKind, Season, SeasonTerm, Settings, Storage,
 };
 use secrecy::ExposeSecret;
 use serde_json::Value;
@@ -3246,7 +3246,7 @@ async fn a_re_crawl_follows_a_merged_designer_to_the_survivor() {
     let mut tx = sqlx::Connection::begin(&mut connection)
         .await
         .expect("start the Merge setup");
-    let survivor: i64 =
+    let survivor: DesignerId =
         sqlx::query_scalar("INSERT INTO designer (name) VALUES ('CHANEL Paris') RETURNING id")
             .fetch_one(&mut *tx)
             .await
@@ -3324,7 +3324,7 @@ async fn a_re_crawl_keeps_the_survivors_own_collection() {
     let mut tx = sqlx::Connection::begin(&mut connection)
         .await
         .expect("start the Merge setup");
-    let survivor: i64 =
+    let survivor: DesignerId =
         sqlx::query_scalar("INSERT INTO designer (name) VALUES ('CHANEL Paris') RETURNING id")
             .fetch_one(&mut *tx)
             .await
@@ -3337,7 +3337,7 @@ async fn a_re_crawl_keeps_the_survivors_own_collection() {
     .execute(&mut *tx)
     .await
     .expect("link the survivor");
-    let survivors_collection: i64 = sqlx::query_scalar(
+    let survivors_collection: CollectionId = sqlx::query_scalar(
         "INSERT INTO collection (designer_id, season_year, season_term, category, gender)
          VALUES ($1, 2027, 'spring_summer', 'ready_to_wear', 'women')
          RETURNING id",

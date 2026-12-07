@@ -11,6 +11,7 @@ use runway_storage::catalogue::{
     CollectionPosition, DesignerPosition, DesignerSearchPosition, ImagePosition,
     NewestImagePosition, ShuffleImagePosition,
 };
+use runway_storage::{CollectionId, DesignerId};
 
 use crate::error::ApiError;
 
@@ -36,7 +37,7 @@ struct SearchPayload {
 pub fn encode_designer(position: &DesignerPosition) -> String {
     let payload = Payload {
         name: position.normalised_name.clone(),
-        id: position.id,
+        id: position.id.get(),
     };
     let bytes = serde_json::to_vec(&payload).expect("a cursor payload serialises");
     URL_SAFE_NO_PAD.encode(bytes)
@@ -47,7 +48,7 @@ pub fn decode_designer(cursor: &str) -> Result<DesignerPosition, ApiError> {
     let payload: Payload = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
     Ok(DesignerPosition {
         normalised_name: payload.name,
-        id: payload.id,
+        id: DesignerId::new(payload.id),
     })
 }
 
@@ -65,7 +66,7 @@ pub fn encode_collection(position: &CollectionPosition) -> String {
     let payload = CollectionPayload {
         year: position.season_year,
         term: position.season_term.as_str().to_string(),
-        id: position.id,
+        id: position.id.get(),
     };
     let bytes = serde_json::to_vec(&payload).expect("a cursor payload serialises");
     URL_SAFE_NO_PAD.encode(bytes)
@@ -78,7 +79,7 @@ pub fn decode_collection(cursor: &str) -> Result<CollectionPosition, ApiError> {
     Ok(CollectionPosition {
         season_year: payload.year,
         season_term: term.into(),
-        id: payload.id,
+        id: CollectionId::new(payload.id),
     })
 }
 
@@ -121,8 +122,8 @@ struct CandidatePayload {
 pub fn encode_merge_candidate(position: &MergeCandidatePosition) -> String {
     let payload = CandidatePayload {
         similarity: position.similarity,
-        designer: position.designer_id,
-        other: position.other_designer_id,
+        designer: position.designer_id.get(),
+        other: position.other_designer_id.get(),
     };
     let bytes = serde_json::to_vec(&payload).expect("a cursor payload serialises");
     URL_SAFE_NO_PAD.encode(bytes)
@@ -133,8 +134,8 @@ pub fn decode_merge_candidate(cursor: &str) -> Result<MergeCandidatePosition, Ap
     let payload: CandidatePayload = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
     Ok(MergeCandidatePosition {
         similarity: payload.similarity,
-        designer_id: payload.designer,
-        other_designer_id: payload.other,
+        designer_id: DesignerId::new(payload.designer),
+        other_designer_id: DesignerId::new(payload.other),
     })
 }
 
@@ -158,7 +159,7 @@ pub fn encode_newest_image(position: &NewestImagePosition) -> String {
     let payload = NewestImagePayload {
         year: position.season_year,
         term: position.season_term.as_str().to_string(),
-        collection: position.collection_id,
+        collection: position.collection_id.get(),
         image_collection: position.image_collection_id,
         position: position.position,
         id: position.id,
@@ -175,7 +176,7 @@ pub fn decode_newest_image(cursor: &str) -> Result<NewestImagePosition, ApiError
         season_term: crate::routes::SeasonTerm::parse(&payload.term)
             .ok_or_else(malformed)?
             .into(),
-        collection_id: payload.collection,
+        collection_id: CollectionId::new(payload.collection),
         image_collection_id: payload.image_collection,
         position: payload.position,
         id: payload.id,
@@ -218,7 +219,7 @@ pub fn encode_designer_search(position: &DesignerSearchPosition) -> String {
     let payload = SearchPayload {
         distance: position.distance,
         name: position.normalised_name.clone(),
-        id: position.id,
+        id: position.id.get(),
     };
     let bytes = serde_json::to_vec(&payload).expect("a cursor payload serialises");
     URL_SAFE_NO_PAD.encode(bytes)
@@ -230,7 +231,7 @@ pub fn decode_designer_search(cursor: &str) -> Result<DesignerSearchPosition, Ap
     Ok(DesignerSearchPosition {
         distance: payload.distance,
         normalised_name: payload.name,
-        id: payload.id,
+        id: DesignerId::new(payload.id),
     })
 }
 

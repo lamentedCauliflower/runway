@@ -27,9 +27,11 @@ pub mod budget;
 pub mod catalogue;
 pub mod clients;
 pub mod declared;
+mod ids;
 mod migrate;
 
 pub use budget::Bytes;
+pub use ids::{CollectionId, DesignerId};
 
 /// The settings this slice needs.
 pub struct Settings {
@@ -224,7 +226,7 @@ pub struct ImageDescriptor {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Designer {
-    pub id: i64,
+    pub id: DesignerId,
     pub name: String,
 }
 
@@ -236,7 +238,7 @@ pub struct City {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Collection {
-    pub id: i64,
+    pub id: CollectionId,
     pub season: Season,
     pub category: Category,
     pub gender: Gender,
@@ -568,7 +570,7 @@ impl Storage {
     }
 
     /// One surviving Designer's surviving Collections.
-    pub async fn designer_collections(&self, designer_id: i64) -> Result<Vec<Collection>> {
+    pub async fn designer_collections(&self, designer_id: DesignerId) -> Result<Vec<Collection>> {
         let rows = sqlx::query!(
             r#"
             SELECT c.id AS "id!",
@@ -584,7 +586,7 @@ impl Storage {
              WHERE c.designer_id = $1 AND c.merged_into_id IS NULL
              ORDER BY c.season_year DESC, c.season_term, c.category, c.gender, c.id
             "#,
-            designer_id
+            designer_id.get()
         )
         .fetch_all(&self.pool)
         .await
@@ -595,7 +597,7 @@ impl Storage {
         Ok(rows
             .into_iter()
             .map(|row| Collection {
-                id: row.id,
+                id: CollectionId::new(row.id),
                 season: Season {
                     year: row.season_year,
                     term: row.season_term,
@@ -613,7 +615,7 @@ impl Storage {
     /// One Collection's Image Collections, with the check when one was made.
     pub async fn collection_image_collections(
         &self,
-        collection_id: i64,
+        collection_id: CollectionId,
     ) -> Result<Vec<ImageCollection>> {
         let rows = sqlx::query!(
             r#"
@@ -631,7 +633,7 @@ impl Storage {
              WHERE ic.collection_id = $1
              ORDER BY ic.kind, ic.ref
             "#,
-            collection_id
+            collection_id.get()
         )
         .fetch_all(&self.pool)
         .await
@@ -1875,7 +1877,7 @@ async fn upsert_designer(
     conn: &mut Transaction<'_, Postgres>,
     source_id: i16,
     name: &str,
-) -> Result<i64> {
+) -> Result<DesignerId> {
     let survivor = sqlx::query_scalar!(
         r#"
         WITH RECURSIVE chain AS (
@@ -1899,17 +1901,19 @@ async fn upsert_designer(
     })?;
 
     let designer_id = match survivor {
-        Some(id) => id,
-        None => sqlx::query_scalar!(
-            "INSERT INTO designer (name) VALUES ($1::text) RETURNING id",
-            name.trim()
-        )
-        .fetch_one(&mut **conn)
-        .await
-        .map_err(|source| Error::Database {
-            operation: format!("creating the Designer named {name:?}"),
-            source,
-        })?,
+        Some(id) => DesignerId::new(id),
+        None => DesignerId::new(
+            sqlx::query_scalar!(
+                "INSERT INTO designer (name) VALUES ($1::text) RETURNING id",
+                name.trim()
+            )
+            .fetch_one(&mut **conn)
+            .await
+            .map_err(|source| Error::Database {
+                operation: format!("creating the Designer named {name:?}"),
+                source,
+            })?,
+        ),
     };
 
     // firstVIEW wrote the name; keep it on the link, even if another row's
@@ -1918,7 +1922,7 @@ async fn upsert_designer(
         "INSERT INTO designer_source_link (designer_id, source_id, name)
          VALUES ($1, $2::smallint, $3::text)
          ON CONFLICT (designer_id, source_id) DO NOTHING",
-        designer_id,
+        designer_id.get(),
         source_id,
         name
     )
@@ -1936,9 +1940,9 @@ async fn upsert_designer(
 async fn upsert_collection(
     conn: &mut Transaction<'_, Postgres>,
     source_id: i16,
-    designer_id: i64,
+    designer_id: DesignerId,
     descriptor: &ImageCollectionDescriptor,
-) -> Result<i64> {
+) -> Result<CollectionId> {
     let survivor = sqlx::query_scalar!(
         r#"
         WITH RECURSIVE
@@ -1972,7 +1976,7 @@ async fn upsert_collection(
         ORDER BY (designer_id = $1) DESC, id
         LIMIT 1
         "#,
-        designer_id,
+        designer_id.get(),
         descriptor.season.year,
         descriptor.season.term.as_str(),
         descriptor.category.as_str(),
@@ -1996,7 +2000,7 @@ async fn upsert_collection(
             sqlx::query!(
                 "UPDATE collection SET designer_id = $1
                   WHERE id = $2 AND designer_id <> $1",
-                designer_id,
+                designer_id.get(),
                 id
             )
             .execute(&mut **conn)
@@ -2005,29 +2009,31 @@ async fn upsert_collection(
                 operation: format!("attaching Collection {id} to Designer {designer_id}"),
                 source,
             })?;
-            id
+            CollectionId::new(id)
         }
-        None => sqlx::query_scalar!(
-            "INSERT INTO collection
+        None => CollectionId::new(
+            sqlx::query_scalar!(
+                "INSERT INTO collection
                  (designer_id, season_year, season_term, category, gender)
              VALUES ($1, $2::smallint, $3::text::season_term,
                      $4::text::category, $5::text::gender)
              RETURNING id",
-            designer_id,
-            descriptor.season.year,
-            descriptor.season.term.as_str(),
-            descriptor.category.as_str(),
-            descriptor.gender.as_str()
-        )
-        .fetch_one(&mut **conn)
-        .await
-        .map_err(|source| Error::Database {
-            operation: format!(
-                "creating {}'s {:?} Collection",
-                descriptor.designer_name, descriptor.season
-            ),
-            source,
-        })?,
+                designer_id.get(),
+                descriptor.season.year,
+                descriptor.season.term.as_str(),
+                descriptor.category.as_str(),
+                descriptor.gender.as_str()
+            )
+            .fetch_one(&mut **conn)
+            .await
+            .map_err(|source| Error::Database {
+                operation: format!(
+                    "creating {}'s {:?} Collection",
+                    descriptor.designer_name, descriptor.season
+                ),
+                source,
+            })?,
+        ),
     };
 
     if let Some(city) = &descriptor.city {
@@ -2038,7 +2044,7 @@ async fn upsert_collection(
         "INSERT INTO collection_source_link (collection_id, source_id)
          VALUES ($1, $2::smallint)
          ON CONFLICT (collection_id, source_id) DO NOTHING",
-        collection_id,
+        collection_id.get(),
         source_id
     )
     .execute(&mut **conn)
@@ -2055,7 +2061,7 @@ async fn upsert_collection(
 /// first and logs a warning.
 async fn set_collection_city(
     conn: &mut Transaction<'_, Postgres>,
-    collection_id: i64,
+    collection_id: CollectionId,
     city: &City,
 ) -> Result<()> {
     let existing = sqlx::query!(
@@ -2063,7 +2069,7 @@ async fn set_collection_city(
            FROM collection_city
            JOIN city ON city.id = collection_city.city_id
           WHERE collection_city.collection_id = $1",
-        collection_id
+        collection_id.get()
     )
     .fetch_optional(&mut **conn)
     .await
@@ -2075,7 +2081,7 @@ async fn set_collection_city(
     if let Some(existing) = existing {
         if existing.country != city.country || existing.name != city.name {
             tracing::warn!(
-                collection_id,
+                collection_id = collection_id.get(),
                 kept = %format!("{}, {}", existing.country, existing.name),
                 given = %format!("{}, {}", city.country, city.name),
                 "keeping the first City a Collection was given"
@@ -2102,7 +2108,7 @@ async fn set_collection_city(
         "INSERT INTO collection_city (collection_id, city_id)
          VALUES ($1, $2)
          ON CONFLICT (collection_id) DO NOTHING",
-        collection_id,
+        collection_id.get(),
         city_id
     )
     .execute(&mut **conn)
@@ -2117,7 +2123,7 @@ async fn set_collection_city(
 async fn upsert_image_collection(
     conn: &mut Transaction<'_, Postgres>,
     source_id: i16,
-    collection_id: i64,
+    collection_id: CollectionId,
     descriptor: &ImageCollectionDescriptor,
 ) -> Result<i64> {
     sqlx::query_scalar!(
@@ -2132,7 +2138,7 @@ async fn upsert_image_collection(
         source_id,
         descriptor.source_ref,
         descriptor.source_url,
-        collection_id,
+        collection_id.get(),
         descriptor.kind.as_str()
     )
     .fetch_one(&mut **conn)

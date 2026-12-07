@@ -13,7 +13,7 @@ use runway_storage::admin::{
     DesignerMergeError, HideRecordError, MergeCandidate, RecordKind, RejectMergeCandidateError,
 };
 use runway_storage::catalogue::CatalogueCity;
-use runway_storage::{Season, SeasonTerm};
+use runway_storage::{CollectionId, DesignerId, Season, SeasonTerm};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -49,9 +49,11 @@ pub struct HideRequest {
 /// One Designer in a list, marked when merged or Hidden.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct DesignerItem {
-    pub id: i64,
+    #[schema(value_type = i64)]
+    pub id: DesignerId,
     pub name: String,
-    pub merged_into: Option<i64>,
+    #[schema(value_type = Option<i64>)]
+    pub merged_into: Option<DesignerId>,
     pub hidden: HideState,
 }
 
@@ -87,8 +89,10 @@ pub struct CityItem {
 /// One Collection, marked when merged or Hidden.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct CollectionItem {
-    pub id: i64,
-    pub designer_id: i64,
+    #[schema(value_type = i64)]
+    pub id: CollectionId,
+    #[schema(value_type = i64)]
+    pub designer_id: DesignerId,
     pub designer_name: String,
     pub season_year: i16,
     pub season_term: String,
@@ -97,7 +101,8 @@ pub struct CollectionItem {
     pub category: String,
     pub gender: String,
     pub city: Option<CityItem>,
-    pub merged_into: Option<i64>,
+    #[schema(value_type = Option<i64>)]
+    pub merged_into: Option<CollectionId>,
     pub hidden: HideState,
 }
 
@@ -117,15 +122,17 @@ const DEFAULT_SIMILARITY_THRESHOLD: f32 = 0.5;
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct DesignerMergeRequest {
     /// The Designer that survives the Merge.
-    pub survivor_id: i64,
+    #[schema(value_type = i64)]
+    pub survivor_id: DesignerId,
     /// The Designer folded into the survivor.
-    pub merged_id: i64,
+    #[schema(value_type = i64)]
+    pub merged_id: DesignerId,
 }
 
 /// The Designer page's Merge form, with the current Designer as one side.
 #[derive(Debug, Deserialize)]
 pub struct DesignerMergeForm {
-    pub other_designer_id: i64,
+    pub other_designer_id: DesignerId,
     /// `current` when this page's Designer survives, `other` when it is merged.
     pub survivor: String,
 }
@@ -133,7 +140,8 @@ pub struct DesignerMergeForm {
 /// One Designer of a Merge Candidate, as the Console shows it.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct CandidateSideItem {
-    pub id: i64,
+    #[schema(value_type = i64)]
+    pub id: DesignerId,
     pub name: String,
     /// The names the Designer's Sources give it.
     pub source_names: Vec<String>,
@@ -161,31 +169,35 @@ pub struct MergeCandidateList {
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct ApproveMergeCandidateRequest {
     /// The Designer that survives the Merge.
-    pub survivor_id: i64,
+    #[schema(value_type = i64)]
+    pub survivor_id: DesignerId,
     /// The Designer folded into the survivor.
-    pub merged_id: i64,
+    #[schema(value_type = i64)]
+    pub merged_id: DesignerId,
 }
 
 /// The unordered pair an Admin rejects.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct RejectMergeCandidateRequest {
-    pub designer_id: i64,
-    pub other_designer_id: i64,
+    #[schema(value_type = i64)]
+    pub designer_id: DesignerId,
+    #[schema(value_type = i64)]
+    pub other_designer_id: DesignerId,
 }
 
 /// A Merge Candidate's Approve form.
 #[derive(Debug, Deserialize)]
 pub struct ApproveMergeCandidateForm {
-    pub designer_id: i64,
-    pub other_designer_id: i64,
-    pub survivor_id: i64,
+    pub designer_id: DesignerId,
+    pub other_designer_id: DesignerId,
+    pub survivor_id: DesignerId,
 }
 
 /// A Merge Candidate's Reject form.
 #[derive(Debug, Deserialize)]
 pub struct RejectMergeCandidateForm {
-    pub designer_id: i64,
-    pub other_designer_id: i64,
+    pub designer_id: DesignerId,
+    pub other_designer_id: DesignerId,
 }
 
 #[derive(Debug, Deserialize)]
@@ -198,7 +210,7 @@ pub struct MergeCandidatesQuery {
 /// The Collection page's Merge form, with the current Collection as one side.
 #[derive(Debug, Deserialize)]
 pub struct CollectionMergeForm {
-    pub other_collection_id: i64,
+    pub other_collection_id: CollectionId,
     /// `current` when this page's Collection survives, `other` when it is merged.
     pub survivor: String,
 }
@@ -207,9 +219,11 @@ pub struct CollectionMergeForm {
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CollectionMergeRequest {
     /// The Collection that survives the Merge.
-    pub survivor_id: i64,
+    #[schema(value_type = i64)]
+    pub survivor_id: CollectionId,
     /// The Collection folded into the survivor.
-    pub merged_id: i64,
+    #[schema(value_type = i64)]
+    pub merged_id: CollectionId,
 }
 
 /// One Image Collection in a list, marked when Hidden.
@@ -426,7 +440,7 @@ fn invalid_page_size(value: &str) -> ApiError {
     )
 }
 
-fn parse_id(id: &str) -> Result<i64, ApiError> {
+fn parse_id<T: std::str::FromStr>(id: &str) -> Result<T, ApiError> {
     id.parse().map_err(|_| ApiError::not_found())
 }
 
@@ -707,7 +721,7 @@ pub async fn designer(
 async fn designer_view(
     state: &AdminState,
     session: &AdminSession,
-    id: i64,
+    id: DesignerId,
     query: &PageQuery,
     error: &str,
     status: StatusCode,
@@ -1154,7 +1168,7 @@ pub async fn reject_merge_candidate_json(
 
 async fn designer_detail(
     state: &AdminState,
-    id: i64,
+    id: DesignerId,
     query: &PageQuery,
 ) -> Result<
     (
@@ -1252,7 +1266,7 @@ pub async fn collection(
 async fn render_collection_page(
     state: &AdminState,
     session: &AdminSession,
-    id: i64,
+    id: CollectionId,
     query: &PageQuery,
     error: &str,
     status: StatusCode,
@@ -1381,7 +1395,7 @@ pub async fn merge_collections_json(
 
 async fn collection_detail(
     state: &AdminState,
-    id: i64,
+    id: CollectionId,
     query: &PageQuery,
 ) -> Result<(CollectionItem, Vec<ImageCollectionItem>, Option<String>), ApiError> {
     let Some(collection) = state
@@ -1620,10 +1634,26 @@ async fn render_record_page(
 ) -> Response {
     let result = match kind {
         RecordKind::Designer => {
-            designer_view(state, session, id, &empty_page_query(), error, status).await
+            designer_view(
+                state,
+                session,
+                DesignerId::new(id),
+                &empty_page_query(),
+                error,
+                status,
+            )
+            .await
         }
         RecordKind::Collection => {
-            render_collection_page(state, session, id, &empty_page_query(), error, status).await
+            render_collection_page(
+                state,
+                session,
+                CollectionId::new(id),
+                &empty_page_query(),
+                error,
+                status,
+            )
+            .await
         }
         RecordKind::ImageCollection => {
             render_image_collection_page(state, session, id, &empty_page_query(), error, status)

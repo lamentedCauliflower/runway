@@ -9,6 +9,7 @@ use axum::http::StatusCode;
 use axum::http::header::{self, HeaderValue};
 use axum::response::{Html, IntoResponse, Response};
 use runway_storage::admin::{AdminImage, RecordKind};
+use runway_storage::{CollectionId, DesignerId};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -209,8 +210,16 @@ async fn record_exists(
     id: i64,
 ) -> Result<bool, anyhow::Error> {
     match kind {
-        RecordKind::Designer => Ok(state.storage.admin_designer(id).await?.is_some()),
-        RecordKind::Collection => Ok(state.storage.admin_collection(id).await?.is_some()),
+        RecordKind::Designer => Ok(state
+            .storage
+            .admin_designer(DesignerId::new(id))
+            .await?
+            .is_some()),
+        RecordKind::Collection => Ok(state
+            .storage
+            .admin_collection(CollectionId::new(id))
+            .await?
+            .is_some()),
         RecordKind::ImageCollection => {
             Ok(state.storage.admin_image_collection(id).await?.is_some())
         }
