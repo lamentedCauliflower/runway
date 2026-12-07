@@ -4,10 +4,14 @@
 //! Designers, Collections and Image Collections, enqueuing the Fetches they
 //! need, and the catalogue reads the Worker and its tests use.
 
-use anyhow::{Context, Result, bail};
 use aws_sdk_s3::Client as S3;
 use aws_sdk_s3::config::{Credentials, Region};
+use aws_sdk_s3::error::SdkError;
+use aws_sdk_s3::operation::create_bucket::CreateBucketError;
+use aws_sdk_s3::operation::get_object::GetObjectError;
+use aws_sdk_s3::operation::put_object::PutObjectError;
 use aws_sdk_s3::primitives::ByteStream;
+use aws_sdk_s3::primitives::ByteStreamError;
 use chrono::{DateTime, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
@@ -46,6 +50,66 @@ impl std::fmt::Debug for Settings {
             .finish()
     }
 }
+
+/// Why a storage operation failed.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The database could not be read or written.
+    #[error("{operation}")]
+    Database {
+        /// The step that failed, for the log line.
+        operation: String,
+        /// What Postgres said.
+        #[source]
+        source: sqlx::Error,
+    },
+    /// The S3 bucket could not be ensured.
+    #[error("ensuring the bucket {bucket}")]
+    Bucket {
+        bucket: String,
+        #[source]
+        source: Box<SdkError<CreateBucketError>>,
+    },
+    /// An object could not be put into S3.
+    #[error("putting the object {key}")]
+    PutObject {
+        key: String,
+        #[source]
+        source: Box<SdkError<PutObjectError>>,
+    },
+    /// An object could not be read from S3.
+    #[error("getting the object {key}")]
+    GetObject {
+        key: String,
+        #[source]
+        source: Box<SdkError<GetObjectError>>,
+    },
+    /// A stored object's body could not be read.
+    #[error("reading the object {key}")]
+    ReadObject {
+        key: String,
+        #[source]
+        source: ByteStreamError,
+    },
+    /// A Rendition with no bytes was offered.
+    #[error("cannot store an empty {kind:?} Rendition")]
+    EmptyRendition { kind: RenditionKind },
+    /// The migrations could not be applied.
+    #[error("applying the embedded migrations")]
+    Migrate(#[source] sqlx::migrate::MigrateError),
+}
+
+impl Error {
+    fn database(operation: impl Into<String>) -> impl FnOnce(sqlx::Error) -> Self {
+        move |source| Self::Database {
+            operation: operation.into(),
+            source,
+        }
+    }
+}
+
+/// The crate's result type, with [`Error`] as the default error.
+type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// The four terms a Season may add to its year, or the year alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
@@ -377,7 +441,7 @@ impl Storage {
         let pool = PgPoolOptions::new()
             .connect(&settings.database_url)
             .await
-            .context("connecting to Postgres")?;
+            .map_err(Error::database("connecting to Postgres"))?;
         let credentials = Credentials::new(
             &settings.s3_access_key_id,
             settings.s3_secret_access_key.expose_secret(),
@@ -415,8 +479,10 @@ impl Storage {
             {
                 Ok(())
             }
-            Err(err) => Err(anyhow::Error::new(err))
-                .with_context(|| format!("ensuring the bucket {}", self.bucket)),
+            Err(source) => Err(Error::Bucket {
+                bucket: self.bucket.clone(),
+                source: Box::new(source),
+            }),
         }
     }
 
@@ -429,14 +495,17 @@ impl Storage {
         )
         .fetch_one(&self.pool)
         .await
-        .with_context(|| format!("registering the Source {name}"))
+        .map_err(|source| Error::Database {
+            operation: format!("registering the Source {name}"),
+            source,
+        })
     }
 
     pub async fn list_sources(&self) -> Result<Vec<String>> {
         sqlx::query_scalar!("SELECT name::text AS \"name!\" FROM source ORDER BY name")
             .fetch_all(&self.pool)
             .await
-            .context("listing the Sources")
+            .map_err(Error::database("listing the Sources"))
     }
 
     /// Store one listing row's Image Collection, with its Designer and
@@ -452,7 +521,7 @@ impl Storage {
             .pool
             .begin()
             .await
-            .context("starting a Discovery transaction")?;
+            .map_err(Error::database("starting a Discovery transaction"))?;
         let designer_id = upsert_designer(&mut tx, source_id, &descriptor.designer_name).await?;
         let collection_id = upsert_collection(&mut tx, source_id, designer_id, descriptor).await?;
         let image_collection_id =
@@ -467,7 +536,7 @@ impl Storage {
         .await?;
         tx.commit()
             .await
-            .context("committing a Discovery transaction")
+            .map_err(Error::database("committing a Discovery transaction"))
     }
 
     /// Every surviving Designer, in normalised name order.
@@ -480,7 +549,7 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .context("reading the Designers")
+        .map_err(Error::database("reading the Designers"))
     }
 
     /// One surviving Designer's surviving Collections.
@@ -504,7 +573,10 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .with_context(|| format!("reading Designer {designer_id}'s Collections"))?;
+        .map_err(|source| Error::Database {
+            operation: format!("reading Designer {designer_id}'s Collections"),
+            source,
+        })?;
         Ok(rows
             .into_iter()
             .map(|row| Collection {
@@ -548,7 +620,10 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .with_context(|| format!("reading Collection {collection_id}'s Image Collections"))?;
+        .map_err(|source| Error::Database {
+            operation: format!("reading Collection {collection_id}'s Image Collections"),
+            source,
+        })?;
         Ok(rows
             .into_iter()
             .map(|row| ImageCollection {
@@ -586,7 +661,7 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .context("reading the due Image Collection rechecks")?;
+        .map_err(Error::database("reading the due Image Collection rechecks"))?;
         Ok(rows
             .into_iter()
             .map(|row| DueRecheck {
@@ -621,7 +696,10 @@ impl Storage {
         )
         .fetch_optional(&self.pool)
         .await
-        .with_context(|| format!("enqueuing Image Collection {source_ref}'s recheck"))?;
+        .map_err(|source| Error::Database {
+            operation: format!("enqueuing Image Collection {source_ref}'s recheck"),
+            source,
+        })?;
         Ok(enqueued.is_some())
     }
 
@@ -633,13 +711,13 @@ impl Storage {
             .pool
             .begin()
             .await
-            .context("starting the failed Fetches' retry")?;
+            .map_err(Error::database("starting the failed Fetches' retry"))?;
         let enqueued = enqueue_failed_fetches(&mut tx, source_id)
             .await
-            .context("enqueuing the failed Fetches again")?;
+            .map_err(Error::database("enqueuing the failed Fetches again"))?;
         tx.commit()
             .await
-            .context("committing the failed Fetches' retry")?;
+            .map_err(Error::database("committing the failed Fetches' retry"))?;
         Ok(enqueued)
     }
 
@@ -655,7 +733,10 @@ impl Storage {
         )
         .execute(&self.pool)
         .await
-        .with_context(|| format!("enqueuing the listing page {url}"))?;
+        .map_err(|source| Error::Database {
+            operation: format!("enqueuing the listing page {url}"),
+            source,
+        })?;
         Ok(())
     }
 
@@ -669,7 +750,7 @@ impl Storage {
             .pool
             .begin()
             .await
-            .context("starting a claim transaction")?;
+            .map_err(Error::database("starting a claim transaction"))?;
         let claimed = sqlx::query_as!(
             ListingPageWork,
             r#"
@@ -698,8 +779,10 @@ impl Storage {
         )
         .fetch_optional(&mut *tx)
         .await
-        .context("claiming a listing page")?;
-        tx.commit().await.context("committing a claim")?;
+        .map_err(Error::database("claiming a listing page"))?;
+        tx.commit()
+            .await
+            .map_err(Error::database("committing a claim"))?;
         Ok(claimed)
     }
 
@@ -712,7 +795,10 @@ impl Storage {
         )
         .execute(&self.pool)
         .await
-        .with_context(|| format!("completing listing page work {id}"))?;
+        .map_err(|source| Error::Database {
+            operation: format!("completing listing page work {id}"),
+            source,
+        })?;
         Ok(())
     }
 
@@ -743,7 +829,10 @@ impl Storage {
         )
         .fetch_one(&self.pool)
         .await
-        .with_context(|| format!("failing listing page work {id}"))?;
+        .map_err(|source| Error::Database {
+            operation: format!("failing listing page work {id}"),
+            source,
+        })?;
         Ok(failed)
     }
 
@@ -759,7 +848,10 @@ impl Storage {
         )
         .execute(&self.pool)
         .await
-        .with_context(|| format!("releasing listing page work {id}"))?;
+        .map_err(|source| Error::Database {
+            operation: format!("releasing listing page work {id}"),
+            source,
+        })?;
         Ok(())
     }
 
@@ -772,7 +864,7 @@ impl Storage {
         )
         .fetch_one(&self.pool)
         .await
-        .context("counting the pending listing pages")?;
+        .map_err(Error::database("counting the pending listing pages"))?;
         Ok(pending > 0)
     }
 
@@ -786,7 +878,7 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .context("reading the pending listing pages")
+        .map_err(Error::database("reading the pending listing pages"))
     }
 
     /// Record that a listing's latest walk completed.
@@ -801,7 +893,10 @@ impl Storage {
         )
         .execute(&self.pool)
         .await
-        .with_context(|| format!("recording the completed {listing} walk"))?;
+        .map_err(|source| Error::Database {
+            operation: format!("recording the completed {listing} walk"),
+            source,
+        })?;
         Ok(())
     }
 
@@ -823,7 +918,7 @@ impl Storage {
         )
         .fetch_one(&self.pool)
         .await
-        .context("reading the completed listing walks")?;
+        .map_err(Error::database("reading the completed listing walks"))?;
         Ok(walked as usize == listings.len())
     }
 
@@ -858,7 +953,7 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .context("reading the stale listings")
+        .map_err(Error::database("reading the stale listings"))
     }
 
     /// Claim one pending Fetch under a lease, if there is one.
@@ -871,7 +966,7 @@ impl Storage {
             .pool
             .begin()
             .await
-            .context("starting a Fetch claim transaction")?;
+            .map_err(Error::database("starting a Fetch claim transaction"))?;
         let claimed = sqlx::query!(
             r#"
             WITH claimed AS (
@@ -900,9 +995,11 @@ impl Storage {
         )
         .fetch_optional(&mut *tx)
         .await
-        .context("claiming an Image Collection Fetch")?;
+        .map_err(Error::database("claiming an Image Collection Fetch"))?;
         let Some(claimed) = claimed else {
-            tx.commit().await.context("committing a Fetch claim")?;
+            tx.commit()
+                .await
+                .map_err(Error::database("committing a Fetch claim"))?;
             return Ok(None);
         };
         let mut work = ImageCollectionFetchWork {
@@ -920,8 +1017,12 @@ impl Storage {
         )
         .fetch_one(&mut *tx)
         .await
-        .context("reading the claimed Image Collection's URL")?;
-        tx.commit().await.context("committing a Fetch claim")?;
+        .map_err(Error::database(
+            "reading the claimed Image Collection's URL",
+        ))?;
+        tx.commit()
+            .await
+            .map_err(Error::database("committing a Fetch claim"))?;
         Ok(Some(work))
     }
 
@@ -934,7 +1035,10 @@ impl Storage {
         )
         .execute(&self.pool)
         .await
-        .with_context(|| format!("completing Image Collection Fetch work {id}"))?;
+        .map_err(|source| Error::Database {
+            operation: format!("completing Image Collection Fetch work {id}"),
+            source,
+        })?;
         Ok(())
     }
 
@@ -965,7 +1069,10 @@ impl Storage {
         )
         .fetch_one(&self.pool)
         .await
-        .with_context(|| format!("failing Image Collection Fetch work {id}"))?;
+        .map_err(|source| Error::Database {
+            operation: format!("failing Image Collection Fetch work {id}"),
+            source,
+        })?;
         Ok(failed)
     }
 
@@ -981,7 +1088,10 @@ impl Storage {
         )
         .execute(&self.pool)
         .await
-        .with_context(|| format!("releasing Image Collection Fetch work {id}"))?;
+        .map_err(|source| Error::Database {
+            operation: format!("releasing Image Collection Fetch work {id}"),
+            source,
+        })?;
         Ok(())
     }
 
@@ -994,7 +1104,7 @@ impl Storage {
         )
         .fetch_one(&self.pool)
         .await
-        .context("counting the pending Fetches")?;
+        .map_err(Error::database("counting the pending Fetches"))?;
         Ok(pending > 0)
     }
 
@@ -1010,11 +1120,9 @@ impl Storage {
         order_key: i64,
         images: &[ImageDescriptor],
     ) -> Result<usize> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .context("starting an Image Collection apply transaction")?;
+        let mut tx = self.pool.begin().await.map_err(Error::database(
+            "starting an Image Collection apply transaction",
+        ))?;
         let previous = sqlx::query_scalar!(
             r#"
             SELECT c.reported_count::integer AS "reported_count!"
@@ -1028,7 +1136,10 @@ impl Storage {
         )
         .fetch_optional(&mut *tx)
         .await
-        .with_context(|| format!("reading Image Collection {image_collection_ref}'s last count"))?;
+        .map_err(|source| Error::Database {
+            operation: format!("reading Image Collection {image_collection_ref}'s last count"),
+            source,
+        })?;
 
         // An unchanged count means nothing on the page moved, so leave the
         // Images alone and record only that the page was read again.
@@ -1045,12 +1156,13 @@ impl Storage {
             )
             .execute(&mut *tx)
             .await
-            .with_context(|| {
-                format!("recording Image Collection {image_collection_ref}'s check")
+            .map_err(|source| Error::Database {
+                operation: format!("recording Image Collection {image_collection_ref}'s check"),
+                source,
             })?;
-            tx.commit()
-                .await
-                .context("committing an unchanged Image Collection check")?;
+            tx.commit().await.map_err(Error::database(
+                "committing an unchanged Image Collection check",
+            ))?;
             return Ok(0);
         }
 
@@ -1058,7 +1170,7 @@ impl Storage {
         sqlx::query("SET CONSTRAINTS image_listed_position_excl DEFERRED")
             .execute(&mut *tx)
             .await
-            .context("deferring the Image position constraint")?;
+            .map_err(Error::database("deferring the Image position constraint"))?;
 
         sqlx::query!(
             "INSERT INTO image_collection_check
@@ -1075,7 +1187,10 @@ impl Storage {
         )
         .execute(&mut *tx)
         .await
-        .with_context(|| format!("recording Image Collection {image_collection_ref}'s check"))?;
+        .map_err(|source| Error::Database {
+            operation: format!("recording Image Collection {image_collection_ref}'s check"),
+            source,
+        })?;
 
         for (position, image) in images.iter().enumerate() {
             sqlx::query!(
@@ -1098,7 +1213,10 @@ impl Storage {
             )
             .execute(&mut *tx)
             .await
-            .with_context(|| format!("storing Image {}", image.source_ref))?;
+            .map_err(|source| Error::Database {
+                operation: format!("storing Image {}", image.source_ref),
+                source,
+            })?;
         }
 
         let seen = images
@@ -1118,7 +1236,10 @@ impl Storage {
         )
         .execute(&mut *tx)
         .await
-        .with_context(|| format!("unlisting dropped Images of {image_collection_ref}"))?;
+        .map_err(|source| Error::Database {
+            operation: format!("unlisting dropped Images of {image_collection_ref}"),
+            source,
+        })?;
 
         let enqueued = sqlx::query!(
             "INSERT INTO image_download_work (source_id, image_ref, order_key)
@@ -1139,12 +1260,15 @@ impl Storage {
         )
         .execute(&mut *tx)
         .await
-        .with_context(|| format!("enqueuing the downloads of {image_collection_ref}"))?
+        .map_err(|source| Error::Database {
+            operation: format!("enqueuing the downloads of {image_collection_ref}"),
+            source,
+        })?
         .rows_affected() as usize;
 
         tx.commit()
             .await
-            .context("committing an Image Collection apply")?;
+            .map_err(Error::database("committing an Image Collection apply"))?;
         Ok(enqueued)
     }
 
@@ -1158,7 +1282,7 @@ impl Storage {
             .pool
             .begin()
             .await
-            .context("starting a download claim transaction")?;
+            .map_err(Error::database("starting a download claim transaction"))?;
         let claimed = sqlx::query!(
             r#"
             WITH claimed AS (
@@ -1192,9 +1316,11 @@ impl Storage {
         )
         .fetch_optional(&mut *tx)
         .await
-        .context("claiming an Image download")?;
+        .map_err(Error::database("claiming an Image download"))?;
         let Some(claimed) = claimed else {
-            tx.commit().await.context("committing a download claim")?;
+            tx.commit()
+                .await
+                .map_err(Error::database("committing a download claim"))?;
             return Ok(None);
         };
         let image = sqlx::query!(
@@ -1205,8 +1331,10 @@ impl Storage {
         )
         .fetch_one(&mut *tx)
         .await
-        .context("reading the claimed Image's URL")?;
-        tx.commit().await.context("committing a download claim")?;
+        .map_err(Error::database("reading the claimed Image's URL"))?;
+        tx.commit()
+            .await
+            .map_err(Error::database("committing a download claim"))?;
         Ok(Some(ImageDownloadWork {
             id: claimed.id,
             image_id: image.id,
@@ -1226,7 +1354,10 @@ impl Storage {
         )
         .execute(&self.pool)
         .await
-        .with_context(|| format!("completing Image download work {id}"))?;
+        .map_err(|source| Error::Database {
+            operation: format!("completing Image download work {id}"),
+            source,
+        })?;
         Ok(())
     }
 
@@ -1257,7 +1388,10 @@ impl Storage {
         )
         .fetch_one(&self.pool)
         .await
-        .with_context(|| format!("failing Image download work {id}"))?;
+        .map_err(|source| Error::Database {
+            operation: format!("failing Image download work {id}"),
+            source,
+        })?;
         Ok(failed)
     }
 
@@ -1273,7 +1407,10 @@ impl Storage {
         )
         .execute(&self.pool)
         .await
-        .with_context(|| format!("releasing Image download work {id}"))?;
+        .map_err(|source| Error::Database {
+            operation: format!("releasing Image download work {id}"),
+            source,
+        })?;
         Ok(())
     }
 
@@ -1286,7 +1423,7 @@ impl Storage {
         )
         .fetch_one(&self.pool)
         .await
-        .context("counting the pending Image downloads")?;
+        .map_err(Error::database("counting the pending Image downloads"))?;
         Ok(pending > 0)
     }
 
@@ -1300,13 +1437,16 @@ impl Storage {
             .pool
             .begin()
             .await
-            .context("starting the failed downloads' retry")?;
-        let enqueued = enqueue_failed_downloads(&mut tx, source_id)
-            .await
-            .context("enqueuing the failed Image downloads again")?;
+            .map_err(Error::database("starting the failed downloads' retry"))?;
+        let enqueued =
+            enqueue_failed_downloads(&mut tx, source_id)
+                .await
+                .map_err(Error::database(
+                    "enqueuing the failed Image downloads again",
+                ))?;
         tx.commit()
             .await
-            .context("committing the failed downloads' retry")?;
+            .map_err(Error::database("committing the failed downloads' retry"))?;
         Ok(enqueued)
     }
 
@@ -1324,7 +1464,7 @@ impl Storage {
         )
         .fetch_one(&self.pool)
         .await
-        .context("counting the running work")?;
+        .map_err(Error::database("counting the running work"))?;
         Ok(running as usize)
     }
 
@@ -1344,7 +1484,7 @@ impl Storage {
         content_type: &str,
     ) -> Result<StoredRendition> {
         if bytes.is_empty() {
-            bail!("cannot store an empty {kind:?} Rendition");
+            return Err(Error::EmptyRendition { kind });
         }
         let sha256 = Sha256::digest(bytes);
         let key = object_key(&sha256);
@@ -1365,9 +1505,11 @@ impl Storage {
                 if err
                     .raw_response()
                     .is_some_and(|response| response.status().as_u16() == 412) => {}
-            Err(err) => {
-                return Err(anyhow::Error::new(err))
-                    .with_context(|| format!("putting the object {key}"));
+            Err(source) => {
+                return Err(Error::PutObject {
+                    key: key.clone(),
+                    source: Box::new(source),
+                });
             }
         }
 
@@ -1375,7 +1517,7 @@ impl Storage {
             .pool
             .begin()
             .await
-            .context("starting a Rendition transaction")?;
+            .map_err(Error::database("starting a Rendition transaction"))?;
         let object = sqlx::query!(
             "INSERT INTO stored_object
                  (sha256, byte_size, width, height, content_type)
@@ -1391,7 +1533,10 @@ impl Storage {
         )
         .execute(&mut *tx)
         .await
-        .with_context(|| format!("recording the stored object {key}"))?;
+        .map_err(|source| Error::Database {
+            operation: format!("recording the stored object {key}"),
+            source,
+        })?;
         let added = match object.rows_affected() {
             1 => bytes.len() as i64,
             _ => 0,
@@ -1410,10 +1555,13 @@ impl Storage {
         )
         .fetch_one(&mut *tx)
         .await
-        .with_context(|| format!("recording Image {image_id}'s {kind:?} Rendition"))?;
+        .map_err(|source| Error::Database {
+            operation: format!("recording Image {image_id}'s {kind:?} Rendition"),
+            source,
+        })?;
         tx.commit()
             .await
-            .context("committing a Rendition transaction")?;
+            .map_err(Error::database("committing a Rendition transaction"))?;
         Ok(StoredRendition {
             added_bytes: added,
             created,
@@ -1440,7 +1588,10 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .with_context(|| format!("reading Image {image_id}'s Renditions"))
+        .map_err(|source| Error::Database {
+            operation: format!("reading Image {image_id}'s Renditions"),
+            source,
+        })
     }
 
     /// A stored object's bytes, by the sha256 that names it.
@@ -1453,12 +1604,15 @@ impl Storage {
             .key(&key)
             .send()
             .await
-            .with_context(|| format!("getting the object {key}"))?;
+            .map_err(|source| Error::GetObject {
+                key: key.clone(),
+                source: Box::new(source),
+            })?;
         let bytes = response
             .body
             .collect()
             .await
-            .with_context(|| format!("reading the object {key}"))?;
+            .map_err(|source| Error::ReadObject { key, source })?;
         Ok(bytes.into_bytes().to_vec())
     }
 
@@ -1469,7 +1623,7 @@ impl Storage {
         )
         .fetch_one(&self.pool)
         .await
-        .context("reading the bytes stored")
+        .map_err(Error::database("reading the bytes stored"))
     }
 
     /// Whether an Admin has paused this Source's crawl (migration 0011). A row
@@ -1482,7 +1636,7 @@ impl Storage {
         )
         .fetch_one(&self.pool)
         .await
-        .context("reading the Source's pause")
+        .map_err(Error::database("reading the Source's pause"))
     }
 
     /// The Storage Budget an Admin set, if one is set; otherwise
@@ -1491,7 +1645,7 @@ impl Storage {
         sqlx::query_scalar!("SELECT budget::bigint AS \"budget!\" FROM storage_budget_override")
             .fetch_optional(&self.pool)
             .await
-            .context("reading the Storage Budget override")
+            .map_err(Error::database("reading the Storage Budget override"))
     }
 
     /// The progress counts whose tables stay small enough to read every time.
@@ -1518,7 +1672,7 @@ impl Storage {
         )
         .fetch_one(&self.pool)
         .await
-        .context("reading the progress counts")?;
+        .map_err(Error::database("reading the progress counts"))?;
         Ok(ProgressCounts {
             image_collections_discovered: row.image_collections_discovered,
             image_collections_fetched: row.image_collections_fetched,
@@ -1535,7 +1689,7 @@ impl Storage {
             .pool
             .begin()
             .await
-            .context("starting the Heartbeat transaction")?;
+            .map_err(Error::database("starting the Heartbeat transaction"))?;
         sqlx::query!(
             r#"
             INSERT INTO worker_heartbeat
@@ -1582,7 +1736,10 @@ impl Storage {
         )
         .execute(&mut *tx)
         .await
-        .with_context(|| format!("writing the Heartbeat of {instance_id}"))?;
+        .map_err(|source| Error::Database {
+            operation: format!("writing the Heartbeat of {instance_id}"),
+            source,
+        })?;
         match budget {
             Some(budget) => sqlx::query!(
                 "INSERT INTO worker_heartbeat_budget (instance_id, budget)
@@ -1593,16 +1750,24 @@ impl Storage {
             )
             .execute(&mut *tx)
             .await
-            .with_context(|| format!("writing the Heartbeat's budget of {instance_id}"))?,
+            .map_err(|source| Error::Database {
+                operation: format!("writing the Heartbeat's budget of {instance_id}"),
+                source,
+            })?,
             None => sqlx::query!(
                 "DELETE FROM worker_heartbeat_budget WHERE instance_id = $1::text::uuid",
                 instance_id.as_str()
             )
             .execute(&mut *tx)
             .await
-            .with_context(|| format!("removing the Heartbeat's budget of {instance_id}"))?,
+            .map_err(|source| Error::Database {
+                operation: format!("removing the Heartbeat's budget of {instance_id}"),
+                source,
+            })?,
         };
-        tx.commit().await.context("committing the Heartbeat")
+        tx.commit()
+            .await
+            .map_err(Error::database("committing the Heartbeat"))
     }
 
     /// The progress counts too large to repeat: the Images with a full
@@ -1632,7 +1797,7 @@ impl Storage {
         )
         .fetch_one(&self.pool)
         .await
-        .context("reading the catalogue counts")?;
+        .map_err(Error::database("reading the catalogue counts"))?;
         Ok(CatalogueCounts {
             images_stored: row.images_stored,
             listing_pages_failed: row.listing_pages_failed,
@@ -1662,7 +1827,10 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .with_context(|| format!("reading Image Collection {image_collection_id}'s Images"))
+        .map_err(|source| Error::Database {
+            operation: format!("reading Image Collection {image_collection_id}'s Images"),
+            source,
+        })
     }
 }
 
@@ -1690,7 +1858,10 @@ async fn upsert_designer(
     )
     .fetch_optional(&mut **conn)
     .await
-    .with_context(|| format!("finding the Designer named {name:?}"))?;
+    .map_err(|source| Error::Database {
+        operation: format!("finding the Designer named {name:?}"),
+        source,
+    })?;
 
     let designer_id = match survivor {
         Some(id) => id,
@@ -1700,7 +1871,10 @@ async fn upsert_designer(
         )
         .fetch_one(&mut **conn)
         .await
-        .with_context(|| format!("creating the Designer named {name:?}"))?,
+        .map_err(|source| Error::Database {
+            operation: format!("creating the Designer named {name:?}"),
+            source,
+        })?,
     };
 
     // firstVIEW wrote the name; keep it on the link, even if another row's
@@ -1715,7 +1889,10 @@ async fn upsert_designer(
     )
     .execute(&mut **conn)
     .await
-    .with_context(|| format!("linking Designer {designer_id} to its Source"))?;
+    .map_err(|source| Error::Database {
+        operation: format!("linking Designer {designer_id} to its Source"),
+        source,
+    })?;
     Ok(designer_id)
 }
 
@@ -1768,11 +1945,12 @@ async fn upsert_collection(
     )
     .fetch_optional(&mut **conn)
     .await
-    .with_context(|| {
-        format!(
+    .map_err(|source| Error::Database {
+        operation: format!(
             "finding {}'s {:?} Collection",
             descriptor.designer_name, descriptor.season
-        )
+        ),
+        source,
     })?;
 
     let collection_id = match survivor {
@@ -1788,7 +1966,10 @@ async fn upsert_collection(
             )
             .execute(&mut **conn)
             .await
-            .with_context(|| format!("attaching Collection {id} to Designer {designer_id}"))?;
+            .map_err(|source| Error::Database {
+                operation: format!("attaching Collection {id} to Designer {designer_id}"),
+                source,
+            })?;
             id
         }
         None => sqlx::query_scalar!(
@@ -1805,11 +1986,12 @@ async fn upsert_collection(
         )
         .fetch_one(&mut **conn)
         .await
-        .with_context(|| {
-            format!(
+        .map_err(|source| Error::Database {
+            operation: format!(
                 "creating {}'s {:?} Collection",
                 descriptor.designer_name, descriptor.season
-            )
+            ),
+            source,
         })?,
     };
 
@@ -1826,7 +2008,10 @@ async fn upsert_collection(
     )
     .execute(&mut **conn)
     .await
-    .with_context(|| format!("linking Collection {collection_id} to its Source"))?;
+    .map_err(|source| Error::Database {
+        operation: format!("linking Collection {collection_id} to its Source"),
+        source,
+    })?;
     Ok(collection_id)
 }
 
@@ -1847,7 +2032,10 @@ async fn set_collection_city(
     )
     .fetch_optional(&mut **conn)
     .await
-    .with_context(|| format!("reading Collection {collection_id}'s City"))?;
+    .map_err(|source| Error::Database {
+        operation: format!("reading Collection {collection_id}'s City"),
+        source,
+    })?;
 
     if let Some(existing) = existing {
         if existing.country != city.country || existing.name != city.name {
@@ -1870,7 +2058,10 @@ async fn set_collection_city(
     )
     .fetch_one(&mut **conn)
     .await
-    .with_context(|| format!("upserting the City {} in {}", city.name, city.country))?;
+    .map_err(|source| Error::Database {
+        operation: format!("upserting the City {} in {}", city.name, city.country),
+        source,
+    })?;
 
     sqlx::query!(
         "INSERT INTO collection_city (collection_id, city_id)
@@ -1881,7 +2072,10 @@ async fn set_collection_city(
     )
     .execute(&mut **conn)
     .await
-    .with_context(|| format!("giving Collection {collection_id} its City"))?;
+    .map_err(|source| Error::Database {
+        operation: format!("giving Collection {collection_id} its City"),
+        source,
+    })?;
     Ok(())
 }
 
@@ -1908,11 +2102,12 @@ async fn upsert_image_collection(
     )
     .fetch_one(&mut **conn)
     .await
-    .with_context(|| {
-        format!(
+    .map_err(|source| Error::Database {
+        operation: format!(
             "storing Image Collection {} for Collection {collection_id}",
             descriptor.source_ref
-        )
+        ),
+        source,
     })
 }
 
@@ -2017,7 +2212,10 @@ async fn enqueue_fetch(
     )
     .fetch_one(&mut **conn)
     .await
-    .with_context(|| format!("reading Image Collection {image_collection_id}'s check"))?;
+    .map_err(|source| Error::Database {
+        operation: format!("reading Image Collection {image_collection_id}'s check"),
+        source,
+    })?;
     if checked {
         return Ok(());
     }
@@ -2035,7 +2233,10 @@ async fn enqueue_fetch(
     )
     .execute(&mut **conn)
     .await
-    .with_context(|| format!("enqueuing Image Collection {image_collection_id}'s Fetch"))?;
+    .map_err(|source| Error::Database {
+        operation: format!("enqueuing Image Collection {image_collection_id}'s Fetch"),
+        source,
+    })?;
     Ok(())
 }
 
@@ -2053,6 +2254,7 @@ fn object_key(sha256: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::error::Error as _;
 
     fn settings() -> Settings {
         Settings {
@@ -2063,6 +2265,30 @@ mod tests {
             s3_access_key_id: "access-key".to_string(),
             s3_secret_access_key: "the-s3-secret".into(),
         }
+    }
+
+    #[test]
+    fn a_database_error_names_the_operation_and_keeps_its_cause() {
+        let error = Error::Database {
+            operation: "reading the Designers".to_string(),
+            source: sqlx::Error::RowNotFound,
+        };
+        assert_eq!(error.to_string(), "reading the Designers");
+        assert!(
+            error.source().is_some(),
+            "{error:?} keeps its database cause"
+        );
+    }
+
+    #[test]
+    fn an_empty_rendition_names_its_kind() {
+        let error = Error::EmptyRendition {
+            kind: RenditionKind::Thumbnail,
+        };
+        assert_eq!(
+            error.to_string(),
+            "cannot store an empty Thumbnail Rendition"
+        );
     }
 
     #[test]

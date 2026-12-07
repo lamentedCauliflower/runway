@@ -1088,7 +1088,7 @@ pub async fn rendition(
         .storage
         .rendition_bytes(&digest)
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(|error| ApiError::internal(error.into()))?;
     let mut response = Response::new(Body::from(bytes));
     set_caching(response.headers_mut(), &etag)?;
     response.headers_mut().insert(
