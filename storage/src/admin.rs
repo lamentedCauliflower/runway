@@ -37,7 +37,9 @@ pub enum PasswordError {
 ///
 /// # Errors
 ///
-/// Returns [`PasswordError::Random`] when a salt cannot be read, [`PasswordError::Salt`] when it cannot be encoded, and [`PasswordError::Hash`] when hashing fails.
+/// Returns [`PasswordError::Random`] when a salt cannot be read,
+/// [`PasswordError::Salt`] when it cannot be encoded, and
+/// [`PasswordError::Hash`] when hashing fails.
 pub fn hash_password(password: &str) -> Result<String, PasswordError> {
     let mut salt = [0u8; 16];
     getrandom::fill(&mut salt).map_err(PasswordError::Random)?;
@@ -197,7 +199,9 @@ impl Storage {
     ///
     /// # Errors
     ///
-    /// Returns [`CreateAdminError::InvalidLogin`] or [`CreateAdminError::TakenLogin`] when the login breaks the domain or is in use, and [`CreateAdminError::Database`] when a write fails.
+    /// Returns [`CreateAdminError::InvalidLogin`] or
+    /// [`CreateAdminError::TakenLogin`] when the login breaks the domain or is
+    /// in use, and [`CreateAdminError::Database`] when a write fails.
     pub async fn create_admin(
         &self,
         login: &str,
@@ -346,7 +350,8 @@ impl Storage {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Database`] when the rows cannot be read and [`Error::Storage`] when the Storage Budget cannot be read.
+    /// Returns [`Error::Database`] when the rows cannot be read and
+    /// [`Error::Storage`] when the Storage Budget cannot be read.
     pub async fn workers_dashboard(&self) -> Result<WorkersDashboard, Error> {
         sqlx::query!(
             "DELETE FROM worker_heartbeat
@@ -819,7 +824,9 @@ impl Storage {
     ///
     /// # Errors
     ///
-    /// Returns [`CreateAdminError::InvalidLogin`] or [`CreateAdminError::TakenLogin`] when the login breaks the domain or is in use, and [`CreateAdminError::Database`] when a read or write fails.
+    /// Returns [`CreateAdminError::InvalidLogin`] or
+    /// [`CreateAdminError::TakenLogin`] when the login breaks the domain or is
+    /// in use, and [`CreateAdminError::Database`] when a read or write fails.
     pub async fn create_admin_by(
         &self,
         actor_id: AdminId,
@@ -872,7 +879,10 @@ impl Storage {
     ///
     /// # Errors
     ///
-    /// Returns [`DisableAdminError::SelfDisable`], [`DisableAdminError::NotFound`], [`DisableAdminError::AlreadyDisabled`] or [`DisableAdminError::Declared`] when the Admin cannot be disabled, and [`DisableAdminError::Database`] when a write fails.
+    /// Returns [`DisableAdminError::SelfDisable`],
+    /// [`DisableAdminError::NotFound`], [`DisableAdminError::AlreadyDisabled`]
+    /// or [`DisableAdminError::Declared`] when the Admin cannot be disabled,
+    /// and [`DisableAdminError::Database`] when a write fails.
     pub async fn disable_admin(
         &self,
         actor_id: AdminId,
@@ -954,7 +964,8 @@ impl Storage {
     ///
     /// # Errors
     ///
-    /// Returns [`SourceControlError::NotFound`] for an unknown Source and [`SourceControlError::Database`] when a write fails.
+    /// Returns [`SourceControlError::NotFound`] for an unknown Source and
+    /// [`SourceControlError::Database`] when a write fails.
     pub async fn pause_source(
         &self,
         actor_id: AdminId,
@@ -970,7 +981,8 @@ impl Storage {
     ///
     /// # Errors
     ///
-    /// Returns [`SourceControlError::NotFound`] for an unknown Source and [`SourceControlError::Database`] when a write fails.
+    /// Returns [`SourceControlError::NotFound`] for an unknown Source and
+    /// [`SourceControlError::Database`] when a write fails.
     pub async fn resume_source(
         &self,
         actor_id: AdminId,
@@ -1153,7 +1165,11 @@ impl Storage {
     ///
     /// # Errors
     ///
-    /// Returns [`DesignerMergeError::NotFound`], [`DesignerMergeError::SelfMerge`], [`DesignerMergeError::AlreadyMerged`], [`DesignerMergeError::Cycle`] or [`DesignerMergeError::Hidden`] when the merge is refused, and [`DesignerMergeError::Database`] when a read or write fails.
+    /// Returns [`DesignerMergeError::NotFound`],
+    /// [`DesignerMergeError::SelfMerge`], [`DesignerMergeError::AlreadyMerged`]
+    /// or [`DesignerMergeError::Cycle`], [`DesignerMergeError::Hidden`] when
+    /// the merge is refused, and [`DesignerMergeError::Database`] when a read
+    /// or write fails.
     pub async fn merge_designers(
         &self,
         actor_id: AdminId,
@@ -1169,7 +1185,11 @@ impl Storage {
     ///
     /// # Errors
     ///
-    /// Returns [`DesignerMergeError::NotFound`], [`DesignerMergeError::SelfMerge`], [`DesignerMergeError::AlreadyMerged`], [`DesignerMergeError::Cycle`] or [`DesignerMergeError::Hidden`] when the merge is refused, and [`DesignerMergeError::Database`] when a read or write fails.
+    /// Returns [`DesignerMergeError::NotFound`],
+    /// [`DesignerMergeError::SelfMerge`], [`DesignerMergeError::AlreadyMerged`]
+    /// or [`DesignerMergeError::Cycle`], [`DesignerMergeError::Hidden`] when
+    /// the merge is refused, and [`DesignerMergeError::Database`] when a read
+    /// or write fails.
     pub async fn approve_merge_candidate(
         &self,
         actor_id: AdminId,
@@ -1581,7 +1601,9 @@ impl Storage {
     ///
     /// # Errors
     ///
-    /// Returns [`RejectMergeCandidateError::NotFound`] for an unknown Designer, [`RejectMergeCandidateError::SameDesigner`] when both ids match, and [`RejectMergeCandidateError::Database`] when a write fails.
+    /// Returns [`RejectMergeCandidateError::NotFound`] for an unknown Designer,
+    /// [`RejectMergeCandidateError::SameDesigner`] when both ids match, and
+    /// [`RejectMergeCandidateError::Database`] when a write fails.
     pub async fn reject_merge_candidate(
         &self,
         actor_id: AdminId,
@@ -1659,7 +1681,12 @@ impl Storage {
     ///
     /// # Errors
     ///
-    /// Returns [`CollectionMergeError::NotFound`], [`CollectionMergeError::SelfMerge`], [`CollectionMergeError::AlreadyMerged`], [`CollectionMergeError::Cycle`], [`CollectionMergeError::Hidden`] or [`CollectionMergeError::Mismatch`] when the merge is refused, and [`CollectionMergeError::Database`] when a read or write fails.
+    /// Returns [`CollectionMergeError::NotFound`],
+    /// [`CollectionMergeError::SelfMerge`],
+    /// [`CollectionMergeError::AlreadyMerged`],
+    /// [`CollectionMergeError::Cycle`], [`CollectionMergeError::Hidden`] or
+    /// [`CollectionMergeError::Mismatch`] when the merge is refused, and
+    /// [`CollectionMergeError::Database`] when a read or write fails.
     pub async fn merge_collections(
         &self,
         actor_id: AdminId,
@@ -2146,7 +2173,7 @@ impl Storage {
     ///
     /// # Errors
     ///
-    /// Returns [`RetryFailedWorkError::NotFound`] for an unknown unit and [`RetryFailedWorkError::Database`] when a read or write fails.
+    /// Returns [`RetryFailedWorkError::Database`] when a read or write fails.
     pub async fn retry_failed_work(
         &self,
         actor_id: AdminId,
@@ -2188,7 +2215,8 @@ impl Storage {
     ///
     /// # Errors
     ///
-    /// Returns [`RetryFailedWorkError::NotFound`] for an unknown unit and [`RetryFailedWorkError::Database`] when a read or write fails.
+    /// Returns [`RetryFailedWorkError::NotFound`] for an unknown unit and
+    /// [`RetryFailedWorkError::Database`] when a read or write fails.
     pub async fn retry_failed_work_unit(
         &self,
         actor_id: AdminId,
@@ -2674,7 +2702,11 @@ impl Storage {
     ///
     /// # Errors
     ///
-    /// Returns [`HideRecordError::NotFound`], [`HideRecordError::MergedInto`] or [`HideRecordError::InvalidReason`] when the record cannot be hidden, [`HideRecordError::Lookup`] when its Hide state cannot be read, and [`HideRecordError::Database`] when a write fails.
+    /// Returns [`HideRecordError::NotFound`],
+    /// [`HideRecordError::MergedInto`] or [`HideRecordError::InvalidReason`]
+    /// when the record cannot be hidden, [`HideRecordError::Lookup`] when its
+    /// Hide state cannot be read, and [`HideRecordError::Database`] when a
+    /// write fails.
     pub async fn hide_record(
         &self,
         actor_id: AdminId,
@@ -2813,7 +2845,9 @@ impl Storage {
     ///
     /// # Errors
     ///
-    /// Returns [`HideRecordError::NotFound`], [`HideRecordError::MergedInto`] or [`HideRecordError::InvalidReason`] when the record cannot be unhidden, [`HideRecordError::Lookup`] when its Hide state cannot be read, and [`HideRecordError::Database`] when a write fails.
+    /// Returns [`HideRecordError::NotFound`] when the record does not exist,
+    /// [`HideRecordError::Lookup`] when its Hide state cannot be read, and
+    /// [`HideRecordError::Database`] when a write fails.
     pub async fn unhide_record(
         &self,
         actor_id: AdminId,

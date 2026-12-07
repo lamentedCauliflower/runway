@@ -588,7 +588,8 @@ pub struct DueRecheck {
     pub season: Season,
 }
 
-/// The catalogue's Postgres pool and S3 client.
+/// The catalogue's Postgres pool, its S3 client, and the bucket its objects
+/// live in.
 #[derive(Debug, Clone)]
 pub struct Storage {
     pool: PgPool,
