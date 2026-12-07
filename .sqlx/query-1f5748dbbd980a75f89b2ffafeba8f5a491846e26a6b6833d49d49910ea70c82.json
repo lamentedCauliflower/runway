@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT merged_into_id FROM designer WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "merged_into_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "designer",
+            "name": "merged_into_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "1f5748dbbd980a75f89b2ffafeba8f5a491846e26a6b6833d49d49910ea70c82"
+}

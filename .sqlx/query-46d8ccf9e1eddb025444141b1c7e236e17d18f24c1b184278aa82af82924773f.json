@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT merged_into_id FROM collection WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "merged_into_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "collection",
+            "name": "merged_into_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "46d8ccf9e1eddb025444141b1c7e236e17d18f24c1b184278aa82af82924773f"
+}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM api_key_declared WHERE api_key_id <> ALL($1::bigint[])",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "08e6c55f6a49ba4d4b907ff5d17ac683cab23204686b31156d95de1150e45b56"
+}

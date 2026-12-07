@@ -1,0 +1,53 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO admin_action (admin_id, kind)\n             VALUES ($1, $2::admin_action_kind)\n             RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "admin_action",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        {
+          "Custom": {
+            "name": "admin_action_kind",
+            "kind": {
+              "Enum": [
+                "admin_created",
+                "admin_disabled",
+                "client_registered",
+                "api_key_issued",
+                "api_key_revoked",
+                "source_paused",
+                "source_resumed",
+                "storage_budget_set",
+                "storage_budget_cleared",
+                "failed_work_retried",
+                "record_hidden",
+                "record_unhidden",
+                "merge_candidate_approved",
+                "merge_candidate_rejected",
+                "designers_merged",
+                "collections_merged"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "00c0f41823e414cf24011736b2bde2ce0c5fed695a2b264a101d427b592c637a"
+}

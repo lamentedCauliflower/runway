@@ -1,0 +1,45 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH RECURSIVE\n                survivor_chain (id, merged_into_id) AS (\n                    SELECT d.id, d.merged_into_id\n                      FROM designer d\n                     WHERE d.id = (SELECT designer_id FROM collection WHERE id = $1)\n                    UNION\n                    SELECT d.id, d.merged_into_id\n                      FROM designer d\n                      JOIN survivor_chain c ON d.id = c.merged_into_id\n                ),\n                merged_chain (id, merged_into_id) AS (\n                    SELECT d.id, d.merged_into_id\n                      FROM designer d\n                     WHERE d.id = (SELECT designer_id FROM collection WHERE id = $2)\n                    UNION\n                    SELECT d.id, d.merged_into_id\n                      FROM designer d\n                      JOIN merged_chain c ON d.id = c.merged_into_id\n                )\n            SELECT s.season_year = m.season_year\n                   AND s.season_term = m.season_term AS same_season,\n                   s.category = m.category AS same_category,\n                   s.gender = m.gender AS same_gender,\n                   (SELECT id FROM survivor_chain WHERE merged_into_id IS NULL)\n                     = (SELECT id FROM merged_chain WHERE merged_into_id IS NULL)\n                     AS same_designer\n              FROM collection s, collection m\n             WHERE s.id = $1 AND m.id = $2\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "same_season",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "same_category",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "same_gender",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "same_designer",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "ab5aa8d795360c564f6b982068d43e0368921623b9e14b9fb7a1233c747a74fa"
+}
