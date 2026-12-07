@@ -14,6 +14,7 @@ chrono.workspace = true
 secrecy.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
+thiserror.workspace = true
 tokio = { workspace = true, features = ["time"] }
 tracing.workspace = true
 uuid.workspace = true

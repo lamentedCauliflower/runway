@@ -16,18 +16,30 @@ use crate::{Storage, WorkQueue};
 const DUMMY_HASH: &str =
     "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$c29tZWhhc2hzb21laGFzaA";
 
+/// Why a password could not be hashed.
+#[derive(Debug, thiserror::Error)]
+pub enum PasswordError {
+    /// Random bytes for the salt could not be read.
+    #[error("reading random bytes for a salt")]
+    Random(#[source] getrandom::Error),
+    /// The salt could not be encoded.
+    #[error("encoding a salt")]
+    Salt(#[source] argon2::password_hash::Error),
+    /// The password could not be hashed.
+    #[error("hashing the password")]
+    Hash(#[source] argon2::password_hash::Error),
+}
+
 /// Hash a password with argon2id and the crate's defaults, which fit 0008's
 /// `argon2id_phc` domain.
-pub fn hash_password(password: &str) -> Result<String> {
+pub fn hash_password(password: &str) -> Result<String, PasswordError> {
     let mut salt = [0u8; 16];
-    getrandom::fill(&mut salt)
-        .map_err(|error| anyhow::anyhow!("reading random bytes for a salt: {error}"))?;
-    let salt = SaltString::encode_b64(&salt)
-        .map_err(|error| anyhow::anyhow!("encoding a salt: {error}"))?;
+    getrandom::fill(&mut salt).map_err(PasswordError::Random)?;
+    let salt = SaltString::encode_b64(&salt).map_err(PasswordError::Salt)?;
     Argon2::default()
         .hash_password(password.as_bytes(), &salt)
         .map(|hash| hash.to_string())
-        .map_err(|error| anyhow::anyhow!("hashing the password: {error}"))
+        .map_err(PasswordError::Hash)
 }
 
 /// Without an existing Admin row, a login is verified against [`DUMMY_HASH`]
@@ -3600,5 +3612,22 @@ fn admin_rendition(
             })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as _;
+
+    #[test]
+    fn a_password_error_keeps_the_hashing_cause() {
+        let salt = PasswordError::Salt(argon2::password_hash::Error::Password);
+        assert_eq!(salt.to_string(), "encoding a salt");
+        assert!(salt.source().is_some(), "a salt error keeps its cause");
+
+        let hash = PasswordError::Hash(argon2::password_hash::Error::PhcStringField);
+        assert_eq!(hash.to_string(), "hashing the password");
+        assert!(hash.source().is_some(), "a hash error keeps its cause");
     }
 }
