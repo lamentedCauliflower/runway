@@ -118,6 +118,7 @@ pub fn router(storage: Storage, openapi: OpenApi, cors: CorsLayer, public_url: S
         .route("/v1/docs", get(docs));
     standard_layers(protected.merge(public).layer(cors).with_state(state))
 }
+
 /// The Admin Console. Sign-in, its document and the vendored htmx are public;
 /// every other request goes through the session and, when it changes state
 /// with the cookie, the CSRF token.
