@@ -4,8 +4,6 @@
 //! suffix: `KB`, `MB`, `GB`, `TB` are powers of 1000, and `KiB`, `MiB`, `GiB`,
 //! `TiB` are powers of 1024. Unset means no limit. The Admin Console's budget form and JSON API parse with [`parse`], so an Admin can set exactly what the Worker accepts in its environment.
 
-use anyhow::{Context, Result};
-
 const UNITS: [(&str, u64); 8] = [
     ("KiB", 1 << 10),
     ("MiB", 1 << 20),
@@ -20,34 +18,67 @@ const UNITS: [(&str, u64); 8] = [
 /// The environment variable the budget comes from.
 pub const VARIABLE: &str = "RUNWAY_STORAGE_BUDGET";
 
-/// The budget from `RUNWAY_STORAGE_BUDGET`, in bytes; `None` when unset.
-pub fn from_env() -> Result<Option<i64>> {
-    from_value(std::env::var("RUNWAY_STORAGE_BUDGET"))
+/// Why a Storage Budget could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The value is not a whole number with a known unit.
+    #[error("{value:?} is not a whole number of bytes")]
+    WholeNumber {
+        value: String,
+        #[source]
+        source: std::num::ParseIntError,
+    },
+    /// The value times its unit is more than `i64::MAX` bytes.
+    #[error("{value:?} is too large a Storage Budget")]
+    TooLarge { value: String },
+    /// `RUNWAY_STORAGE_BUDGET` holds a value [`parse`] refuses.
+    #[error("{VARIABLE} is not a byte size: {value}")]
+    NotAByteSize {
+        value: String,
+        #[source]
+        source: Box<Error>,
+    },
+    /// `RUNWAY_STORAGE_BUDGET` holds text that is not UTF-8.
+    #[error("reading {VARIABLE}")]
+    Environment(#[source] std::env::VarError),
 }
 
-fn from_value(value: std::result::Result<String, std::env::VarError>) -> Result<Option<i64>> {
+/// The budget from `RUNWAY_STORAGE_BUDGET`, in bytes; `None` when unset.
+pub fn from_env() -> Result<Option<i64>, Error> {
+    from_value(std::env::var(VARIABLE))
+}
+
+fn from_value(
+    value: std::result::Result<String, std::env::VarError>,
+) -> Result<Option<i64>, Error> {
     match value {
         Ok(value) => parse(&value)
             .map(Some)
-            .with_context(|| format!("{VARIABLE} is not a byte size: {value}")),
+            .map_err(|source| Error::NotAByteSize {
+                value,
+                source: Box::new(source),
+            }),
         Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(err) => Err(err).with_context(|| format!("reading {VARIABLE}")),
+        Err(source) => Err(Error::Environment(source)),
     }
 }
 
 /// A whole number, then an optional unit; no unit means bytes.
-pub fn parse(value: &str) -> Result<i64> {
+pub fn parse(value: &str) -> Result<i64, Error> {
     let (digits, unit) = UNITS
         .iter()
         .find_map(|(suffix, unit)| Some((value.strip_suffix(suffix)?, *unit)))
         .unwrap_or((value, 1));
-    let count: u64 = digits
-        .parse()
-        .with_context(|| format!("{value:?} is not a whole number of bytes"))?;
+    let count: u64 = digits.parse().map_err(|source| Error::WholeNumber {
+        value: value.to_string(),
+        source,
+    })?;
     let bytes = count
         .checked_mul(unit)
         .filter(|bytes| *bytes <= i64::MAX as u64)
-        .with_context(|| format!("{value:?} is too large a Storage Budget"))?;
+        .ok_or_else(|| Error::TooLarge {
+            value: value.to_string(),
+        })?;
     Ok(bytes as i64)
 }
 

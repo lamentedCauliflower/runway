@@ -455,7 +455,7 @@ pub async fn create_admin_form(
     }
     let hash = match admin::hash_password(request.password.expose_secret()) {
         Ok(hash) => hash,
-        Err(err) => return ApiError::internal(err).into_response(),
+        Err(err) => return ApiError::internal(err.into()).into_response(),
     };
     match state
         .storage
@@ -608,7 +608,7 @@ impl BudgetValue {
             Self::Bytes(bytes) => {
                 anyhow::bail!("{bytes:?} is not a byte size: a Storage Budget is at least zero")
             }
-            Self::Size(size) => budget::parse(&size),
+            Self::Size(size) => budget::parse(&size).map_err(anyhow::Error::from),
         }
     }
 }
@@ -846,7 +846,7 @@ pub async fn post_admin(
     }
     let hash = match admin::hash_password(request.password.expose_secret()) {
         Ok(hash) => hash,
-        Err(err) => return ApiError::internal(err).into_response(),
+        Err(err) => return ApiError::internal(err.into()).into_response(),
     };
     match state
         .storage

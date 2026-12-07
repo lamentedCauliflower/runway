@@ -1,7 +1,6 @@
 //! Clients and their API keys as the Admin Console administers them. Every
 //! change writes its audit entry (0022) in the same transaction.
 
-use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
@@ -48,116 +47,76 @@ pub struct IssuedApiKey {
     pub secret: SecretString,
 }
 
+/// Why reading the Clients, their keys, or a fresh key failed.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The Client rows could not be read.
+    #[error("reading the Clients")]
+    Clients(#[source] sqlx::Error),
+    /// The API key rows could not be read.
+    #[error("reading the API keys")]
+    ApiKeys(#[source] sqlx::Error),
+    /// Random bytes for a fresh key could not be read.
+    #[error("reading random bytes")]
+    Random(#[source] getrandom::Error),
+}
+
 /// Why a Client could not be registered.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum RegisterClientError {
     /// The name does not match the `client_name` domain.
+    #[error(
+        "the Client name {0:?} is invalid: use one lower-case letter, then up to 62 of a-z, 0-9, '_' or '-'"
+    )]
     InvalidName(String),
     /// Another Client already has the name.
+    #[error("the Client name {0:?} is already taken")]
     TakenName(String),
-    Other(anyhow::Error),
-}
-
-impl std::fmt::Display for RegisterClientError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidName(name) => write!(
-                f,
-                "the Client name {name:?} is invalid: use one lower-case letter, then up to 62 of a-z, 0-9, '_' or '-'"
-            ),
-            Self::TakenName(name) => write!(f, "the Client name {name:?} is already taken"),
-            Self::Other(_) => write!(f, "registering the Client failed"),
-        }
-    }
-}
-
-impl std::error::Error for RegisterClientError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Other(error) => Some(error.as_ref()),
-            _ => None,
-        }
-    }
+    /// The database could not be written.
+    #[error("registering the Client failed")]
+    Database(#[source] sqlx::Error),
 }
 
 /// Why an API key could not be issued.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum IssueApiKeyError {
     /// No Client has this id.
+    #[error("no Client has that id")]
     NotFound,
     /// The configuration declares the Client, so its keys are set there.
+    #[error("the Client is Declared: its keys are set in the configuration, not here")]
     Declared,
-    Other(anyhow::Error),
-}
-
-impl std::fmt::Display for IssueApiKeyError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotFound => write!(f, "no Client has that id"),
-            Self::Declared => write!(
-                f,
-                "the Client is Declared: its keys are set in the configuration, not here"
-            ),
-            Self::Other(_) => write!(f, "issuing the API key failed"),
-        }
-    }
-}
-
-impl std::error::Error for IssueApiKeyError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Other(error) => Some(error.as_ref()),
-            _ => None,
-        }
-    }
+    /// The database could not be read or written.
+    #[error("issuing the API key failed")]
+    Database(#[source] sqlx::Error),
+    /// A fresh key could not be read.
+    #[error("issuing the API key failed")]
+    Random(#[source] Error),
 }
 
 /// Why an API key could not be revoked.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum RevokeApiKeyError {
     /// No API key has this id.
+    #[error("no API key has that id")]
     NotFound,
     /// The key is revoked already, and a revocation is final.
+    #[error("that API key is revoked already")]
     AlreadyRevoked,
     /// The configuration declares the key, so only leaving it revokes it.
+    #[error("the API key is Declared: only leaving the configuration revokes it")]
     Declared,
-    Other(anyhow::Error),
-}
-
-impl std::fmt::Display for RevokeApiKeyError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotFound => write!(f, "no API key has that id"),
-            Self::AlreadyRevoked => write!(f, "that API key is revoked already"),
-            Self::Declared => write!(
-                f,
-                "the API key is Declared: only leaving the configuration revokes it"
-            ),
-            Self::Other(_) => write!(f, "revoking the API key failed"),
-        }
-    }
-}
-
-impl std::error::Error for RevokeApiKeyError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Other(error) => Some(error.as_ref()),
-            _ => None,
-        }
-    }
-}
-
-fn other(error: sqlx::Error) -> anyhow::Error {
-    anyhow::Error::new(error)
+    /// The database could not be written.
+    #[error("revoking the API key failed")]
+    Database(#[source] sqlx::Error),
 }
 
 /// A fresh API key: 32 random bytes as 43 characters of URL-safe base64
 /// without padding. The Console's issuance and `runway-api generate-key` share
 /// it, so both stay one format.
-pub fn generate_api_key() -> Result<String> {
+pub fn generate_api_key() -> Result<String, Error> {
     let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes)
-        .map_err(|error| anyhow::anyhow!("reading random bytes: {error}"))?;
+    getrandom::fill(&mut bytes).map_err(Error::Random)?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
@@ -173,7 +132,7 @@ impl Storage {
             .pool
             .begin()
             .await
-            .map_err(|error| RegisterClientError::Other(other(error)))?;
+            .map_err(RegisterClientError::Database)?;
         let created = sqlx::query!(
             "INSERT INTO client (name) VALUES ($1::text) RETURNING id, created_at",
             name
@@ -184,9 +143,9 @@ impl Storage {
             sqlx::Error::Database(database) => match database.constraint() {
                 Some("client_name_key") => RegisterClientError::TakenName(name.to_string()),
                 Some("client_name_format") => RegisterClientError::InvalidName(name.to_string()),
-                _ => RegisterClientError::Other(other(error)),
+                _ => RegisterClientError::Database(error),
             },
-            _ => RegisterClientError::Other(other(error)),
+            _ => RegisterClientError::Database(error),
         })?;
         let action: i64 = sqlx::query_scalar!(
             "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'client_registered')
@@ -195,7 +154,7 @@ impl Storage {
         )
         .fetch_one(&mut *tx)
         .await
-        .map_err(|error| RegisterClientError::Other(other(error)))?;
+        .map_err(RegisterClientError::Database)?;
         sqlx::query!(
             "INSERT INTO admin_action_client (action_id, client_id) VALUES ($1, $2)",
             action,
@@ -203,10 +162,8 @@ impl Storage {
         )
         .execute(&mut *tx)
         .await
-        .map_err(|error| RegisterClientError::Other(other(error)))?;
-        tx.commit()
-            .await
-            .map_err(|error| RegisterClientError::Other(other(error)))?;
+        .map_err(RegisterClientError::Database)?;
+        tx.commit().await.map_err(RegisterClientError::Database)?;
         Ok(Client {
             id: created.id,
             name: name.to_string(),
@@ -224,7 +181,7 @@ impl Storage {
         actor_id: i64,
         client_id: i64,
     ) -> Result<IssuedApiKey, IssueApiKeyError> {
-        let secret = generate_api_key().map_err(IssueApiKeyError::Other)?;
+        let secret = generate_api_key().map_err(IssueApiKeyError::Random)?;
         let prefix = secret[..8].to_string();
         let hash = Sha256::digest(secret.as_bytes()).to_vec();
 
@@ -232,7 +189,7 @@ impl Storage {
             .pool
             .begin()
             .await
-            .map_err(|error| IssueApiKeyError::Other(other(error)))?;
+            .map_err(IssueApiKeyError::Database)?;
         let state = sqlx::query!(
             r#"
             SELECT EXISTS (SELECT 1 FROM client WHERE id = $1) AS "exists!",
@@ -243,7 +200,7 @@ impl Storage {
         )
         .fetch_one(&mut *tx)
         .await
-        .map_err(|error| IssueApiKeyError::Other(other(error)))?;
+        .map_err(IssueApiKeyError::Database)?;
         if !state.exists {
             return Err(IssueApiKeyError::NotFound);
         }
@@ -259,7 +216,7 @@ impl Storage {
         )
         .fetch_one(&mut *tx)
         .await
-        .map_err(|error| IssueApiKeyError::Other(other(error)))?;
+        .map_err(IssueApiKeyError::Database)?;
         let action: i64 = sqlx::query_scalar!(
             "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'api_key_issued')
              RETURNING id",
@@ -267,7 +224,7 @@ impl Storage {
         )
         .fetch_one(&mut *tx)
         .await
-        .map_err(|error| IssueApiKeyError::Other(other(error)))?;
+        .map_err(IssueApiKeyError::Database)?;
         sqlx::query!(
             "INSERT INTO admin_action_api_key (action_id, api_key_id) VALUES ($1, $2)",
             action,
@@ -275,10 +232,8 @@ impl Storage {
         )
         .execute(&mut *tx)
         .await
-        .map_err(|error| IssueApiKeyError::Other(other(error)))?;
-        tx.commit()
-            .await
-            .map_err(|error| IssueApiKeyError::Other(other(error)))?;
+        .map_err(IssueApiKeyError::Database)?;
+        tx.commit().await.map_err(IssueApiKeyError::Database)?;
         Ok(IssuedApiKey {
             key: ApiKey {
                 id: created.id,
@@ -304,7 +259,7 @@ impl Storage {
             .pool
             .begin()
             .await
-            .map_err(|error| RevokeApiKeyError::Other(other(error)))?;
+            .map_err(RevokeApiKeyError::Database)?;
         let state = sqlx::query!(
             r#"
             SELECT EXISTS (SELECT 1 FROM api_key k WHERE k.id = $1) AS "exists!",
@@ -317,7 +272,7 @@ impl Storage {
         )
         .fetch_one(&mut *tx)
         .await
-        .map_err(|error| RevokeApiKeyError::Other(other(error)))?;
+        .map_err(RevokeApiKeyError::Database)?;
         if !state.exists {
             return Err(RevokeApiKeyError::NotFound);
         }
@@ -342,7 +297,7 @@ impl Storage {
                     return RevokeApiKeyError::Declared;
                 }
             }
-            RevokeApiKeyError::Other(other(error))
+            RevokeApiKeyError::Database(error)
         })?;
         let action: i64 = sqlx::query_scalar!(
             "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'api_key_revoked')
@@ -351,7 +306,7 @@ impl Storage {
         )
         .fetch_one(&mut *tx)
         .await
-        .map_err(|error| RevokeApiKeyError::Other(other(error)))?;
+        .map_err(RevokeApiKeyError::Database)?;
         sqlx::query!(
             "INSERT INTO admin_action_api_key (action_id, api_key_id) VALUES ($1, $2)",
             action,
@@ -359,15 +314,13 @@ impl Storage {
         )
         .execute(&mut *tx)
         .await
-        .map_err(|error| RevokeApiKeyError::Other(other(error)))?;
-        tx.commit()
-            .await
-            .map_err(|error| RevokeApiKeyError::Other(other(error)))?;
+        .map_err(RevokeApiKeyError::Database)?;
+        tx.commit().await.map_err(RevokeApiKeyError::Database)?;
         Ok(())
     }
 
     /// Every Client and its keys, by name, with revoked keys marked.
-    pub async fn clients(&self) -> Result<Vec<Client>> {
+    pub async fn clients(&self) -> Result<Vec<Client>, Error> {
         let clients = sqlx::query!(
             r#"
             SELECT c.id AS "id!",
@@ -381,7 +334,7 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .context("reading the Clients")?;
+        .map_err(Error::Clients)?;
         let keys = sqlx::query!(
             r#"
             SELECT k.id AS "id!",
@@ -398,7 +351,7 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .context("reading the API keys")?;
+        .map_err(Error::ApiKeys)?;
 
         let mut clients: Vec<Client> = clients
             .into_iter()

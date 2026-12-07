@@ -6,12 +6,11 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Context, Result, bail};
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::{Postgres, Transaction};
 
 use crate::Storage;
-use crate::admin::{hash_password, verify_password};
+use crate::admin::{self, hash_password, verify_password};
 
 /// An Admin the host's configuration declares, with the password its
 /// credential holds.
@@ -49,6 +48,42 @@ pub struct Changes {
     pub keys_undeclared: usize,
 }
 
+/// Why reconciling the Declared records failed.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The database could not be read or written.
+    #[error("{operation}")]
+    Database {
+        operation: String,
+        #[source]
+        source: sqlx::Error,
+    },
+    /// A Declared Admin's password could not be hashed.
+    #[error("hashing a Declared Admin's password")]
+    Hashing(#[from] admin::PasswordError),
+    /// The task hashing a Declared Admin's password failed.
+    #[error("hashing a Declared Admin's password")]
+    HashingTask(#[source] tokio::task::JoinError),
+    /// The task verifying a Declared Admin's password failed.
+    #[error("verifying a Declared Admin's password")]
+    Verifying(#[source] tokio::task::JoinError),
+    /// The declared key belongs to another Client.
+    #[error("the declared API key {prefix} belongs to another Client")]
+    KeyOfAnotherClient { prefix: String },
+    /// The declared key is revoked, and is never declared again.
+    #[error("the declared API key {prefix} is revoked and is never declared again")]
+    RevokedKey { prefix: String },
+}
+
+impl Error {
+    fn database(operation: impl Into<String>) -> impl FnOnce(sqlx::Error) -> Self {
+        move |source| Self::Database {
+            operation: operation.into(),
+            source,
+        }
+    }
+}
+
 /// An Admin row as reconciliation reads it.
 struct Existing {
     id: i64,
@@ -68,18 +103,16 @@ impl Storage {
         &self,
         admins: &[DeclaredAdmin],
         clients: &[DeclaredClient],
-    ) -> Result<Changes> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .context("starting the Declared records' reconciliation")?;
+    ) -> Result<Changes, Error> {
+        let mut tx = self.pool.begin().await.map_err(Error::database(
+            "starting the Declared records' reconciliation",
+        ))?;
         let mut changes = Changes::default();
         reconcile_admins(&mut tx, admins, &mut changes).await?;
         reconcile_clients(&mut tx, clients, &mut changes).await?;
-        tx.commit()
-            .await
-            .context("committing the Declared records' reconciliation")?;
+        tx.commit().await.map_err(Error::database(
+            "committing the Declared records' reconciliation",
+        ))?;
         Ok(changes)
     }
 }
@@ -88,7 +121,7 @@ async fn reconcile_admins(
     tx: &mut Transaction<'_, Postgres>,
     admins: &[DeclaredAdmin],
     changes: &mut Changes,
-) -> Result<()> {
+) -> Result<(), Error> {
     let rows = sqlx::query!(
         r#"
         SELECT a.id AS "id!",
@@ -101,7 +134,7 @@ async fn reconcile_admins(
     )
     .fetch_all(&mut **tx)
     .await
-    .context("reading the Admins")?;
+    .map_err(Error::database("reading the Admins"))?;
     let mut existing: HashMap<String, Existing> = rows
         .into_iter()
         .map(|row| {
@@ -141,7 +174,7 @@ async fn reconcile_admins(
                 .bind(current.id)
                 .execute(&mut **tx)
                 .await
-                .with_context(|| format!("undeclaring the Admin {login:?}"))?;
+                .map_err(Error::database(format!("undeclaring the Admin {login:?}")))?;
             changes.admins_undeclared += 1;
         }
     }
@@ -152,7 +185,7 @@ async fn reconcile_clients(
     tx: &mut Transaction<'_, Postgres>,
     clients: &[DeclaredClient],
     changes: &mut Changes,
-) -> Result<()> {
+) -> Result<(), Error> {
     let rows = sqlx::query!(
         r#"
         SELECT c.id AS "id!",
@@ -164,7 +197,7 @@ async fn reconcile_clients(
     )
     .fetch_all(&mut **tx)
     .await
-    .context("reading the Clients")?;
+    .map_err(Error::database("reading the Clients"))?;
     let mut existing: HashMap<String, (i64, bool)> = rows
         .into_iter()
         .map(|row| (row.name, (row.id, row.declared)))
@@ -185,7 +218,10 @@ async fn reconcile_clients(
                 )
                 .fetch_one(&mut **tx)
                 .await
-                .with_context(|| format!("creating the Declared Client {:?}", client.name))?;
+                .map_err(Error::database(format!(
+                    "creating the Declared Client {:?}",
+                    client.name
+                )))?;
                 changes.clients_created += 1;
                 declare_client(tx, id, false, changes).await?;
                 id
@@ -205,7 +241,9 @@ async fn reconcile_clients(
             .bind(declared_keys.as_slice())
             .execute(&mut **tx)
             .await
-            .context("undeclaring the API keys that left the file")?;
+            .map_err(Error::database(
+                "undeclaring the API keys that left the file",
+            ))?;
     changes.keys_undeclared += undeclared.rows_affected() as usize;
 
     let undeclared =
@@ -213,7 +251,9 @@ async fn reconcile_clients(
             .bind(declared_clients.as_slice())
             .execute(&mut **tx)
             .await
-            .context("undeclaring the Clients that left the file")?;
+            .map_err(Error::database(
+                "undeclaring the Clients that left the file",
+            ))?;
     changes.clients_undeclared += undeclared.rows_affected() as usize;
     Ok(())
 }
@@ -225,14 +265,14 @@ async fn declare_client(
     id: i64,
     declared: bool,
     changes: &mut Changes,
-) -> Result<()> {
+) -> Result<(), Error> {
     let inserted = sqlx::query!(
         "INSERT INTO client_declared (client_id) VALUES ($1) ON CONFLICT DO NOTHING",
         id
     )
     .execute(&mut **tx)
     .await
-    .with_context(|| format!("declaring Client {id}"))?;
+    .map_err(Error::database(format!("declaring Client {id}")))?;
     if !declared && inserted.rows_affected() == 1 {
         changes.clients_declared += 1;
     }
@@ -247,7 +287,7 @@ async fn declare_key(
     client_id: i64,
     key: &DeclaredApiKey,
     changes: &mut Changes,
-) -> Result<i64> {
+) -> Result<i64, Error> {
     let existing = sqlx::query!(
         r#"
         SELECT id AS "id!", client_id AS "client_id!"
@@ -258,14 +298,16 @@ async fn declare_key(
     )
     .fetch_optional(&mut **tx)
     .await
-    .with_context(|| format!("reading the declared API key {}", key.prefix))?;
+    .map_err(Error::database(format!(
+        "reading the declared API key {}",
+        key.prefix
+    )))?;
     let id = match existing {
         Some(row) => {
             if row.client_id != client_id {
-                bail!(
-                    "the declared API key {} belongs to another Client",
-                    key.prefix
-                );
+                return Err(Error::KeyOfAnotherClient {
+                    prefix: key.prefix.clone(),
+                });
             }
             let revoked = sqlx::query_scalar!(
                 r#"
@@ -277,12 +319,14 @@ async fn declare_key(
             )
             .fetch_one(&mut **tx)
             .await
-            .with_context(|| format!("reading the declared API key {}'s revocation", key.prefix))?;
+            .map_err(Error::database(format!(
+                "reading the declared API key {}'s revocation",
+                key.prefix
+            )))?;
             if revoked {
-                bail!(
-                    "the declared API key {} is revoked and is never declared again",
-                    key.prefix
-                );
+                return Err(Error::RevokedKey {
+                    prefix: key.prefix.clone(),
+                });
             }
             row.id
         }
@@ -296,7 +340,10 @@ async fn declare_key(
             )
             .fetch_one(&mut **tx)
             .await
-            .with_context(|| format!("creating the declared API key {}", key.prefix))?;
+            .map_err(Error::database(format!(
+                "creating the declared API key {}",
+                key.prefix
+            )))?;
             changes.keys_created += 1;
             id
         }
@@ -309,18 +356,24 @@ async fn declare_key(
     )
     .execute(&mut **tx)
     .await
-    .with_context(|| format!("declaring the API key {}", key.prefix))?;
+    .map_err(Error::database(format!(
+        "declaring the API key {}",
+        key.prefix
+    )))?;
     if inserted.rows_affected() == 1 {
         changes.keys_declared += 1;
     }
     Ok(id)
 }
 
-async fn insert_admin(tx: &mut Transaction<'_, Postgres>, declared: &DeclaredAdmin) -> Result<i64> {
+async fn insert_admin(
+    tx: &mut Transaction<'_, Postgres>,
+    declared: &DeclaredAdmin,
+) -> Result<i64, Error> {
     let password = declared.password.clone();
     let hash = tokio::task::spawn_blocking(move || hash_password(password.expose_secret()))
         .await
-        .context("hashing a Declared Admin's password")??;
+        .map_err(Error::HashingTask)??;
     sqlx::query_scalar!(
         "INSERT INTO admin (login, password_hash) VALUES ($1::text, $2::text) RETURNING id",
         declared.login,
@@ -328,19 +381,22 @@ async fn insert_admin(tx: &mut Transaction<'_, Postgres>, declared: &DeclaredAdm
     )
     .fetch_one(&mut **tx)
     .await
-    .with_context(|| format!("creating the Declared Admin {:?}", declared.login))
+    .map_err(Error::database(format!(
+        "creating the Declared Admin {:?}",
+        declared.login
+    )))
 }
 
 /// Declaring is the insert of the mark; 0024 makes it enable a disabled Admin
 /// and leave an already Declared one as it is.
-async fn declare_admin(tx: &mut Transaction<'_, Postgres>, id: i64) -> Result<()> {
+async fn declare_admin(tx: &mut Transaction<'_, Postgres>, id: i64) -> Result<(), Error> {
     sqlx::query!(
         "INSERT INTO admin_declared (admin_id) VALUES ($1) ON CONFLICT DO NOTHING",
         id
     )
     .execute(&mut **tx)
     .await
-    .with_context(|| format!("declaring Admin {id}"))?;
+    .map_err(Error::database(format!("declaring Admin {id}")))?;
     Ok(())
 }
 
@@ -348,11 +404,11 @@ async fn replace_password(
     tx: &mut Transaction<'_, Postgres>,
     id: i64,
     password: &SecretString,
-) -> Result<()> {
+) -> Result<(), Error> {
     let password = password.clone();
     let hash = tokio::task::spawn_blocking(move || hash_password(password.expose_secret()))
         .await
-        .context("hashing a Declared Admin's password")??;
+        .map_err(Error::HashingTask)??;
     // 0025 ends this Admin's sessions in the same transaction.
     sqlx::query!(
         "UPDATE admin SET password_hash = $2::text WHERE id = $1",
@@ -361,18 +417,18 @@ async fn replace_password(
     )
     .execute(&mut **tx)
     .await
-    .with_context(|| format!("replacing Admin {id}'s password"))?;
+    .map_err(Error::database(format!("replacing Admin {id}'s password")))?;
     Ok(())
 }
 
-async fn verifies(password_hash: &str, password: &SecretString) -> Result<bool> {
+async fn verifies(password_hash: &str, password: &SecretString) -> Result<bool, Error> {
     let password_hash = password_hash.to_string();
     let password = password.clone();
     tokio::task::spawn_blocking(move || {
         verify_password(Some(&password_hash), password.expose_secret())
     })
     .await
-    .context("verifying a Declared Admin's password")
+    .map_err(Error::Verifying)
 }
 
 #[cfg(test)]

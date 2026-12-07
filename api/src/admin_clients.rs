@@ -118,7 +118,7 @@ fn register_client_error(error: RegisterClientError) -> ApiError {
         RegisterClientError::TakenName(_) => {
             ApiError::bad_request("taken_client_name", error.to_string())
         }
-        RegisterClientError::Other(err) => ApiError::internal(err),
+        RegisterClientError::Database(error) => ApiError::internal(error.into()),
     }
 }
 
@@ -128,7 +128,8 @@ fn issue_key_error(error: IssueApiKeyError) -> ApiError {
         IssueApiKeyError::Declared => {
             ApiError::new(StatusCode::CONFLICT, "declared", error.to_string())
         }
-        IssueApiKeyError::Other(err) => ApiError::internal(err),
+        IssueApiKeyError::Database(error) => ApiError::internal(error.into()),
+        IssueApiKeyError::Random(error) => ApiError::internal(error.into()),
     }
 }
 
@@ -141,7 +142,7 @@ fn revoke_key_error(error: RevokeApiKeyError) -> ApiError {
         RevokeApiKeyError::Declared => {
             ApiError::new(StatusCode::CONFLICT, "declared", error.to_string())
         }
-        RevokeApiKeyError::Other(err) => ApiError::internal(err),
+        RevokeApiKeyError::Database(error) => ApiError::internal(error.into()),
     }
 }
 
@@ -151,7 +152,7 @@ async fn load_clients(state: &AdminState) -> Result<Vec<ClientItem>, ApiError> {
         .clients()
         .await
         .map(|clients| clients.into_iter().map(client_item).collect())
-        .map_err(ApiError::internal)
+        .map_err(|error| ApiError::internal(error.into()))
 }
 
 async fn render_clients(
@@ -207,12 +208,14 @@ pub async fn register_client_form(
     {
         Ok(_) => (StatusCode::SEE_OTHER, [(header::LOCATION, "/clients")]).into_response(),
         Err(error) => {
-            if let RegisterClientError::Other(ref err) = error {
-                tracing::error!(error = format!("{err:#}"), "registering a Client failed");
-            }
-            let status = match error {
-                RegisterClientError::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
-                _ => StatusCode::BAD_REQUEST,
+            let status = match &error {
+                RegisterClientError::InvalidName(_) | RegisterClientError::TakenName(_) => {
+                    StatusCode::BAD_REQUEST
+                }
+                RegisterClientError::Database(source) => {
+                    tracing::error!(error = %source, "registering a Client failed");
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
             };
             render_clients(&state, &session, &error.to_string(), status, None).await
         }
@@ -241,13 +244,17 @@ pub async fn issue_key_form(
             render_clients(&state, &session, "", StatusCode::OK, Some(&item)).await
         }
         Err(error) => {
-            if let IssueApiKeyError::Other(ref err) = error {
-                tracing::error!(error = format!("{err:#}"), "issuing an API key failed");
-            }
-            let status = match error {
+            let status = match &error {
                 IssueApiKeyError::NotFound => StatusCode::NOT_FOUND,
                 IssueApiKeyError::Declared => StatusCode::CONFLICT,
-                IssueApiKeyError::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                IssueApiKeyError::Database(source) => {
+                    tracing::error!(error = %source, "issuing an API key failed");
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+                IssueApiKeyError::Random(source) => {
+                    tracing::error!(error = %source, "issuing an API key failed");
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
             };
             render_clients(&state, &session, &error.to_string(), status, None).await
         }
@@ -267,14 +274,15 @@ pub async fn revoke_key_form(
     match state.storage.revoke_api_key(session.id, id).await {
         Ok(()) => (StatusCode::SEE_OTHER, [(header::LOCATION, "/clients")]).into_response(),
         Err(error) => {
-            if let RevokeApiKeyError::Other(ref err) = error {
-                tracing::error!(error = format!("{err:#}"), "revoking an API key failed");
-            }
-            let status = match error {
+            let status = match &error {
                 RevokeApiKeyError::NotFound => StatusCode::NOT_FOUND,
-                RevokeApiKeyError::AlreadyRevoked => StatusCode::CONFLICT,
-                RevokeApiKeyError::Declared => StatusCode::CONFLICT,
-                RevokeApiKeyError::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                RevokeApiKeyError::AlreadyRevoked | RevokeApiKeyError::Declared => {
+                    StatusCode::CONFLICT
+                }
+                RevokeApiKeyError::Database(source) => {
+                    tracing::error!(error = %source, "revoking an API key failed");
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
             };
             render_clients(&state, &session, &error.to_string(), status, None).await
         }
