@@ -2,7 +2,6 @@
 //! opens a session, and every request authenticates through
 //! `admin_session_admin()` (0008).
 
-use anyhow::{Context, Result};
 use argon2::Argon2;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use chrono::{DateTime, Utc};
@@ -277,14 +276,14 @@ impl Storage {
     /// Every Worker Heartbeat, every Source's current queues and the Storage
     /// Budget override. Heartbeats not reported for 24 hours are pruned first;
     /// their budgets go with them (`ON DELETE CASCADE`).
-    pub async fn workers_dashboard(&self) -> Result<WorkersDashboard> {
+    pub async fn workers_dashboard(&self) -> Result<WorkersDashboard, Error> {
         sqlx::query!(
             "DELETE FROM worker_heartbeat
               WHERE reported_at < now() - interval '24 hours'"
         )
         .execute(&self.pool)
         .await
-        .context("pruning the stale Heartbeats")?;
+        .map_err(Error::database("pruning the stale Heartbeats"))?;
 
         let workers = sqlx::query!(
             r#"
@@ -311,7 +310,7 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .context("reading the Heartbeats")?
+        .map_err(Error::database("reading the Heartbeats"))?
         .into_iter()
         .map(|row| WorkerHeartbeat {
             instance_id: row.instance_id,
@@ -379,7 +378,7 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .context("reading the Sources and their queues")?
+        .map_err(Error::database("reading the Sources and their queues"))?
         .into_iter()
         .map(|row| SourceWork {
             source: row.source,
@@ -402,8 +401,15 @@ impl Storage {
         })
         .collect();
 
+        let storage_budget_override = sqlx::query_scalar!(
+            "SELECT budget::bigint AS \"budget!\" FROM storage_budget_override"
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Error::database("reading the Storage Budget override"))?;
+
         Ok(WorkersDashboard {
-            storage_budget_override: self.storage_budget_override().await?,
+            storage_budget_override,
             workers,
             sources,
         })
@@ -487,32 +493,17 @@ pub struct MergeCandidatePosition {
 }
 
 /// Why an Admin could not reject a Merge Candidate.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum RejectMergeCandidateError {
     /// No Designer has one of the ids.
+    #[error("no Designer has the id {0}")]
     NotFound(i64),
     /// A Designer cannot be paired with itself.
+    #[error("a Designer cannot be paired with itself")]
     SameDesigner,
-    Other(anyhow::Error),
-}
-
-impl std::fmt::Display for RejectMergeCandidateError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotFound(id) => write!(f, "no Designer has the id {id}"),
-            Self::SameDesigner => write!(f, "a Designer cannot be paired with itself"),
-            Self::Other(_) => write!(f, "rejecting the Merge Candidate failed"),
-        }
-    }
-}
-
-impl std::error::Error for RejectMergeCandidateError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Other(error) => Some(error.as_ref()),
-            _ => None,
-        }
-    }
+    /// The database could not be read or written.
+    #[error("rejecting the Merge Candidate failed")]
+    Database(#[source] sqlx::Error),
 }
 
 /// One failed unit of a work queue: its Source's name for it, its last error
@@ -605,103 +596,57 @@ impl SourceControlError {
 
 /// Why a manual Designer Merge was refused. Each has a message an Admin can
 /// act on, and a refusal changes neither the catalogue nor the audit log.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum DesignerMergeError {
     /// No Designer has one of the ids.
+    #[error("no Designer has the id {0}")]
     NotFound(i64),
     /// A Designer cannot be folded into itself.
+    #[error("a Designer cannot be merged into itself")]
     SelfMerge,
     /// The Designer to merge is already merged into another.
+    #[error("Designer {0} is already merged")]
     AlreadyMerged(i64),
     /// Merging the two would make one Merge chain reach itself.
-    Cycle {
-        survivor: i64,
-        merged: i64,
-    },
+    #[error(
+        "merging Designer {merged} into Designer {survivor} would make its Merge chain reach itself"
+    )]
+    Cycle { survivor: i64, merged: i64 },
     /// Either Designer is Hidden, or under a Hidden record.
+    #[error("merging a Hidden Designer, or one under a Hidden record, is refused")]
     Hidden,
-    Other(anyhow::Error),
-}
-
-impl std::fmt::Display for DesignerMergeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotFound(id) => write!(f, "no Designer has the id {id}"),
-            Self::SelfMerge => write!(f, "a Designer cannot be merged into itself"),
-            Self::AlreadyMerged(id) => write!(f, "Designer {id} is already merged"),
-            Self::Cycle { survivor, merged } => write!(
-                f,
-                "merging Designer {merged} into Designer {survivor} would make its Merge chain reach itself"
-            ),
-            Self::Hidden => write!(
-                f,
-                "merging a Hidden Designer, or one under a Hidden record, is refused"
-            ),
-            Self::Other(_) => write!(f, "merging the Designers failed"),
-        }
-    }
-}
-
-impl std::error::Error for DesignerMergeError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Other(error) => Some(error.as_ref()),
-            _ => None,
-        }
-    }
+    /// The database could not be read or written.
+    #[error("merging the Designers failed")]
+    Database(#[source] sqlx::Error),
 }
 
 /// Why a manual Collection Merge was refused. Each has a message an Admin can
 /// act on, and a refusal changes neither the catalogue nor the audit log.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum CollectionMergeError {
     /// No Collection has one of the ids.
+    #[error("no Collection has the id {0}")]
     NotFound(i64),
     /// A Collection cannot be folded into itself.
+    #[error("a Collection cannot be merged into itself")]
     SelfMerge,
     /// The Collection to merge is already merged into another.
+    #[error("Collection {0} is already merged")]
     AlreadyMerged(i64),
     /// Merging the two would make one Merge chain reach itself.
-    Cycle {
-        survivor: i64,
-        merged: i64,
-    },
+    #[error(
+        "merging Collection {merged} into Collection {survivor} would make its Merge chain reach itself"
+    )]
+    Cycle { survivor: i64, merged: i64 },
     /// Either Collection is Hidden, or under a Hidden record.
+    #[error("merging a Hidden Collection, or one under a Hidden record, is refused")]
     Hidden,
     /// The two Collections differ in this part of their identity.
+    #[error("the two Collections differ in {0}")]
     Mismatch(&'static str),
-    Other(anyhow::Error),
-}
-
-impl std::fmt::Display for CollectionMergeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotFound(id) => write!(f, "no Collection has the id {id}"),
-            Self::SelfMerge => write!(f, "a Collection cannot be merged into itself"),
-            Self::AlreadyMerged(id) => write!(f, "Collection {id} is already merged"),
-            Self::Cycle { survivor, merged } => write!(
-                f,
-                "merging Collection {merged} into Collection {survivor} would make its Merge chain reach itself"
-            ),
-            Self::Hidden => write!(
-                f,
-                "merging a Hidden Collection, or one under a Hidden record, is refused"
-            ),
-            Self::Mismatch(field) => {
-                write!(f, "the two Collections differ in {field}")
-            }
-            Self::Other(_) => write!(f, "merging the Collections failed"),
-        }
-    }
-}
-
-impl std::error::Error for CollectionMergeError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Other(error) => Some(error.as_ref()),
-            _ => None,
-        }
-    }
+    /// The database could not be read or written.
+    #[error("merging the Collections failed")]
+    Database(#[source] sqlx::Error),
 }
 
 fn collection_merge_error(error: sqlx::Error, survivor: i64, merged: i64) -> CollectionMergeError {
@@ -717,7 +662,7 @@ fn collection_merge_error(error: sqlx::Error, survivor: i64, merged: i64) -> Col
             return CollectionMergeError::Cycle { survivor, merged };
         }
     }
-    CollectionMergeError::Other(anyhow::Error::new(error))
+    CollectionMergeError::Database(error)
 }
 
 fn designer_merge_error(error: sqlx::Error, survivor: i64, merged: i64) -> DesignerMergeError {
@@ -731,7 +676,7 @@ fn designer_merge_error(error: sqlx::Error, survivor: i64, merged: i64) -> Desig
             return DesignerMergeError::Cycle { survivor, merged };
         }
     }
-    DesignerMergeError::Other(anyhow::Error::new(error))
+    DesignerMergeError::Database(error)
 }
 
 fn create_admin_error(login: &str, error: sqlx::Error) -> CreateAdminError {
@@ -1281,17 +1226,17 @@ impl Storage {
         threshold: f32,
         after: Option<&MergeCandidatePosition>,
         limit: i64,
-    ) -> Result<MergeCandidatePage> {
+    ) -> Result<MergeCandidatePage, Error> {
         let mut tx = self
             .pool
             .begin()
             .await
-            .context("reading Merge Candidates")?;
+            .map_err(Error::database("beginning the Merge Candidates read"))?;
         sqlx::query("SELECT set_config('pg_trgm.similarity_threshold', $1::text, true)")
             .bind(threshold.to_string())
             .execute(&mut *tx)
             .await
-            .context("setting the Merge Candidate threshold")?;
+            .map_err(Error::database("setting the Merge Candidate threshold"))?;
         let mut rows = sqlx::query!(
             r#"
             WITH candidates AS (
@@ -1338,8 +1283,10 @@ impl Storage {
         )
         .fetch_all(&mut *tx)
         .await
-        .context("reading Merge Candidates")?;
-        tx.commit().await.context("reading Merge Candidates")?;
+        .map_err(Error::database("reading Merge Candidates"))?;
+        tx.commit()
+            .await
+            .map_err(Error::database("committing the Merge Candidates read"))?;
 
         let has_more = rows.len() as i64 > limit;
         if has_more {
@@ -1374,7 +1321,7 @@ impl Storage {
             )
             .fetch_all(&self.pool)
             .await
-            .context("reading Merge Candidates' Source Links")?
+            .map_err(Error::database("reading Merge Candidates' Source Links"))?
             {
                 source_names
                     .entry(link.designer_id)
@@ -1393,7 +1340,7 @@ impl Storage {
             )
             .fetch_all(&self.pool)
             .await
-            .context("counting Merge Candidates' Collections")?
+            .map_err(Error::database("counting Merge Candidates' Collections"))?
             {
                 collection_counts.insert(count.designer_id, count.count);
             }
@@ -1424,7 +1371,7 @@ impl Storage {
             )
             .fetch_all(&self.pool)
             .await
-            .context("reading Merge Candidates' thumbnails")?
+            .map_err(Error::database("reading Merge Candidates' thumbnails"))?
             {
                 thumbnails
                     .entry(thumbnail.designer_id)
@@ -1468,12 +1415,12 @@ impl Storage {
             .pool
             .begin()
             .await
-            .map_err(|error| RejectMergeCandidateError::Other(anyhow::Error::new(error)))?;
+            .map_err(RejectMergeCandidateError::Database)?;
         let found: Vec<i64> = sqlx::query_scalar("SELECT id FROM designer WHERE id = ANY($1)")
             .bind(vec![designer, other])
             .fetch_all(&mut *tx)
             .await
-            .map_err(|error| RejectMergeCandidateError::Other(anyhow::Error::new(error)))?;
+            .map_err(RejectMergeCandidateError::Database)?;
         for id in [designer, other] {
             if !found.contains(&id) {
                 return Err(RejectMergeCandidateError::NotFound(id));
@@ -1492,11 +1439,11 @@ impl Storage {
         .bind(actor_id)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|error| RejectMergeCandidateError::Other(anyhow::Error::new(error)))?;
+        .map_err(RejectMergeCandidateError::Database)?;
         if inserted.is_none() {
             tx.commit()
                 .await
-                .map_err(|error| RejectMergeCandidateError::Other(anyhow::Error::new(error)))?;
+                .map_err(RejectMergeCandidateError::Database)?;
             return Ok(());
         }
         let action: i64 = sqlx::query_scalar(
@@ -1507,7 +1454,7 @@ impl Storage {
         .bind(actor_id)
         .fetch_one(&mut *tx)
         .await
-        .map_err(|error| RejectMergeCandidateError::Other(anyhow::Error::new(error)))?;
+        .map_err(RejectMergeCandidateError::Database)?;
         sqlx::query(
             "INSERT INTO admin_action_designer (action_id, designer_id, role)
              VALUES ($1, $2, 'subject'), ($1, $3, 'subject')",
@@ -1517,10 +1464,10 @@ impl Storage {
         .bind(higher)
         .execute(&mut *tx)
         .await
-        .map_err(|error| RejectMergeCandidateError::Other(anyhow::Error::new(error)))?;
+        .map_err(RejectMergeCandidateError::Database)?;
         tx.commit()
             .await
-            .map_err(|error| RejectMergeCandidateError::Other(anyhow::Error::new(error)))
+            .map_err(RejectMergeCandidateError::Database)
     }
 
     /// Merge one Collection into another by hand, setting the loser's Merge
@@ -2403,49 +2350,33 @@ impl RecordKind {
 }
 
 /// Why an Admin could not hide or unhide a record.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum HideRecordError {
     /// No record of that kind has the id.
+    #[error("no such record")]
     NotFound,
     /// A merged record is hidden through the record it was merged into.
-    MergedInto {
-        kind: RecordKind,
-        id: i64,
-    },
+    #[error(
+        "that {} is merged into {} {id}; hide {} {id} instead",
+        kind.label(),
+        kind.label(),
+        kind.label()
+    )]
+    MergedInto { kind: RecordKind, id: i64 },
     /// A reason must be at most 2000 characters.
+    #[error("the reason must be at most 2000 characters")]
     InvalidReason,
-    Other(anyhow::Error),
-}
-
-impl std::fmt::Display for HideRecordError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotFound => write!(f, "no such record"),
-            Self::MergedInto { kind, id } => write!(
-                f,
-                "that {} is merged into {} {id}; hide {} {id} instead",
-                kind.label(),
-                kind.label(),
-                kind.label()
-            ),
-            Self::InvalidReason => write!(f, "the reason must be at most 2000 characters"),
-            Self::Other(_) => write!(f, "changing the record's Hidden state failed"),
-        }
-    }
-}
-
-impl std::error::Error for HideRecordError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Other(error) => Some(error.as_ref()),
-            _ => None,
-        }
-    }
+    /// The database could not be read or written.
+    #[error("changing the record's Hidden state failed")]
+    Database(#[source] sqlx::Error),
+    /// The record's Hide state could not be read.
+    #[error(transparent)]
+    Lookup(Error),
 }
 
 impl Storage {
     /// The Hide that applies to a record, itself or through what is above it.
-    pub async fn admin_hide(&self, kind: RecordKind, id: i64) -> Result<AdminHide> {
+    pub async fn admin_hide(&self, kind: RecordKind, id: i64) -> Result<AdminHide, Error> {
         match kind {
             RecordKind::Designer => self.designer_hide(id).await,
             RecordKind::Collection => self.collection_hide(id).await,
@@ -2469,11 +2400,7 @@ impl Storage {
         if reason.is_some_and(|reason| reason.chars().count() > 2000) {
             return Err(HideRecordError::InvalidReason);
         }
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        let mut tx = self.pool.begin().await.map_err(HideRecordError::Database)?;
 
         match kind {
             RecordKind::Designer | RecordKind::Collection => {
@@ -2482,7 +2409,7 @@ impl Storage {
                     .bind(id)
                     .fetch_optional(&mut *tx)
                     .await
-                    .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+                    .map_err(HideRecordError::Database)?;
                 let Some(merged) = merged else {
                     return Err(HideRecordError::NotFound);
                 };
@@ -2499,7 +2426,7 @@ impl Storage {
                     .bind(id)
                     .fetch_one(&mut *tx)
                     .await
-                    .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+                    .map_err(HideRecordError::Database)?;
                 if !exists {
                     return Err(HideRecordError::NotFound);
                 }
@@ -2515,15 +2442,13 @@ impl Storage {
             .bind(id)
             .fetch_one(&mut *tx)
             .await
-            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+            .map_err(HideRecordError::Database)?;
         if hidden {
-            tx.rollback()
-                .await
-                .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+            tx.rollback().await.map_err(HideRecordError::Database)?;
             return self
                 .admin_hide(kind, id)
                 .await
-                .map_err(HideRecordError::Other);
+                .map_err(HideRecordError::Lookup);
         }
 
         let hide_query = format!(
@@ -2536,7 +2461,7 @@ impl Storage {
             .bind(actor_id)
             .execute(&mut *tx)
             .await
-            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+            .map_err(HideRecordError::Database)?;
         if let Some(reason) = reason {
             let reason_query = format!(
                 "INSERT INTO {}_hidden_reason ({}, reason) VALUES ($1, $2)",
@@ -2548,7 +2473,7 @@ impl Storage {
                 .bind(reason)
                 .execute(&mut *tx)
                 .await
-                .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+                .map_err(HideRecordError::Database)?;
         }
 
         let action: i64 = sqlx::query_scalar(
@@ -2558,7 +2483,7 @@ impl Storage {
         .bind(actor_id)
         .fetch_one(&mut *tx)
         .await
-        .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        .map_err(HideRecordError::Database)?;
         let target_query = if matches!(kind, RecordKind::Designer | RecordKind::Collection) {
             format!(
                 "INSERT INTO admin_action_{} (action_id, {}, role)
@@ -2578,22 +2503,20 @@ impl Storage {
             .bind(id)
             .execute(&mut *tx)
             .await
-            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+            .map_err(HideRecordError::Database)?;
         if let Some(reason) = reason {
             sqlx::query("INSERT INTO admin_action_hide_reason (action_id, reason) VALUES ($1, $2)")
                 .bind(action)
                 .bind(reason)
                 .execute(&mut *tx)
                 .await
-                .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+                .map_err(HideRecordError::Database)?;
         }
 
-        tx.commit()
-            .await
-            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        tx.commit().await.map_err(HideRecordError::Database)?;
         self.admin_hide(kind, id)
             .await
-            .map_err(HideRecordError::Other)
+            .map_err(HideRecordError::Lookup)
     }
 
     /// Unhide a record on behalf of the signed-in Admin, deleting its Hidden
@@ -2605,11 +2528,7 @@ impl Storage {
         kind: RecordKind,
         id: i64,
     ) -> Result<AdminHide, HideRecordError> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        let mut tx = self.pool.begin().await.map_err(HideRecordError::Database)?;
         let exists_query = format!(
             "SELECT EXISTS (SELECT 1 FROM {} WHERE id = $1)",
             kind.as_str()
@@ -2618,7 +2537,7 @@ impl Storage {
             .bind(id)
             .fetch_one(&mut *tx)
             .await
-            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+            .map_err(HideRecordError::Database)?;
         if !exists {
             return Err(HideRecordError::NotFound);
         }
@@ -2633,15 +2552,13 @@ impl Storage {
             .bind(id)
             .fetch_optional(&mut *tx)
             .await
-            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+            .map_err(HideRecordError::Database)?;
         if deleted.is_none() {
-            tx.rollback()
-                .await
-                .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+            tx.rollback().await.map_err(HideRecordError::Database)?;
             return self
                 .admin_hide(kind, id)
                 .await
-                .map_err(HideRecordError::Other);
+                .map_err(HideRecordError::Lookup);
         }
 
         let action: i64 = sqlx::query_scalar(
@@ -2651,7 +2568,7 @@ impl Storage {
         .bind(actor_id)
         .fetch_one(&mut *tx)
         .await
-        .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        .map_err(HideRecordError::Database)?;
         let target_query = if matches!(kind, RecordKind::Designer | RecordKind::Collection) {
             format!(
                 "INSERT INTO admin_action_{} (action_id, {}, role)
@@ -2671,18 +2588,16 @@ impl Storage {
             .bind(id)
             .execute(&mut *tx)
             .await
-            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+            .map_err(HideRecordError::Database)?;
 
-        tx.commit()
-            .await
-            .map_err(|error| HideRecordError::Other(anyhow::Error::new(error)))?;
+        tx.commit().await.map_err(HideRecordError::Database)?;
         self.admin_hide(kind, id)
             .await
-            .map_err(HideRecordError::Other)
+            .map_err(HideRecordError::Lookup)
     }
 
     /// The Hide that applies to a Designer: its own or its Merge survivor's.
-    async fn designer_hide(&self, id: i64) -> Result<AdminHide> {
+    async fn designer_hide(&self, id: i64) -> Result<AdminHide, Error> {
         let row = sqlx::query_as!(
             HideRow,
             r#"
@@ -2710,13 +2625,15 @@ impl Storage {
         )
         .fetch_optional(&self.pool)
         .await
-        .with_context(|| format!("reading Designer {id}'s Hide state"))?;
+        .map_err(Error::database(format!(
+            "reading Designer {id}'s Hide state"
+        )))?;
         Ok(hide_from(row))
     }
 
     /// The Hide that applies to a Collection: itself or a Collection in its
     /// Merge chain, or the Designer of any of them.
-    async fn collection_hide(&self, id: i64) -> Result<AdminHide> {
+    async fn collection_hide(&self, id: i64) -> Result<AdminHide, Error> {
         let row = sqlx::query_as!(
             HideRow,
             r#"
@@ -2775,13 +2692,15 @@ impl Storage {
         )
         .fetch_optional(&self.pool)
         .await
-        .with_context(|| format!("reading Collection {id}'s Hide state"))?;
+        .map_err(Error::database(format!(
+            "reading Collection {id}'s Hide state"
+        )))?;
         Ok(hide_from(row))
     }
 
     /// The Hide that applies to an Image Collection, its Collection or that
     /// Collection's Designer.
-    async fn image_collection_hide(&self, id: i64) -> Result<AdminHide> {
+    async fn image_collection_hide(&self, id: i64) -> Result<AdminHide, Error> {
         let row = sqlx::query_as!(
             HideRow,
             r#"
@@ -2848,13 +2767,15 @@ impl Storage {
         )
         .fetch_optional(&self.pool)
         .await
-        .with_context(|| format!("reading Image Collection {id}'s Hide state"))?;
+        .map_err(Error::database(format!(
+            "reading Image Collection {id}'s Hide state"
+        )))?;
         Ok(hide_from(row))
     }
 
     /// The Hide that applies to an Image, its Image Collection, Collection or
     /// that Collection's Designer.
-    async fn image_hide(&self, id: i64) -> Result<AdminHide> {
+    async fn image_hide(&self, id: i64) -> Result<AdminHide, Error> {
         let row = sqlx::query_as!(
             HideRow,
             r#"
@@ -2941,7 +2862,7 @@ impl Storage {
         )
         .fetch_optional(&self.pool)
         .await
-        .with_context(|| format!("reading Image {id}'s Hide state"))?;
+        .map_err(Error::database(format!("reading Image {id}'s Hide state")))?;
         Ok(hide_from(row))
     }
 
@@ -2951,7 +2872,7 @@ impl Storage {
         &self,
         after: Option<&DesignerPosition>,
         limit: i64,
-    ) -> Result<AdminDesignerPage> {
+    ) -> Result<AdminDesignerPage, Error> {
         let name = after.map(|position| position.normalised_name.as_str());
         let id = after.map_or(0, |position| position.id);
         let mut rows = sqlx::query!(
@@ -2971,7 +2892,7 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .context("reading a page of all Designers")?;
+        .map_err(Error::database("reading a page of all Designers"))?;
         let has_more = rows.len() as i64 > limit;
         if has_more {
             rows.truncate(limit as usize);
@@ -3003,7 +2924,7 @@ impl Storage {
         query: &str,
         after: Option<&DesignerSearchPosition>,
         limit: i64,
-    ) -> Result<AdminDesignerSearchPage> {
+    ) -> Result<AdminDesignerSearchPage, Error> {
         let (distance, name, id) = match after {
             Some(position) => (
                 Some(position.distance),
@@ -3037,7 +2958,7 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .context("searching all Designers")?;
+        .map_err(Error::database("searching all Designers"))?;
         let has_more = rows.len() as i64 > limit;
         if has_more {
             rows.truncate(limit as usize);
@@ -3064,7 +2985,7 @@ impl Storage {
     }
 
     /// One Designer, Hidden or merged, or `None` when the id names none.
-    pub async fn admin_designer(&self, id: i64) -> Result<Option<AdminDesigner>> {
+    pub async fn admin_designer(&self, id: i64) -> Result<Option<AdminDesigner>, Error> {
         let row = sqlx::query!(
             r#"
             SELECT id AS "id!", name::text AS "name!", merged_into_id
@@ -3075,7 +2996,9 @@ impl Storage {
         )
         .fetch_optional(&self.pool)
         .await
-        .with_context(|| format!("reading Designer {id} for the Console"))?;
+        .map_err(Error::database(format!(
+            "reading Designer {id} for the Console"
+        )))?;
         match row {
             Some(row) => Ok(Some(AdminDesigner {
                 id: row.id,
@@ -3088,7 +3011,10 @@ impl Storage {
     }
 
     /// Every Source Link's name for a Designer, in Source order.
-    pub async fn admin_designer_source_links(&self, id: i64) -> Result<Vec<AdminSourceLink>> {
+    pub async fn admin_designer_source_links(
+        &self,
+        id: i64,
+    ) -> Result<Vec<AdminSourceLink>, Error> {
         let rows = sqlx::query!(
             r#"
             SELECT s.name::text AS "source!", l.name::text AS "name!"
@@ -3101,7 +3027,9 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .with_context(|| format!("reading Designer {id}'s Source Links"))?;
+        .map_err(Error::database(format!(
+            "reading Designer {id}'s Source Links"
+        )))?;
         Ok(rows
             .into_iter()
             .map(|row| AdminSourceLink {
@@ -3119,7 +3047,7 @@ impl Storage {
         designer: i64,
         after: Option<&CollectionPosition>,
         limit: i64,
-    ) -> Result<AdminCollectionPage> {
+    ) -> Result<AdminCollectionPage, Error> {
         let filter = CollectionFilter {
             designer: Some(designer),
             ..CollectionFilter::default()
@@ -3139,7 +3067,7 @@ impl Storage {
         filter: &CollectionFilter,
         after: Option<&CollectionPosition>,
         limit: i64,
-    ) -> Result<AdminCollectionPage> {
+    ) -> Result<AdminCollectionPage, Error> {
         self.admin_collection_page(filter, after, limit, true).await
     }
 
@@ -3149,7 +3077,7 @@ impl Storage {
         after: Option<&CollectionPosition>,
         limit: i64,
         include_merged_designers: bool,
-    ) -> Result<AdminCollectionPage> {
+    ) -> Result<AdminCollectionPage, Error> {
         let mut rows = sqlx::query!(
             r#"
             WITH RECURSIVE
@@ -3230,7 +3158,9 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .context("reading a page of the Collections for the Console")?;
+        .map_err(Error::database(
+            "reading a page of the Collections for the Console",
+        ))?;
         let has_more = rows.len() as i64 > limit;
         if has_more {
             rows.truncate(limit as usize);
@@ -3267,7 +3197,7 @@ impl Storage {
     }
 
     /// One Collection, Hidden or merged, or `None` when the id names none.
-    pub async fn admin_collection(&self, id: i64) -> Result<Option<AdminCollection>> {
+    pub async fn admin_collection(&self, id: i64) -> Result<Option<AdminCollection>, Error> {
         let row = sqlx::query!(
             r#"
             SELECT c.id AS "id!",
@@ -3291,7 +3221,9 @@ impl Storage {
         )
         .fetch_optional(&self.pool)
         .await
-        .with_context(|| format!("reading Collection {id} for the Console"))?;
+        .map_err(Error::database(format!(
+            "reading Collection {id} for the Console"
+        )))?;
         match row {
             Some(row) => Ok(Some(AdminCollection {
                 id: row.id,
@@ -3320,7 +3252,7 @@ impl Storage {
         collection: i64,
         after: Option<i64>,
         limit: i64,
-    ) -> Result<AdminImageCollectionPage> {
+    ) -> Result<AdminImageCollectionPage, Error> {
         let mut rows = sqlx::query!(
             r#"
             SELECT id AS "id!",
@@ -3339,9 +3271,9 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .with_context(|| {
-            format!("reading Collection {collection}'s Image Collections for the Console")
-        })?;
+        .map_err(Error::database(format!(
+            "reading Collection {collection}'s Image Collections for the Console"
+        )))?;
         let has_more = rows.len() as i64 > limit;
         if has_more {
             rows.truncate(limit as usize);
@@ -3364,7 +3296,10 @@ impl Storage {
     }
 
     /// One Image Collection, Hidden or not, or `None` when the id names none.
-    pub async fn admin_image_collection(&self, id: i64) -> Result<Option<AdminImageCollection>> {
+    pub async fn admin_image_collection(
+        &self,
+        id: i64,
+    ) -> Result<Option<AdminImageCollection>, Error> {
         let row = sqlx::query!(
             r#"
             SELECT id AS "id!",
@@ -3378,7 +3313,9 @@ impl Storage {
         )
         .fetch_optional(&self.pool)
         .await
-        .with_context(|| format!("reading Image Collection {id} for the Console"))?;
+        .map_err(Error::database(format!(
+            "reading Image Collection {id} for the Console"
+        )))?;
         match row {
             Some(row) => Ok(Some(AdminImageCollection {
                 id: row.id,
@@ -3398,7 +3335,7 @@ impl Storage {
         image_collection: i64,
         after: Option<&ImagePosition>,
         limit: i64,
-    ) -> Result<AdminImagePage> {
+    ) -> Result<AdminImagePage, Error> {
         let mut rows = sqlx::query!(
             r#"
             SELECT i.id AS "id!",
@@ -3440,9 +3377,9 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .with_context(|| {
-            format!("reading Image Collection {image_collection}'s Images for the Console")
-        })?;
+        .map_err(Error::database(format!(
+            "reading Image Collection {image_collection}'s Images for the Console"
+        )))?;
         let has_more = rows.len() as i64 > limit;
         if has_more {
             rows.truncate(limit as usize);
@@ -3485,7 +3422,7 @@ impl Storage {
     }
 
     /// One Image with the records above it, or `None` when the id names none.
-    pub async fn admin_image(&self, id: i64) -> Result<Option<AdminImageDetail>> {
+    pub async fn admin_image(&self, id: i64) -> Result<Option<AdminImageDetail>, Error> {
         let row = sqlx::query!(
             r#"
             SELECT i.id AS "id!",
@@ -3524,7 +3461,9 @@ impl Storage {
         )
         .fetch_optional(&self.pool)
         .await
-        .with_context(|| format!("reading Image {id} for the Console"))?;
+        .map_err(Error::database(format!(
+            "reading Image {id} for the Console"
+        )))?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -3569,7 +3508,7 @@ impl Storage {
     /// Every Image with a Rendition of one stored object, in Image id order,
     /// Hidden and unlisted Images included. 0016's rendition_sha256_idx serves
     /// the lookup.
-    pub async fn admin_images_by_rendition(&self, sha256: &[u8]) -> Result<Vec<AdminImage>> {
+    pub async fn admin_images_by_rendition(&self, sha256: &[u8]) -> Result<Vec<AdminImage>, Error> {
         let ids = sqlx::query_scalar!(
             r#"
             SELECT image_id AS "image_id!"
@@ -3581,7 +3520,9 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .context("reading the Images with a stored object for the Console")?;
+        .map_err(Error::database(
+            "reading the Images with a stored object for the Console",
+        ))?;
         let mut images = Vec::with_capacity(ids.len());
         for id in ids {
             if let Some(detail) = self.admin_image(id).await? {
@@ -3593,7 +3534,7 @@ impl Storage {
 
     /// A stored object's Content-Type, Hidden or not, or `None` when no object
     /// has that sha256. The Console serves its bytes without 0017's check.
-    pub async fn admin_stored_object(&self, sha256: &[u8]) -> Result<Option<String>> {
+    pub async fn admin_stored_object(&self, sha256: &[u8]) -> Result<Option<String>, Error> {
         sqlx::query_scalar!(
             r#"
             SELECT content_type::text AS "content_type!"
@@ -3604,7 +3545,7 @@ impl Storage {
         )
         .fetch_optional(&self.pool)
         .await
-        .context("reading a stored object for the Console")
+        .map_err(Error::database("reading a stored object for the Console"))
     }
 }
 
@@ -3685,6 +3626,13 @@ mod tests {
                 operation: "committing the Storage Budget".to_string(),
                 source: sqlx::Error::RowNotFound,
             }),
+            Box::new(RejectMergeCandidateError::Database(
+                sqlx::Error::RowNotFound,
+            )),
+            Box::new(DesignerMergeError::Database(sqlx::Error::RowNotFound)),
+            Box::new(CollectionMergeError::Database(sqlx::Error::RowNotFound)),
+            Box::new(HideRecordError::Database(sqlx::Error::RowNotFound)),
+            Box::new(HideRecordError::Lookup(operation())),
             Box::new(operation()),
         ];
         for error in errors {

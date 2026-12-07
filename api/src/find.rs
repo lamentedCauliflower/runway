@@ -236,7 +236,7 @@ async fn resolve(state: &AdminState, query: &str) -> Result<Resolved, LookupErro
                 .storage
                 .admin_images_by_rendition(&digest)
                 .await
-                .map_err(LookupError::Other)?;
+                .map_err(|error| LookupError::Other(error.into()))?;
             if images.is_empty() {
                 Err(LookupError::UnknownRendition)
             } else {

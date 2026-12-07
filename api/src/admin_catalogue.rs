@@ -377,17 +377,14 @@ fn see_other(path: &str) -> Response {
 
 /// The status, code and message a failed Hide or Unhide answers with.
 fn hide_failure(error: HideRecordError) -> (StatusCode, &'static str, String) {
-    match &error {
-        HideRecordError::NotFound => (StatusCode::NOT_FOUND, "not_found", error.to_string()),
-        HideRecordError::MergedInto { .. } => {
-            (StatusCode::CONFLICT, "hidden_not_merged", error.to_string())
-        }
-        HideRecordError::InvalidReason => {
-            (StatusCode::BAD_REQUEST, "invalid_reason", error.to_string())
-        }
-        HideRecordError::Other(err) => {
+    let message = error.to_string();
+    match error {
+        HideRecordError::NotFound => (StatusCode::NOT_FOUND, "not_found", message),
+        HideRecordError::MergedInto { .. } => (StatusCode::CONFLICT, "hidden_not_merged", message),
+        HideRecordError::InvalidReason => (StatusCode::BAD_REQUEST, "invalid_reason", message),
+        other @ (HideRecordError::Database(_) | HideRecordError::Lookup(_)) => {
             tracing::error!(
-                error = format!("{err:#}"),
+                error = format!("{:#}", anyhow::Error::from(other)),
                 "changing a record's Hidden state failed"
             );
             (
@@ -469,7 +466,7 @@ async fn designers_for(
                 .storage
                 .admin_designers_search(text, after.as_ref(), page_size)
                 .await
-                .map_err(ApiError::internal)?;
+                .map_err(|error| ApiError::internal(error.into()))?;
             Ok((
                 page.designers.into_iter().map(designer_item).collect(),
                 page.next.as_ref().map(cursor::encode_designer_search),
@@ -485,7 +482,7 @@ async fn designers_for(
                 .storage
                 .admin_designers(after.as_ref(), page_size)
                 .await
-                .map_err(ApiError::internal)?;
+                .map_err(|error| ApiError::internal(error.into()))?;
             Ok((
                 page.designers.into_iter().map(designer_item).collect(),
                 page.next.as_ref().map(cursor::encode_designer),
@@ -559,7 +556,7 @@ async fn collections_for(
         .storage
         .admin_collections(&filter, after.as_ref(), page_size)
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(|error| ApiError::internal(error.into()))?;
     Ok((
         page.collections.into_iter().map(collection_item).collect(),
         page.next.as_ref().map(cursor::encode_collection),
@@ -765,10 +762,10 @@ fn designer_merge_api_error(error: DesignerMergeError) -> ApiError {
         DesignerMergeError::AlreadyMerged(_) => (StatusCode::CONFLICT, "already_merged"),
         DesignerMergeError::Cycle { .. } => (StatusCode::CONFLICT, "merge_cycle"),
         DesignerMergeError::Hidden => (StatusCode::CONFLICT, "merge_not_hidden"),
-        DesignerMergeError::Other(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+        DesignerMergeError::Database(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
     };
     match error {
-        DesignerMergeError::Other(error) => ApiError::internal(error),
+        error @ DesignerMergeError::Database(_) => ApiError::internal(error.into()),
         _ => ApiError::new(status, code, message),
     }
 }
@@ -801,12 +798,15 @@ pub async fn merge_designer_form(
     {
         Ok(()) => redirect_to(&format!("/designers/{survivor}")),
         Err(error) => {
-            if let DesignerMergeError::Other(ref err) = error {
-                tracing::error!(error = format!("{err:#}"), "merging Designers failed");
+            if let DesignerMergeError::Database(source) = &error {
+                tracing::error!(
+                    error = format!("{error}: {source}"),
+                    "merging Designers failed"
+                );
             }
             let status = match &error {
                 DesignerMergeError::NotFound(_) => StatusCode::NOT_FOUND,
-                DesignerMergeError::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                DesignerMergeError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
                 _ => StatusCode::CONFLICT,
             };
             let message = error.to_string();
@@ -903,7 +903,7 @@ async fn merge_candidates_for(
         .storage
         .merge_candidates(threshold, after.as_ref(), page_size)
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(|error| ApiError::internal(error.into()))?;
     Ok((
         page.candidates.into_iter().map(candidate_item).collect(),
         page.next.as_ref().map(cursor::encode_merge_candidate),
@@ -991,15 +991,15 @@ pub async fn approve_merge_candidate_form(
     {
         Ok(()) => redirect_to(&format!("/designers/{}", form.survivor_id)),
         Err(error) => {
-            if let DesignerMergeError::Other(ref err) = error {
+            if let DesignerMergeError::Database(source) = &error {
                 tracing::error!(
-                    error = format!("{err:#}"),
+                    error = format!("{error}: {source}"),
                     "approving a Merge Candidate failed"
                 );
             }
             let status = match &error {
                 DesignerMergeError::NotFound(_) => StatusCode::NOT_FOUND,
-                DesignerMergeError::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                DesignerMergeError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
                 _ => StatusCode::CONFLICT,
             };
             let message = error.to_string();
@@ -1026,7 +1026,7 @@ fn reject_merge_candidate_api_error(error: RejectMergeCandidateError) -> ApiErro
         RejectMergeCandidateError::SameDesigner => {
             ApiError::new(StatusCode::CONFLICT, "invalid_pair", message)
         }
-        RejectMergeCandidateError::Other(error) => ApiError::internal(error),
+        error @ RejectMergeCandidateError::Database(_) => ApiError::internal(error.into()),
     }
 }
 
@@ -1043,16 +1043,16 @@ pub async fn reject_merge_candidate_form(
     {
         Ok(()) => redirect_to("/merge-candidates"),
         Err(error) => {
-            if let RejectMergeCandidateError::Other(ref err) = error {
+            if let RejectMergeCandidateError::Database(source) = &error {
                 tracing::error!(
-                    error = format!("{err:#}"),
+                    error = format!("{error}: {source}"),
                     "rejecting a Merge Candidate failed"
                 );
             }
             let status = match &error {
                 RejectMergeCandidateError::NotFound(_) => StatusCode::NOT_FOUND,
                 RejectMergeCandidateError::SameDesigner => StatusCode::CONFLICT,
-                RejectMergeCandidateError::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                RejectMergeCandidateError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
             let message = error.to_string();
             match merge_candidates_page(
@@ -1169,7 +1169,7 @@ async fn designer_detail(
         .storage
         .admin_designer(id)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(|error| ApiError::internal(error.into()))?
     else {
         return Err(ApiError::not_found());
     };
@@ -1183,7 +1183,7 @@ async fn designer_detail(
         .storage
         .admin_designer_source_links(id)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(|error| ApiError::internal(error.into()))?
         .into_iter()
         .map(|link| SourceLinkItem {
             source: link.source,
@@ -1194,7 +1194,7 @@ async fn designer_detail(
         .storage
         .admin_designer_collections(id, after.as_ref(), page_size)
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(|error| ApiError::internal(error.into()))?;
     let next_cursor = collections.next.as_ref().map(cursor::encode_collection);
     Ok((
         designer_item(designer),
@@ -1291,10 +1291,10 @@ fn collection_merge_api_error(error: CollectionMergeError) -> ApiError {
         CollectionMergeError::Cycle { .. } => (StatusCode::CONFLICT, "merge_cycle"),
         CollectionMergeError::Hidden => (StatusCode::CONFLICT, "merge_not_hidden"),
         CollectionMergeError::Mismatch(_) => (StatusCode::CONFLICT, "merge_mismatch"),
-        CollectionMergeError::Other(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+        CollectionMergeError::Database(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
     };
     match error {
-        CollectionMergeError::Other(error) => ApiError::internal(error),
+        error @ CollectionMergeError::Database(_) => ApiError::internal(error.into()),
         _ => ApiError::new(status, code, message),
     }
 }
@@ -1327,12 +1327,15 @@ pub async fn merge_collection_form(
     {
         Ok(()) => redirect_to(&format!("/collections/{survivor}")),
         Err(error) => {
-            if let CollectionMergeError::Other(ref err) = error {
-                tracing::error!(error = format!("{err:#}"), "merging Collections failed");
+            if let CollectionMergeError::Database(source) = &error {
+                tracing::error!(
+                    error = format!("{error}: {source}"),
+                    "merging Collections failed"
+                );
             }
             let status = match &error {
                 CollectionMergeError::NotFound(_) => StatusCode::NOT_FOUND,
-                CollectionMergeError::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                CollectionMergeError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
                 _ => StatusCode::CONFLICT,
             };
             let message = error.to_string();
@@ -1385,7 +1388,7 @@ async fn collection_detail(
         .storage
         .admin_collection(id)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(|error| ApiError::internal(error.into()))?
     else {
         return Err(ApiError::not_found());
     };
@@ -1395,7 +1398,7 @@ async fn collection_detail(
         .storage
         .admin_collection_image_collections(id, after, page_size)
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(|error| ApiError::internal(error.into()))?;
     let next_cursor = image_collections.next.map(cursor::encode_id);
     Ok((
         collection_item(collection),
@@ -1502,7 +1505,7 @@ async fn image_collection_detail(
         .storage
         .admin_image_collection(id)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(|error| ApiError::internal(error.into()))?
     else {
         return Err(ApiError::not_found());
     };
@@ -1510,7 +1513,7 @@ async fn image_collection_detail(
         .storage
         .admin_collection(image_collection.collection_id)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(|error| ApiError::internal(error.into()))?
     else {
         return Err(ApiError::not_found());
     };
@@ -1524,7 +1527,7 @@ async fn image_collection_detail(
         .storage
         .admin_image_collection_images(id, after.as_ref(), page_size)
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(|error| ApiError::internal(error.into()))?;
     let next_cursor = images.next.as_ref().map(cursor::encode_image);
     Ok((
         image_collection_item(image_collection),
@@ -1589,7 +1592,7 @@ async fn image_detail(state: &AdminState, id: i64) -> Result<ImageDetail, ApiErr
         .storage
         .admin_image(id)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(|error| ApiError::internal(error.into()))?
     else {
         return Err(ApiError::not_found());
     };
@@ -2039,7 +2042,7 @@ pub async fn rendition(
         .storage
         .admin_stored_object(&digest)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(|error| ApiError::internal(error.into()))?
     else {
         return Err(ApiError::not_found());
     };
