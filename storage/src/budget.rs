@@ -4,6 +4,89 @@
 //! suffix: `KB`, `MB`, `GB`, `TB` are powers of 1000, and `KiB`, `MiB`, `GiB`,
 //! `TiB` are powers of 1024. Unset means no limit. The Admin Console's budget form and JSON API parse with [`parse`], so an Admin can set exactly what the Worker accepts in its environment.
 
+use std::fmt;
+use std::ops::{Add, Div};
+
+/// A count of bytes, so a byte quantity carries its unit in its type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Bytes(i64);
+
+impl Bytes {
+    /// No bytes at all.
+    pub const ZERO: Self = Self(0);
+
+    /// The count as a non-negative whole number, or `None` for a negative one.
+    pub const fn new(bytes: i64) -> Option<Self> {
+        if bytes < 0 { None } else { Some(Self(bytes)) }
+    }
+
+    /// The count as a whole number of bytes.
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+}
+
+/// Why a whole number is not a byte count: it is negative.
+#[derive(Debug, thiserror::Error)]
+#[error("a byte count cannot be negative: {0}")]
+pub struct Negative(i64);
+
+impl TryFrom<i64> for Bytes {
+    type Error = Negative;
+
+    fn try_from(bytes: i64) -> Result<Self, Self::Error> {
+        Self::new(bytes).ok_or(Negative(bytes))
+    }
+}
+
+impl fmt::Display for Bytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl From<Bytes> for i64 {
+    fn from(bytes: Bytes) -> Self {
+        bytes.0
+    }
+}
+
+// The tests and the Console do arithmetic on the counts, so a `Bytes` compares
+// with and divides like the number it holds.
+impl PartialEq<i64> for Bytes {
+    fn eq(&self, other: &i64) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<Bytes> for i64 {
+    fn eq(&self, other: &Bytes) -> bool {
+        *self == other.0
+    }
+}
+
+impl PartialOrd<i64> for Bytes {
+    fn partial_cmp(&self, other: &i64) -> Option<std::cmp::Ordering> {
+        self.0.partial_cmp(other)
+    }
+}
+
+impl Add<i64> for Bytes {
+    type Output = i64;
+
+    fn add(self, other: i64) -> i64 {
+        self.0 + other
+    }
+}
+
+impl Div<i64> for Bytes {
+    type Output = i64;
+
+    fn div(self, other: i64) -> i64 {
+        self.0 / other
+    }
+}
+
 const UNITS: [(&str, u64); 8] = [
     ("KiB", 1 << 10),
     ("MiB", 1 << 20),
@@ -44,13 +127,13 @@ pub enum Error {
 }
 
 /// The budget from `RUNWAY_STORAGE_BUDGET`, in bytes; `None` when unset.
-pub fn from_env() -> Result<Option<i64>, Error> {
+pub fn from_env() -> Result<Option<Bytes>, Error> {
     from_value(std::env::var(VARIABLE))
 }
 
 fn from_value(
     value: std::result::Result<String, std::env::VarError>,
-) -> Result<Option<i64>, Error> {
+) -> Result<Option<Bytes>, Error> {
     match value {
         Ok(value) => parse(&value)
             .map(Some)
@@ -64,7 +147,7 @@ fn from_value(
 }
 
 /// A whole number, then an optional unit; no unit means bytes.
-pub fn parse(value: &str) -> Result<i64, Error> {
+pub fn parse(value: &str) -> Result<Bytes, Error> {
     let (digits, unit) = UNITS
         .iter()
         .find_map(|(suffix, unit)| Some((value.strip_suffix(suffix)?, *unit)))
@@ -79,7 +162,7 @@ pub fn parse(value: &str) -> Result<i64, Error> {
         .ok_or_else(|| Error::TooLarge {
             value: value.to_string(),
         })?;
-    Ok(bytes as i64)
+    Ok(Bytes::new(bytes as i64).expect("checked against i64::MAX"))
 }
 
 #[cfg(test)]

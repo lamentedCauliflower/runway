@@ -9,7 +9,7 @@ use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
-use runway_storage::Storage;
+use runway_storage::{Bytes, Storage};
 use serde::Serialize;
 use utoipa::ToSchema;
 
@@ -88,7 +88,7 @@ pub(crate) async fn load(storage: &Storage, down_after: Duration) -> anyhow::Res
     let down_after = chrono::Duration::from_std(down_after)?;
     let cutoff = Utc::now() - down_after;
     Ok(Dashboard {
-        storage_budget_override: dashboard.storage_budget_override,
+        storage_budget_override: dashboard.storage_budget_override.map(Bytes::get),
         workers: dashboard
             .workers
             .into_iter()
@@ -101,8 +101,8 @@ pub(crate) async fn load(storage: &Storage, down_after: Duration) -> anyhow::Res
                 down: worker.last_seen_at < cutoff,
                 concurrency: worker.concurrency,
                 images_stored: worker.images_stored,
-                stored_bytes: worker.stored_bytes,
-                storage_budget: worker.storage_budget,
+                stored_bytes: worker.stored_bytes.get(),
+                storage_budget: worker.storage_budget.map(Bytes::get),
                 queues: HeartbeatQueues {
                     listing_pages: HeartbeatQueue {
                         queued: worker.listing_pages.queued,

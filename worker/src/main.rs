@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,7 +62,7 @@ async fn run() -> Result<()> {
     let request_timeout = duration("RUNWAY_REQUEST_TIMEOUT", "30s")?;
     tracing::info!(
         step = "politeness",
-        concurrency,
+        concurrency = concurrency.get(),
         request_timeout_seconds = request_timeout.as_secs_f64(),
         user_agent = %user_agent,
         "the Source's concurrency limit, timeout and User-Agent"
@@ -128,7 +129,6 @@ async fn run() -> Result<()> {
     )
     .await;
 
-    let lease_seconds = lease.as_secs_f64();
     let listing_keys = source
         .listings()
         .iter()
@@ -139,7 +139,7 @@ async fn run() -> Result<()> {
         storage: storage.clone(),
         source_id,
         order,
-        lease_seconds,
+        lease,
         refresh_interval,
         retry: retry.clone(),
         recheck_age,
@@ -234,7 +234,7 @@ async fn run() -> Result<()> {
         // A queue that drained first waits for its due; a stale listing walks
         // again now.
         if storage
-            .stale_listings(source_id, &listing_keys, refresh_interval.as_secs_f64())
+            .stale_listings(source_id, &listing_keys, refresh_interval)
             .await?
             .is_empty()
         {
@@ -288,7 +288,7 @@ fn or_default(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
 }
 
-fn attempts(name: &str, default: i32) -> Result<i32> {
+fn attempts(name: &str, default: i32) -> Result<NonZeroU32> {
     let value = std::env::var(name).unwrap_or_else(|_| default.to_string());
     let attempts = value
         .parse::<i32>()
@@ -296,7 +296,7 @@ fn attempts(name: &str, default: i32) -> Result<i32> {
     if attempts < 1 {
         bail!("{name} must be at least 1: {value}");
     }
-    Ok(attempts)
+    Ok(NonZeroU32::new(attempts as u32).expect("checked at least one"))
 }
 
 /// `RUNWAY_CRAWL_ORDER` and `RUNWAY_CRAWL_SEED`, which order the work the
@@ -323,13 +323,10 @@ fn duration(name: &str, default: &str) -> Result<Duration> {
 }
 
 /// A whole number of at least one, such as `RUNWAY_CONCURRENCY`.
-fn count(name: &str, default: u32) -> Result<u32> {
+fn count(name: &str, default: u32) -> Result<NonZeroU32> {
     let value = std::env::var(name).unwrap_or_else(|_| default.to_string());
     let count = value
         .parse::<u32>()
         .with_context(|| format!("{name} is not a whole number: {value}"))?;
-    if count < 1 {
-        bail!("{name} must be at least 1: {value}");
-    }
-    Ok(count)
+    NonZeroU32::new(count).ok_or_else(|| anyhow::anyhow!("{name} must be at least 1: {value}"))
 }

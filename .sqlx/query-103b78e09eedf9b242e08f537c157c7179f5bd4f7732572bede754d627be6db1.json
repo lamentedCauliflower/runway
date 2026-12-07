@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE listing_page_work\n                SET state = CASE WHEN attempts >= $3::bigint THEN 'failed'::work_state\n                                 ELSE 'queued'::work_state END,\n                    last_error = $2::text::error_text,\n                    not_before = CASE WHEN attempts >= $3::bigint THEN not_before\n                                      ELSE now() + make_interval(secs => $4) END,\n                    claimed_at = NULL, lease_expires_at = NULL\n              WHERE id = $1\n            RETURNING state = 'failed' AS \"failed!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "failed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Int8",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "103b78e09eedf9b242e08f537c157c7179f5bd4f7732572bede754d627be6db1"
+}

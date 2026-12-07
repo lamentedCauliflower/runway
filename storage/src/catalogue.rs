@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use crate::{Category, Designer, Gender, ImageCollectionKind, Season, SeasonTerm, Storage};
+use crate::{Bytes, Category, Designer, Gender, ImageCollectionKind, Season, SeasonTerm, Storage};
 
 /// Why reading the Catalogue failed.
 #[derive(Debug, thiserror::Error)]
@@ -73,7 +73,7 @@ pub struct CatalogueRendition {
     pub sha256: Vec<u8>,
     pub width: i32,
     pub height: i32,
-    pub byte_size: i64,
+    pub byte_size: Bytes,
     pub content_type: String,
 }
 
@@ -1351,14 +1351,16 @@ fn image_from_row(row: ImageRow) -> CatalogueImage {
             sha256: row.thumbnail_sha256,
             width: row.thumbnail_width,
             height: row.thumbnail_height,
-            byte_size: row.thumbnail_byte_size,
+            byte_size: Bytes::new(row.thumbnail_byte_size)
+                .expect("a stored object's byte size is positive"),
             content_type: row.thumbnail_content_type,
         },
         full: CatalogueRendition {
             sha256: row.full_sha256,
             width: row.full_width,
             height: row.full_height,
-            byte_size: row.full_byte_size,
+            byte_size: Bytes::new(row.full_byte_size)
+                .expect("a stored object's byte size is positive"),
             content_type: row.full_content_type,
         },
     }

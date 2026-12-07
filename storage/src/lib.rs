@@ -18,6 +18,8 @@ use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Transaction};
+use std::num::NonZeroU32;
+use std::time::Duration;
 use uuid::Uuid;
 
 pub mod admin;
@@ -26,6 +28,8 @@ pub mod catalogue;
 pub mod clients;
 pub mod declared;
 mod migrate;
+
+pub use budget::Bytes;
 
 /// The settings this slice needs.
 pub struct Settings {
@@ -280,8 +284,19 @@ pub struct Rendition {
     pub sha256: Vec<u8>,
     pub width: i32,
     pub height: i32,
-    pub byte_size: i64,
+    pub byte_size: Bytes,
     pub content_type: String,
+}
+
+/// A Rendition row as the query reads it, before its bytes get their unit.
+#[derive(Debug, sqlx::FromRow)]
+struct RenditionRow {
+    kind: RenditionKind,
+    sha256: Vec<u8>,
+    width: i32,
+    height: i32,
+    byte_size: i64,
+    content_type: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -358,7 +373,7 @@ pub struct Heartbeat {
     pub image_collections_discovered: i64,
     pub image_collections_fetched: i64,
     pub images_stored: i64,
-    pub stored_bytes: i64,
+    pub stored_bytes: Bytes,
     pub listing_pages_queued: i64,
     pub listing_pages_failed: i64,
     pub image_collection_fetches_queued: i64,
@@ -371,7 +386,7 @@ pub struct Heartbeat {
 /// whether the Rendition itself is new.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoredRendition {
-    pub added_bytes: i64,
+    pub added_bytes: Bytes,
     pub created: bool,
 }
 
@@ -637,12 +652,12 @@ impl Storage {
             .collect())
     }
 
-    /// Every Image Collection whose last check is older than `age_seconds`,
+    /// Every Image Collection whose last check is older than `age`,
     /// with the Season its Crawl Order key needs.
     pub async fn due_image_collection_rechecks(
         &self,
         source_id: i16,
-        age_seconds: f64,
+        age: Duration,
     ) -> Result<Vec<DueRecheck>> {
         let rows = sqlx::query!(
             r#"
@@ -657,7 +672,7 @@ impl Storage {
              ORDER BY ic.ref
             "#,
             source_id,
-            age_seconds
+            age.as_secs_f64()
         )
         .fetch_all(&self.pool)
         .await
@@ -744,7 +759,7 @@ impl Storage {
     pub async fn claim_listing_page(
         &self,
         source_id: i16,
-        lease_seconds: f64,
+        lease: Duration,
     ) -> Result<Option<ListingPageWork>> {
         let mut tx = self
             .pool
@@ -775,7 +790,7 @@ impl Storage {
             RETURNING w.id, w.url::text AS "url!", w.attempts::integer AS "attempts!"
             "#,
             source_id,
-            lease_seconds
+            lease.as_secs_f64()
         )
         .fetch_optional(&mut *tx)
         .await
@@ -802,30 +817,30 @@ impl Storage {
         Ok(())
     }
 
-    /// Record a failed try: queue the unit again after `backoff_seconds`, or
+    /// Record a failed try: queue the unit again after `backoff`, or
     /// mark it failed once it has had `max_attempts` tries. Returns whether it
     /// finally failed.
     pub async fn fail_listing_page(
         &self,
         id: i64,
         error: &str,
-        max_attempts: i32,
-        backoff_seconds: f64,
+        max_attempts: NonZeroU32,
+        backoff: Duration,
     ) -> Result<bool> {
         let failed = sqlx::query_scalar!(
             "UPDATE listing_page_work
-                SET state = CASE WHEN attempts >= $3 THEN 'failed'::work_state
+                SET state = CASE WHEN attempts >= $3::bigint THEN 'failed'::work_state
                                  ELSE 'queued'::work_state END,
                     last_error = $2::text::error_text,
-                    not_before = CASE WHEN attempts >= $3 THEN not_before
+                    not_before = CASE WHEN attempts >= $3::bigint THEN not_before
                                       ELSE now() + make_interval(secs => $4) END,
                     claimed_at = NULL, lease_expires_at = NULL
               WHERE id = $1
             RETURNING state = 'failed' AS \"failed!\"",
             id,
             error,
-            max_attempts,
-            backoff_seconds
+            i64::from(max_attempts.get()),
+            backoff.as_secs_f64()
         )
         .fetch_one(&self.pool)
         .await
@@ -923,12 +938,12 @@ impl Storage {
     }
 
     /// The Source's listings whose latest completed walk is missing or older
-    /// than `age_seconds`; a Refresh walks those again.
+    /// than `age`; a Refresh walks those again.
     pub async fn stale_listings(
         &self,
         source_id: i16,
         listings: &[&str],
-        age_seconds: f64,
+        age: Duration,
     ) -> Result<Vec<String>> {
         if listings.is_empty() {
             return Ok(Vec::new());
@@ -949,7 +964,7 @@ impl Storage {
             "#,
             source_id,
             &listings,
-            age_seconds
+            age.as_secs_f64()
         )
         .fetch_all(&self.pool)
         .await
@@ -960,7 +975,7 @@ impl Storage {
     pub async fn claim_image_collection_fetch(
         &self,
         source_id: i16,
-        lease_seconds: f64,
+        lease: Duration,
     ) -> Result<Option<ImageCollectionFetchWork>> {
         let mut tx = self
             .pool
@@ -991,7 +1006,7 @@ impl Storage {
                       w.attempts::integer AS "attempts!"
             "#,
             source_id,
-            lease_seconds
+            lease.as_secs_f64()
         )
         .fetch_optional(&mut *tx)
         .await
@@ -1042,30 +1057,30 @@ impl Storage {
         Ok(())
     }
 
-    /// Record a failed try: queue the unit again after `backoff_seconds`, or
+    /// Record a failed try: queue the unit again after `backoff`, or
     /// mark it failed once it has had `max_attempts` tries. Returns whether it
     /// finally failed.
     pub async fn fail_image_collection_fetch(
         &self,
         id: i64,
         error: &str,
-        max_attempts: i32,
-        backoff_seconds: f64,
+        max_attempts: NonZeroU32,
+        backoff: Duration,
     ) -> Result<bool> {
         let failed = sqlx::query_scalar!(
             "UPDATE image_collection_fetch_work
-                SET state = CASE WHEN attempts >= $3 THEN 'failed'::work_state
+                SET state = CASE WHEN attempts >= $3::bigint THEN 'failed'::work_state
                                  ELSE 'queued'::work_state END,
                     last_error = $2::text::error_text,
-                    not_before = CASE WHEN attempts >= $3 THEN not_before
+                    not_before = CASE WHEN attempts >= $3::bigint THEN not_before
                                       ELSE now() + make_interval(secs => $4) END,
                     claimed_at = NULL, lease_expires_at = NULL
               WHERE id = $1
             RETURNING state = 'failed' AS \"failed!\"",
             id,
             error,
-            max_attempts,
-            backoff_seconds
+            i64::from(max_attempts.get()),
+            backoff.as_secs_f64()
         )
         .fetch_one(&self.pool)
         .await
@@ -1276,7 +1291,7 @@ impl Storage {
     pub async fn claim_image_download(
         &self,
         source_id: i16,
-        lease_seconds: f64,
+        lease: Duration,
     ) -> Result<Option<ImageDownloadWork>> {
         let mut tx = self
             .pool
@@ -1312,7 +1327,7 @@ impl Storage {
                       claimed.state = 'queued' AS "was_queued!"
             "#,
             source_id,
-            lease_seconds
+            lease.as_secs_f64()
         )
         .fetch_optional(&mut *tx)
         .await
@@ -1361,30 +1376,30 @@ impl Storage {
         Ok(())
     }
 
-    /// Record a failed try: queue the unit again after `backoff_seconds`, or
+    /// Record a failed try: queue the unit again after `backoff`, or
     /// mark it failed once it has had `max_attempts` tries. Returns whether the
     /// unit finally failed.
     pub async fn fail_image_download(
         &self,
         id: i64,
         error: &str,
-        max_attempts: i32,
-        backoff_seconds: f64,
+        max_attempts: NonZeroU32,
+        backoff: Duration,
     ) -> Result<bool> {
         let failed = sqlx::query_scalar!(
             "UPDATE image_download_work
-                SET state = CASE WHEN attempts >= $3 THEN 'failed'::work_state
+                SET state = CASE WHEN attempts >= $3::bigint THEN 'failed'::work_state
                                  ELSE 'queued'::work_state END,
                     last_error = $2::text::error_text,
-                    not_before = CASE WHEN attempts >= $3 THEN not_before
+                    not_before = CASE WHEN attempts >= $3::bigint THEN not_before
                                       ELSE now() + make_interval(secs => $4) END,
                     claimed_at = NULL, lease_expires_at = NULL
               WHERE id = $1
             RETURNING state = 'failed' AS \"failed!\"",
             id,
             error,
-            max_attempts,
-            backoff_seconds
+            i64::from(max_attempts.get()),
+            backoff.as_secs_f64()
         )
         .fetch_one(&self.pool)
         .await
@@ -1538,8 +1553,8 @@ impl Storage {
             source,
         })?;
         let added = match object.rows_affected() {
-            1 => bytes.len() as i64,
-            _ => 0,
+            1 => Bytes::new(bytes.len() as i64).expect("a non-empty Rendition has bytes"),
+            _ => Bytes::ZERO,
         };
         // An inserted row has xmax = 0; a row updated through ON CONFLICT has
         // the current transaction's id there instead.
@@ -1570,8 +1585,8 @@ impl Storage {
 
     /// One Image's Renditions, full before thumbnail.
     pub async fn image_renditions(&self, image_id: i64) -> Result<Vec<Rendition>> {
-        sqlx::query_as!(
-            Rendition,
+        let rows = sqlx::query_as!(
+            RenditionRow,
             r#"
             SELECT r.kind AS "kind!: RenditionKind",
                    r.sha256,
@@ -1591,7 +1606,19 @@ impl Storage {
         .map_err(|source| Error::Database {
             operation: format!("reading Image {image_id}'s Renditions"),
             source,
-        })
+        })?;
+        Ok(rows
+            .into_iter()
+            .map(|row| Rendition {
+                kind: row.kind,
+                sha256: row.sha256,
+                width: row.width,
+                height: row.height,
+                byte_size: Bytes::new(row.byte_size)
+                    .expect("a stored object's byte size is positive"),
+                content_type: row.content_type,
+            })
+            .collect())
     }
 
     /// A stored object's bytes, by the sha256 that names it.
@@ -1617,13 +1644,14 @@ impl Storage {
     }
 
     /// The Storage Budget: every stored object's byte size, each once.
-    pub async fn stored_bytes(&self) -> Result<i64> {
-        sqlx::query_scalar!(
+    pub async fn stored_bytes(&self) -> Result<Bytes> {
+        let bytes = sqlx::query_scalar!(
             "SELECT coalesce(sum(byte_size), 0)::bigint AS \"bytes!\" FROM stored_object"
         )
         .fetch_one(&self.pool)
         .await
-        .map_err(Error::database("reading the bytes stored"))
+        .map_err(Error::database("reading the bytes stored"))?;
+        Ok(Bytes::new(bytes).expect("stored byte sizes are non-negative"))
     }
 
     /// Whether an Admin has paused this Source's crawl (migration 0011). A row
@@ -1641,11 +1669,14 @@ impl Storage {
 
     /// The Storage Budget an Admin set, if one is set; otherwise
     /// `RUNWAY_STORAGE_BUDGET` applies.
-    pub async fn storage_budget_override(&self) -> Result<Option<i64>> {
-        sqlx::query_scalar!("SELECT budget::bigint AS \"budget!\" FROM storage_budget_override")
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(Error::database("reading the Storage Budget override"))
+    pub async fn storage_budget_override(&self) -> Result<Option<Bytes>> {
+        let budget = sqlx::query_scalar!(
+            "SELECT budget::bigint AS \"budget!\" FROM storage_budget_override"
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Error::database("reading the Storage Budget override"))?;
+        Ok(budget.map(|bytes| Bytes::new(bytes).expect("a Storage Budget is non-negative")))
     }
 
     /// The progress counts whose tables stay small enough to read every time.
@@ -1683,7 +1714,11 @@ impl Storage {
 
     /// Upsert this Worker instance's Heartbeat and, in the same transaction,
     /// the Storage Budget it applies. With no budget its budget row is removed.
-    pub async fn report_heartbeat(&self, heartbeat: &Heartbeat, budget: Option<i64>) -> Result<()> {
+    pub async fn report_heartbeat(
+        &self,
+        heartbeat: &Heartbeat,
+        budget: Option<Bytes>,
+    ) -> Result<()> {
         let instance_id = heartbeat.instance_id.to_string();
         let mut tx = self
             .pool
@@ -1726,7 +1761,7 @@ impl Storage {
             heartbeat.image_collections_discovered,
             heartbeat.image_collections_fetched,
             heartbeat.images_stored,
-            heartbeat.stored_bytes,
+            heartbeat.stored_bytes.get(),
             heartbeat.listing_pages_queued,
             heartbeat.listing_pages_failed,
             heartbeat.image_collection_fetches_queued,
@@ -1746,7 +1781,7 @@ impl Storage {
                  VALUES ($1::text::uuid, $2::bigint::byte_budget)
                  ON CONFLICT (instance_id) DO UPDATE SET budget = EXCLUDED.budget",
                 instance_id.as_str(),
-                budget
+                budget.get()
             )
             .execute(&mut *tx)
             .await

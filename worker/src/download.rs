@@ -47,7 +47,7 @@ pub async fn download<S: Source + Clone + Send + Sync + 'static>(
         crawl.progress.downloads_enqueued(retried);
     }
     let mut tasks = JoinSet::new();
-    for _ in 0..crawl.concurrency {
+    for _ in 0..crawl.concurrency.get() {
         tasks.spawn(download_images(crawl.clone(), deadline, fetching.clone()));
     }
     let mut downloaded = 0;
@@ -79,7 +79,7 @@ async fn download_images<S: Source>(
         }
         let Some(work) = crawl
             .storage
-            .claim_image_download(crawl.source_id, crawl.lease_seconds)
+            .claim_image_download(crawl.source_id, crawl.lease)
             .await?
         else {
             // Another task may still hold a lease on the last download, or the
@@ -119,7 +119,7 @@ async fn download_images<S: Source>(
                         work.id,
                         &format!("{err:#}"),
                         crawl.retry.max_attempts,
-                        crawl.retry.delay(work.attempts).as_secs_f64(),
+                        crawl.retry.delay(work.attempts),
                     )
                     .await?;
                 crawl.progress.download_try_failed(failed);

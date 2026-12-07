@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use runway_storage::{ProgressCounts, Storage};
+use runway_storage::{Bytes, ProgressCounts, Storage};
 use tokio::task::JoinHandle;
 
 use crate::politeness::Politeness;
@@ -23,7 +23,7 @@ pub struct Figures {
     pub image_collections_discovered: i64,
     pub image_collections_fetched: i64,
     pub images_stored: i64,
-    pub stored_bytes: i64,
+    pub stored_bytes: Bytes,
     pub listing_pages_queued: i64,
     pub listing_pages_failed: i64,
     pub image_collection_fetches_queued: i64,
@@ -44,7 +44,7 @@ pub struct Start {
     pub source_id: i16,
     pub source: &'static str,
     pub politeness: Politeness,
-    pub budget: Option<i64>,
+    pub budget: Option<Bytes>,
     pub interval: Duration,
 }
 
@@ -54,7 +54,7 @@ struct Inner {
     source: &'static str,
     politeness: Politeness,
     /// `RUNWAY_STORAGE_BUDGET`, read once at startup.
-    env_budget: Option<i64>,
+    env_budget: Option<Bytes>,
     /// The Admin's override; a negative value means none is set.
     budget_override: AtomicI64,
     /// Counts the changes to the effective Storage Budget.
@@ -114,8 +114,8 @@ impl Progress {
         {
             tracing::info!(
                 step = "budget",
-                stored_bytes,
-                budget,
+                stored_bytes = stored_bytes.get(),
+                budget = budget.get(),
                 "the stored bytes are below the budget; queued downloads run"
             );
         }
@@ -130,7 +130,7 @@ impl Progress {
                 budget_changes: AtomicU64::new(0),
                 paused: AtomicBool::new(false),
                 images_stored: AtomicI64::new(catalogue.images_stored),
-                stored_bytes: AtomicI64::new(stored_bytes),
+                stored_bytes: AtomicI64::new(stored_bytes.get()),
                 listing_pages_failed: AtomicI64::new(catalogue.listing_pages_failed),
                 image_collection_fetches_failed: AtomicI64::new(
                     catalogue.image_collection_fetches_failed,
@@ -154,12 +154,15 @@ impl Progress {
     }
 
     /// The running total of stored bytes, seeded from the catalogue at startup.
-    pub fn stored_bytes(&self) -> i64 {
-        self.inner.stored_bytes.load(Ordering::SeqCst)
+    pub fn stored_bytes(&self) -> Bytes {
+        Bytes::new(self.inner.stored_bytes.load(Ordering::SeqCst))
+            .expect("the running total of stored bytes is non-negative")
     }
 
-    pub fn add_stored_bytes(&self, bytes: i64) {
-        self.inner.stored_bytes.fetch_add(bytes, Ordering::SeqCst);
+    pub fn add_stored_bytes(&self, bytes: Bytes) {
+        self.inner
+            .stored_bytes
+            .fetch_add(bytes.get(), Ordering::SeqCst);
     }
 
     /// One more Image has its full Rendition for the first time.
@@ -223,16 +226,16 @@ impl Progress {
 
     /// The effective Storage Budget: the Admin's override when one is set,
     /// otherwise `RUNWAY_STORAGE_BUDGET`, which is `None` when unset.
-    pub fn budget(&self) -> Option<i64> {
+    pub fn budget(&self) -> Option<Bytes> {
         match self.inner.budget_override.load(Ordering::SeqCst) {
-            override_budget if override_budget >= 0 => Some(override_budget),
+            override_budget if override_budget >= 0 => Bytes::new(override_budget),
             _ => self.inner.env_budget,
         }
     }
 
     /// Apply the Admin's override: `Some` sets it, `None` clears it.
-    pub fn set_budget_override(&self, budget: Option<i64>) {
-        let value = budget.unwrap_or(-1);
+    pub fn set_budget_override(&self, budget: Option<Bytes>) {
+        let value = budget.map_or(-1, Bytes::get);
         if self.inner.budget_override.swap(value, Ordering::SeqCst) != value {
             self.inner.budget_changes.fetch_add(1, Ordering::SeqCst);
         }
@@ -267,8 +270,8 @@ impl Progress {
         }
         if !self.inner.budget_reached.swap(true, Ordering::SeqCst) {
             tracing::warn!(
-                stored_bytes = stored,
-                budget,
+                stored_bytes = stored.get(),
+                budget = budget.get(),
                 "Storage Budget reached; downloads stay queued"
             );
         }
@@ -320,8 +323,8 @@ impl Progress {
             image_collections_discovered = counts.image_collections_discovered,
             image_collections_fetched = counts.image_collections_fetched,
             images_stored = self.inner.images_stored.load(Ordering::SeqCst),
-            stored_bytes = self.stored_bytes(),
-            budget = self.budget(),
+            stored_bytes = self.stored_bytes().get(),
+            budget = self.budget().map(Bytes::get),
             concurrency = self.inner.politeness.limit(),
             listing_pages_queued = counts.listing_pages_queued,
             listing_pages_failed = self.inner.listing_pages_failed.load(Ordering::SeqCst),

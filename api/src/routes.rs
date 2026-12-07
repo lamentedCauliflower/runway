@@ -582,7 +582,7 @@ fn rendition_item(rendition: CatalogueRendition, public_url: &str) -> ImageRendi
         ),
         width: rendition.width,
         height: rendition.height,
-        byte_size: rendition.byte_size,
+        byte_size: rendition.byte_size.get(),
         content_type: rendition.content_type,
     }
 }
