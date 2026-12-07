@@ -6,8 +6,9 @@
 use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use axum::http::{Method, header};
+use clap::{Parser, Subcommand};
 use runway_storage::Storage;
 use runway_storage::admin::CreateAdminError;
 use secrecy::{ExposeSecret, SecretString};
@@ -38,8 +39,28 @@ use settings::Settings;
 /// How long between attempts while Postgres or S3 is not ready.
 const POLL: Duration = Duration::from_secs(1);
 
+/// The command line: no subcommand runs the server, as the service does.
+#[derive(Debug, Parser)]
+#[command(
+    name = "runway-api",
+    about = "The Catalogue API, the Admin Console, and the commands that set them up"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Print one fresh API key in the Console's format.
+    GenerateKey,
+    /// Create an Admin from its login and the password on stdin.
+    CreateAdmin { login: String },
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
+    let cli = Cli::parse();
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     // fmt writes to stdout; the JSON formatter keeps one line per event.
     tracing_subscriber::fmt()
@@ -47,32 +68,28 @@ async fn main() -> ExitCode {
         .with_env_filter(filter)
         .init();
 
-    if std::env::args().nth(1).as_deref() == Some("generate-key") {
-        return match generate_key() {
+    match cli.command {
+        Some(Command::GenerateKey) => match generate_key() {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("runway-api generate-key: {err:#}");
                 ExitCode::FAILURE
             }
-        };
-    }
-
-    if std::env::args().nth(1).as_deref() == Some("create-admin") {
-        return match create_admin().await {
+        },
+        Some(Command::CreateAdmin { login }) => match create_admin(&login).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("runway-api create-admin: {err:#}");
                 ExitCode::FAILURE
             }
-        };
-    }
-
-    match run().await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            tracing::error!(error = format!("{err:#}"), "runway-api failed");
-            ExitCode::FAILURE
-        }
+        },
+        None => match run().await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                tracing::error!(error = format!("{err:#}"), "runway-api failed");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 
@@ -85,7 +102,7 @@ async fn run() -> Result<()> {
         .as_deref()
         .map(declared::load)
         .transpose()?;
-    let mut shutdown = shutdown::install();
+    let mut shutdown = shutdown::install().context("installing the signal handlers")?;
 
     tracing::info!(step = "connect", "connecting to Postgres and S3");
     // The stack starts the API beside Postgres and RustFS, so wait for them
@@ -180,26 +197,34 @@ async fn run() -> Result<()> {
 /// `runway-api generate-key`: one fresh API key, in the Console's format, with
 /// no settings and no storage.
 fn generate_key() -> Result<()> {
-    if std::env::args().nth(2).is_some() {
-        bail!("usage: runway-api generate-key");
-    }
     println!("{}", runway_storage::clients::generate_api_key()?);
     Ok(())
 }
 
 /// `runway-api create-admin <login>`: the password is read from stdin, hashed
 /// with argon2id, and stored. There is no acting Admin, so no audit entry.
-async fn create_admin() -> Result<()> {
-    let mut args = std::env::args().skip(1);
-    let command = args.next();
-    let login = args.next();
-    if command.as_deref() != Some("create-admin") || args.next().is_some() {
-        bail!("usage: runway-api create-admin <login>");
-    }
-    let Some(login) = login else {
-        bail!("usage: runway-api create-admin <login>");
-    };
+async fn create_admin(login: &str) -> Result<()> {
+    // Stdin is blocking I/O, so it runs off the runtime's threads.
+    let password = tokio::task::spawn_blocking(read_password)
+        .await
+        .context("reading the password from stdin")??;
 
+    let settings = Settings::from_env()?;
+    let storage = Storage::connect(&settings.storage).await?;
+    storage.migrate().await?;
+    let hash = admin::hash_password(password.expose_secret())?;
+    let id = storage
+        .create_admin(login, &hash)
+        .await
+        .map_err(|error| match error {
+            CreateAdminError::Other(error) => error,
+            error => anyhow::Error::new(error),
+        })?;
+    println!("created Admin {login} (id {id})");
+    Ok(())
+}
+
+fn read_password() -> Result<SecretString> {
     let mut input = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)
         .context("reading the password from stdin")?;
@@ -209,22 +234,9 @@ async fn create_admin() -> Result<()> {
     input.truncate(length);
     let password = SecretString::from(input);
     if password.expose_secret().is_empty() {
-        bail!("the password read from stdin is empty");
+        anyhow::bail!("the password read from stdin is empty");
     }
-
-    let settings = Settings::from_env()?;
-    let storage = Storage::connect(&settings.storage).await?;
-    storage.migrate().await?;
-    let hash = admin::hash_password(password.expose_secret())?;
-    let id = storage
-        .create_admin(&login, &hash)
-        .await
-        .map_err(|error| match error {
-            CreateAdminError::Other(error) => error,
-            error => anyhow::Error::new(error),
-        })?;
-    println!("created Admin {login} (id {id})");
-    Ok(())
+    Ok(password)
 }
 
 /// Connect, apply the migrations and ensure the bucket, which all need the

@@ -560,7 +560,6 @@ async fn seed_admin(env: &TestEnv) -> i64 {
 
 /// A Collection of `designer`, with the Source Link the deferred constraint
 /// requires, and optionally shown in `city`.
-#[allow(clippy::too_many_arguments)]
 pub async fn seed_collection(
     env: &TestEnv,
     designer: i64,

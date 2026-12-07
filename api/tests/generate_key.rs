@@ -1,4 +1,5 @@
-//! `runway-api generate-key`: one fresh API key on stdout, and nothing else.
+//! `runway-api`'s subcommands: `generate-key` prints one fresh API key on
+//! stdout, and a wrong invocation, of either subcommand, prints a usage error.
 
 use std::process::Stdio;
 
@@ -6,7 +7,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use tokio::process::Command;
 
-/// The real binary with a clean environment: `generate-key` needs no settings.
+/// The real binary with a clean environment: a usage error needs no settings.
 fn command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_runway-api"));
     command.env_clear().env("RUST_LOG", "warn");
@@ -70,7 +71,27 @@ async fn generate_key_with_an_extra_argument_is_a_usage_error() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("usage: runway-api generate-key"),
+        stderr
+            .to_lowercase()
+            .contains("usage: runway-api generate-key"),
+        "a usage error names the usage on stderr: {stderr:?}"
+    );
+}
+
+#[tokio::test]
+async fn create_admin_without_a_login_is_a_usage_error() {
+    let output = run(&["create-admin"]).await;
+    assert!(!output.status.success(), "a missing login exits non-zero");
+    assert!(
+        output.stdout.is_empty(),
+        "a usage error prints nothing on stdout: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr
+            .to_lowercase()
+            .contains("usage: runway-api create-admin"),
         "a usage error names the usage on stderr: {stderr:?}"
     );
 }

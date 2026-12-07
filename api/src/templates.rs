@@ -5,7 +5,7 @@ use askama::Template;
 use crate::workers::Dashboard;
 
 /// The signed-in home page.
-#[derive(Template)]
+#[derive(Template, Debug)]
 #[template(path = "home.html")]
 pub struct HomeTemplate<'a> {
     pub login: &'a str,
@@ -16,7 +16,7 @@ pub struct HomeTemplate<'a> {
 }
 
 /// The refreshing Workers table, rendered alone for htmx.
-#[derive(Template)]
+#[derive(Template, Debug)]
 #[template(path = "workers.html")]
 pub struct WorkersTemplate<'a> {
     pub csrf_token: &'a str,
@@ -26,6 +26,7 @@ pub struct WorkersTemplate<'a> {
 }
 
 /// One row of the Admins page.
+#[derive(Debug)]
 pub struct AdminRowView {
     pub id: i64,
     pub login: String,
@@ -36,7 +37,7 @@ pub struct AdminRowView {
 }
 
 /// The Admins page: every Admin and the form that creates one.
-#[derive(Template)]
+#[derive(Template, Debug)]
 #[template(path = "admins.html")]
 pub struct AdminsTemplate<'a> {
     pub csrf_token: &'a str,
@@ -45,6 +46,7 @@ pub struct AdminsTemplate<'a> {
 }
 
 /// One row of the audit log.
+#[derive(Debug)]
 pub struct AuditEntryView {
     pub acted_at: String,
     pub admin: String,
@@ -54,7 +56,7 @@ pub struct AuditEntryView {
 }
 
 /// The audit log page, newest first. An empty cursor is the last page.
-#[derive(Template)]
+#[derive(Template, Debug)]
 #[template(path = "audit.html")]
 pub struct AuditTemplate<'a> {
     pub csrf_token: &'a str,
@@ -63,13 +65,14 @@ pub struct AuditTemplate<'a> {
 }
 
 /// Sign-in, with a message when the previous attempt failed.
-#[derive(Template)]
+#[derive(Template, Debug)]
 #[template(path = "sign_in.html")]
 pub struct SignInTemplate<'a> {
     pub error: &'a str,
 }
 
 /// One failed unit of a work queue.
+#[derive(Debug)]
 pub struct FailedWorkView {
     pub id: i64,
     pub reference: String,
@@ -78,7 +81,7 @@ pub struct FailedWorkView {
 }
 
 /// One queue's failed units for a Source, newest first.
-#[derive(Template)]
+#[derive(Template, Debug)]
 #[template(path = "failed_work.html")]
 pub struct FailedWorkTemplate<'a> {
     pub source: &'a str,
@@ -98,7 +101,7 @@ use crate::admin_catalogue::{
 };
 
 /// The Merge Candidates page: the threshold form and each pair's actions.
-#[derive(Template)]
+#[derive(Template, Debug)]
 #[template(path = "merge_candidates.html")]
 pub struct MergeCandidatesTemplate<'a> {
     pub csrf_token: &'a str,
@@ -109,7 +112,7 @@ pub struct MergeCandidatesTemplate<'a> {
 }
 
 /// The Designers list, with its search box.
-#[derive(Template)]
+#[derive(Template, Debug)]
 #[template(path = "designers.html")]
 pub struct DesignersTemplate<'a> {
     pub csrf_token: &'a str,
@@ -119,6 +122,7 @@ pub struct DesignersTemplate<'a> {
 }
 
 /// The Collections page's filter form, as the page echoes it back.
+#[derive(Debug)]
 pub struct CollectionFilterView {
     pub designer: String,
     pub season_year: String,
@@ -128,6 +132,7 @@ pub struct CollectionFilterView {
 }
 
 /// One City in the Collections page's City picker.
+#[derive(Debug)]
 pub struct CityOption {
     pub id: i32,
     pub label: String,
@@ -135,7 +140,7 @@ pub struct CityOption {
 }
 
 /// The Collections list, newest Season first, with its filters.
-#[derive(Template)]
+#[derive(Template, Debug)]
 #[template(path = "collections.html")]
 pub struct CollectionsTemplate<'a> {
     pub csrf_token: &'a str,
@@ -146,7 +151,7 @@ pub struct CollectionsTemplate<'a> {
 }
 
 /// One Designer's page.
-#[derive(Template)]
+#[derive(Template, Debug)]
 #[template(path = "designer.html")]
 pub struct DesignerTemplate<'a> {
     pub csrf_token: &'a str,
@@ -159,7 +164,7 @@ pub struct DesignerTemplate<'a> {
 }
 
 /// One Collection's page.
-#[derive(Template)]
+#[derive(Template, Debug)]
 #[template(path = "collection.html")]
 pub struct CollectionTemplate<'a> {
     pub csrf_token: &'a str,
@@ -170,7 +175,7 @@ pub struct CollectionTemplate<'a> {
 }
 
 /// One Image Collection's page.
-#[derive(Template)]
+#[derive(Template, Debug)]
 #[template(path = "image_collection.html")]
 pub struct ImageCollectionTemplate<'a> {
     pub csrf_token: &'a str,
@@ -182,7 +187,7 @@ pub struct ImageCollectionTemplate<'a> {
 }
 
 /// One Image's page.
-#[derive(Template)]
+#[derive(Template, Debug)]
 #[template(path = "image.html")]
 pub struct ImageTemplate<'a> {
     pub csrf_token: &'a str,
@@ -191,7 +196,7 @@ pub struct ImageTemplate<'a> {
 }
 
 /// The Find page: a Rendition's Images, or why the lookup found nothing.
-#[derive(Template)]
+#[derive(Template, Debug)]
 #[template(path = "find.html")]
 pub struct FindTemplate<'a> {
     pub csrf_token: &'a str,
@@ -203,7 +208,7 @@ pub struct FindTemplate<'a> {
 use crate::admin_clients::{ClientItem, IssuedKeyItem};
 
 /// The Clients page: every Client, its keys, and the forms that change them.
-#[derive(Template)]
+#[derive(Template, Debug)]
 #[template(path = "clients.html")]
 pub struct ClientsTemplate<'a> {
     pub csrf_token: &'a str,

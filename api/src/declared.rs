@@ -25,21 +25,21 @@ const KEY_BYTES: usize = 32;
 
 /// The file's shape. Both members are required and unknown members are refused,
 /// so a mistyped declaration never passes for an empty one.
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 struct Declaration {
     admins: BTreeMap<String, DeclaredAdminEntry>,
     clients: BTreeMap<String, DeclaredClientEntry>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 struct DeclaredAdminEntry {
     #[serde(rename = "passwordCredential")]
     password_credential: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 struct DeclaredClientEntry {
     #[serde(rename = "keyCredentials")]
@@ -47,6 +47,7 @@ struct DeclaredClientEntry {
 }
 
 /// The records the file declares, every secret resolved.
+#[derive(Debug)]
 pub struct Declared {
     pub admins: Vec<DeclaredAdmin>,
     pub clients: Vec<DeclaredClient>,

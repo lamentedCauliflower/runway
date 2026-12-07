@@ -4,12 +4,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::StatusCode;
 use axum::response::Html;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router, middleware};
 use runway_storage::Storage;
 use tower_http::cors::CorsLayer;
+use tower_http::timeout::TimeoutLayer;
+use tower_http::trace::TraceLayer;
 use utoipa::openapi::OpenApi;
 
 use crate::admin;
@@ -31,6 +34,16 @@ pub struct CatalogueState {
     pub public_url: Arc<str>,
 }
 
+impl std::fmt::Debug for CatalogueState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogueState")
+            .field("storage", &"[storage]")
+            .field("openapi", &"[OpenAPI document]")
+            .field("public_url", &self.public_url)
+            .finish()
+    }
+}
+
 /// The Admin Console's state; nothing in it is for the Catalogue API.
 #[derive(Clone)]
 pub struct AdminState {
@@ -39,6 +52,38 @@ pub struct AdminState {
     pub session_lifetime: Duration,
     /// `RUNWAY_WORKER_DOWN_AFTER`, how old a Heartbeat may be before its Worker is down.
     pub worker_down_after: Duration,
+}
+
+impl std::fmt::Debug for AdminState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminState")
+            .field("storage", &"[storage]")
+            .field("openapi", &"[OpenAPI document]")
+            .field("session_lifetime", &self.session_lifetime)
+            .field("worker_down_after", &self.worker_down_after)
+            .finish()
+    }
+}
+
+/// How long a request may take before it is answered with 408.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// The largest request body either router accepts. The Console's forms and
+/// JSON requests are far smaller; the Catalogue API sends none.
+const BODY_LIMIT: usize = 64 * 1024;
+
+/// The layers every request passes through, in both routers.
+fn http_layers(router: Router, timeout: Duration, body_limit: usize) -> Router {
+    router
+        .layer(DefaultBodyLimit::max(body_limit))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            timeout,
+        ))
+        .layer(TraceLayer::new_for_http())
+}
+
+fn standard_layers(router: Router) -> Router {
+    http_layers(router, REQUEST_TIMEOUT, BODY_LIMIT)
 }
 
 /// The whole Catalogue API. `/v1` endpoints other than the document, its docs
@@ -71,7 +116,7 @@ pub fn router(storage: Storage, openapi: OpenApi, cors: CorsLayer, public_url: S
         .route("/v1/renditions/{sha256}", get(routes::rendition))
         .route("/v1/openapi.json", get(document))
         .route("/v1/docs", get(docs));
-    protected.merge(public).layer(cors).with_state(state)
+    standard_layers(protected.merge(public).layer(cors).with_state(state))
 }
 
 /// The Admin Console. Sign-in, its document and the vendored htmx are public;
@@ -317,7 +362,7 @@ pub fn admin_router(
         .route("/api/sessions", post(admin_routes::post_session))
         .route("/api/openapi.json", get(admin_document))
         .route("/static/htmx.min.js", get(admin_routes::htmx));
-    protected.merge(public).with_state(state)
+    standard_layers(protected.merge(public).with_state(state))
 }
 
 async fn document(State(state): State<CatalogueState>) -> Json<OpenApi> {
@@ -330,4 +375,65 @@ async fn admin_document(State(state): State<AdminState>) -> Json<OpenApi> {
 
 async fn docs() -> Html<&'static str> {
     Html(openapi::DOCS_HTML)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn echo(body: String) -> String {
+        body
+    }
+
+    /// Serve `router` on a loopback port until the test ends.
+    async fn serve(router: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let address = listener.local_addr().expect("the bound address");
+        tokio::spawn(async move {
+            axum::serve(listener, router)
+                .await
+                .expect("serve the test router");
+        });
+        format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn a_request_past_the_timeout_answers_408() {
+        let base = serve(http_layers(
+            Router::new().route(
+                "/slow",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }),
+            ),
+            Duration::from_millis(50),
+            BODY_LIMIT,
+        ))
+        .await;
+
+        let response = reqwest::get(format!("{base}/slow"))
+            .await
+            .expect("GET /slow");
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_limit_answers_413() {
+        let base = serve(http_layers(
+            Router::new().route("/echo", post(echo)),
+            REQUEST_TIMEOUT,
+            1024,
+        ))
+        .await;
+
+        let response = reqwest::Client::new()
+            .post(format!("{base}/echo"))
+            .body("x".repeat(1025))
+            .send()
+            .await
+            .expect("POST /echo");
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
 }
