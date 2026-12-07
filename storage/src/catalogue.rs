@@ -5,11 +5,32 @@
 //! never listed, a Hidden one and everything under it are absent, and a
 //! merged id resolves to the survivor (migrations 0002 and 0012).
 
-use anyhow::{Context, Result};
-
 use std::collections::HashMap;
 
 use crate::{Category, Designer, Gender, ImageCollectionKind, Season, SeasonTerm, Storage};
+
+/// Why reading the Catalogue failed.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The database could not be read.
+    #[error("{operation}")]
+    Database {
+        /// The read that failed, for the log line.
+        operation: String,
+        /// What Postgres said.
+        #[source]
+        source: sqlx::Error,
+    },
+}
+
+impl Error {
+    fn database(operation: impl Into<String>) -> impl FnOnce(sqlx::Error) -> Self {
+        move |source| Self::Database {
+            operation: operation.into(),
+            source,
+        }
+    }
+}
 
 /// A City as the filter offers it: its id joins a Collection to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,19 +222,19 @@ impl Storage {
     /// The Client an unrevoked API key belongs to, or `None` when no key has
     /// that sha256 or the key is revoked. `api_key_client()` (0009) is the
     /// only lookup, so a revoked key stops working at once.
-    pub async fn api_key_client(&self, key_hash: &[u8]) -> Result<Option<i64>> {
+    pub async fn api_key_client(&self, key_hash: &[u8]) -> Result<Option<i64>, Error> {
         sqlx::query_scalar!(
             r#"SELECT api_key_client($1::sha256_digest) AS "client_id""#,
             key_hash
         )
         .fetch_one(&self.pool)
         .await
-        .context("reading the Client of an API key")
+        .map_err(Error::database("reading the Client of an API key"))
     }
 
     /// The stored object a sha256 names, when some visible Image uses it.
     /// `None` covers both an unknown object and one every Image using it hides.
-    pub async fn catalogue_rendition(&self, sha256: &[u8]) -> Result<Option<String>> {
+    pub async fn catalogue_rendition(&self, sha256: &[u8]) -> Result<Option<String>, Error> {
         sqlx::query_scalar!(
             r#"
             SELECT content_type::text AS "content_type!"
@@ -225,7 +246,7 @@ impl Storage {
         )
         .fetch_optional(&self.pool)
         .await
-        .context("reading a visible stored object")
+        .map_err(Error::database("reading a visible stored object"))
     }
 
     /// Up to `limit` surviving, visible Designers after `after`, in normalised
@@ -234,7 +255,7 @@ impl Storage {
         &self,
         after: Option<&DesignerPosition>,
         limit: i64,
-    ) -> Result<DesignerPage> {
+    ) -> Result<DesignerPage, Error> {
         let name = after.map(|position| position.normalised_name.as_str());
         let id = after.map_or(0, |position| position.id);
         let mut rows = sqlx::query!(
@@ -257,7 +278,7 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .context("reading a page of the Designers")?;
+        .map_err(Error::database("reading a page of the Designers"))?;
 
         let mut designers = Vec::with_capacity(rows.len().min(limit as usize));
         let has_more = rows.len() as i64 > limit;
@@ -290,7 +311,7 @@ impl Storage {
         query: &str,
         after: Option<&DesignerSearchPosition>,
         limit: i64,
-    ) -> Result<DesignerSearchPage> {
+    ) -> Result<DesignerSearchPage, Error> {
         let (distance, name, id) = match after {
             Some(position) => (
                 Some(position.distance),
@@ -327,7 +348,7 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .context("searching the Designers")?;
+        .map_err(Error::database("searching the Designers"))?;
 
         let mut designers = Vec::with_capacity(rows.len().min(limit as usize));
         let has_more = rows.len() as i64 > limit;
@@ -356,7 +377,10 @@ impl Storage {
     /// visible Collections of the survivor and of every Designer merged into
     /// it, newest Season first. `None` when the id is unknown or Hidden, itself
     /// or through its chain.
-    pub async fn catalogue_designer(&self, id: i64) -> Result<Option<DesignerWithCollections>> {
+    pub async fn catalogue_designer(
+        &self,
+        id: i64,
+    ) -> Result<Option<DesignerWithCollections>, Error> {
         let designer = sqlx::query!(
             r#"
             WITH RECURSIVE chain (id, merged_into_id) AS (
@@ -378,7 +402,7 @@ impl Storage {
         )
         .fetch_optional(&self.pool)
         .await
-        .with_context(|| format!("reading Designer {id}"))?;
+        .map_err(Error::database(format!("reading Designer {id}")))?;
         let Some(designer) = designer else {
             return Ok(None);
         };
@@ -420,7 +444,10 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .with_context(|| format!("reading Designer {}'s Collections", designer.id))?;
+        .map_err(Error::database(format!(
+            "reading Designer {}'s Collections",
+            designer.id
+        )))?;
 
         let designer = Designer {
             id: designer.id,
@@ -454,7 +481,7 @@ impl Storage {
         filter: &CollectionFilter,
         after: Option<&CollectionPosition>,
         limit: i64,
-    ) -> Result<CollectionPage> {
+    ) -> Result<CollectionPage, Error> {
         let mut rows = sqlx::query!(
             r#"
             WITH RECURSIVE
@@ -541,7 +568,7 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .context("reading a page of the Collections")?;
+        .map_err(Error::database("reading a page of the Collections"))?;
 
         let mut collections = Vec::with_capacity(rows.len().min(limit as usize));
         let has_more = rows.len() as i64 > limit;
@@ -577,7 +604,7 @@ impl Storage {
     }
 
     /// Every City, in name order, so a UI can offer the filter.
-    pub async fn catalogue_cities(&self) -> Result<Vec<CatalogueCity>> {
+    pub async fn catalogue_cities(&self) -> Result<Vec<CatalogueCity>, Error> {
         let rows = sqlx::query!(
             r#"
             SELECT id AS "id!",
@@ -589,7 +616,7 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .context("reading the Cities")?;
+        .map_err(Error::database("reading the Cities"))?;
         Ok(rows
             .into_iter()
             .map(|row| CatalogueCity {
@@ -603,7 +630,10 @@ impl Storage {
     /// One Collection, its id resolved through the Merge chain, with its
     /// visible Image Collections. `None` when the id names no visible
     /// Collection, merging a Hidden one included.
-    pub async fn catalogue_collection(&self, id: i64) -> Result<Option<CatalogueCollectionDetail>> {
+    pub async fn catalogue_collection(
+        &self,
+        id: i64,
+    ) -> Result<Option<CatalogueCollectionDetail>, Error> {
         let survivor = sqlx::query_scalar!(
             r#"
             WITH RECURSIVE up (id, merged_into_id) AS (
@@ -623,7 +653,9 @@ impl Storage {
         )
         .fetch_optional(&self.pool)
         .await
-        .with_context(|| format!("resolving Collection {id} through its Merge chain"))?;
+        .map_err(Error::database(format!(
+            "resolving Collection {id} through its Merge chain"
+        )))?;
         let Some(survivor) = survivor else {
             return Ok(None);
         };
@@ -660,7 +692,7 @@ impl Storage {
         )
         .fetch_one(&self.pool)
         .await
-        .with_context(|| format!("reading Collection {survivor}"))?;
+        .map_err(Error::database(format!("reading Collection {survivor}")))?;
 
         let image_collections = sqlx::query!(
             r#"
@@ -684,7 +716,9 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .with_context(|| format!("reading Collection {survivor}'s Image Collections"))?;
+        .map_err(Error::database(format!(
+            "reading Collection {survivor}'s Image Collections"
+        )))?;
 
         Ok(Some(CatalogueCollectionDetail {
             collection: CatalogueCollection {
@@ -720,14 +754,16 @@ impl Storage {
         image_collection: i64,
         after: Option<&ImagePosition>,
         limit: i64,
-    ) -> Result<Option<ImagePage>> {
+    ) -> Result<Option<ImagePage>, Error> {
         let visible = sqlx::query_scalar!(
             r#"SELECT image_collection_visible($1) AS "visible!""#,
             image_collection
         )
         .fetch_one(&self.pool)
         .await
-        .with_context(|| format!("reading Image Collection {image_collection}'s visibility"))?;
+        .map_err(Error::database(format!(
+            "reading Image Collection {image_collection}'s visibility"
+        )))?;
         if !visible {
             return Ok(None);
         }
@@ -755,7 +791,7 @@ impl Storage {
 
     /// One visible Image with both Renditions. `None` when the id is unknown,
     /// Hidden or short of a Rendition, so its detail answers 404.
-    pub async fn catalogue_image(&self, id: i64) -> Result<Option<CatalogueImage>> {
+    pub async fn catalogue_image(&self, id: i64) -> Result<Option<CatalogueImage>, Error> {
         let mut rows = self
             .catalogue_image_rows(None, Some(std::slice::from_ref(&id)), None, 1)
             .await?;
@@ -772,7 +808,7 @@ impl Storage {
         filter: &ImageFeedFilter,
         after: Option<&NewestImagePosition>,
         limit: i64,
-    ) -> Result<NewestImagePage> {
+    ) -> Result<NewestImagePage, Error> {
         let collection = filter.collection;
         let mut rows = sqlx::query!(
             r#"
@@ -898,7 +934,7 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .context("reading a page of the newest Image feed")?;
+        .map_err(Error::database("reading a page of the newest Image feed"))?;
 
         let has_more = rows.len() as i64 > limit;
         if has_more {
@@ -931,14 +967,14 @@ impl Storage {
         seed: i64,
         after: Option<&ShuffleImagePosition>,
         limit: i64,
-    ) -> Result<ShuffleImagePage> {
+    ) -> Result<ShuffleImagePage, Error> {
         let start_key = match after {
             Some(position) => position.start_key,
             None => {
                 sqlx::query_scalar!(r#"SELECT image_shuffle_key($1::bigint) AS "start!""#, seed)
                     .fetch_one(&self.pool)
                     .await
-                    .context("reading the shuffle start key")?
+                    .map_err(Error::database("reading the shuffle start key"))?
             }
         };
         // Where the page resumes: the previous page's cursor, or the seed's
@@ -1030,7 +1066,7 @@ impl Storage {
         after: Option<(i64, i64)>,
         before: Option<(i64, i64)>,
         limit: i64,
-    ) -> Result<Vec<(i64, i64)>> {
+    ) -> Result<Vec<(i64, i64)>, Error> {
         let collection = filter.collection;
         let rows = sqlx::query!(
             r#"
@@ -1119,11 +1155,11 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .context("reading a page of the shuffled Image feed")?;
+        .map_err(Error::database("reading a page of the shuffled Image feed"))?;
         Ok(rows.into_iter().map(|row| (row.key, row.id)).collect())
     }
 
-    async fn catalogue_images_by_ids(&self, ids: &[i64]) -> Result<Vec<CatalogueImage>> {
+    async fn catalogue_images_by_ids(&self, ids: &[i64]) -> Result<Vec<CatalogueImage>, Error> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -1138,7 +1174,7 @@ impl Storage {
 
     /// Up to 100 visible Images by id, each with both Renditions. An id that
     /// is unknown, Hidden or short of a Rendition is simply absent.
-    pub async fn catalogue_images(&self, ids: &[i64]) -> Result<Vec<CatalogueImage>> {
+    pub async fn catalogue_images(&self, ids: &[i64]) -> Result<Vec<CatalogueImage>, Error> {
         let rows = self
             .catalogue_image_rows(None, Some(ids), None, ids.len() as i64)
             .await?;
@@ -1155,7 +1191,7 @@ impl Storage {
         images: Option<&[i64]>,
         after: Option<&ImagePosition>,
         limit: i64,
-    ) -> Result<Vec<ImageRow>> {
+    ) -> Result<Vec<ImageRow>, Error> {
         sqlx::query_as!(
             ImageRow,
             r#"
@@ -1255,7 +1291,7 @@ impl Storage {
         )
         .fetch_all(&self.pool)
         .await
-        .context("reading a page of Images")
+        .map_err(Error::database("reading a page of Images"))
     }
 }
 
@@ -1333,5 +1369,17 @@ fn city(id: Option<i32>, name: Option<String>, country: Option<String>) -> Optio
     match (id, name, country) {
         (Some(id), Some(name), Some(country)) => Some(CatalogueCity { id, name, country }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_database_error_names_the_read_and_keeps_its_cause() {
+        let error = Error::database("reading a page of the Designers")(sqlx::Error::RowNotFound);
+        assert_eq!(error.to_string(), "reading a page of the Designers");
+        assert!(std::error::Error::source(&error).is_some());
     }
 }

@@ -97,7 +97,7 @@ pub async fn designers(
                 .storage
                 .catalogue_designers_search(text, after.as_ref(), page_size)
                 .await
-                .map_err(ApiError::internal)?;
+                .map_err(|error| ApiError::internal(error.into()))?;
             let next_cursor = page.next.as_ref().map(cursor::encode_designer_search);
             let items = page.designers.into_iter().map(designer_item).collect();
             (items, next_cursor)
@@ -112,7 +112,7 @@ pub async fn designers(
                 .storage
                 .catalogue_designers(after.as_ref(), page_size)
                 .await
-                .map_err(ApiError::internal)?;
+                .map_err(|error| ApiError::internal(error.into()))?;
             let next_cursor = page.next.as_ref().map(cursor::encode_designer);
             let items = page.designers.into_iter().map(designer_item).collect();
             (items, next_cursor)
@@ -147,7 +147,7 @@ pub async fn designer(
         .storage
         .catalogue_designer(id)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(|error| ApiError::internal(error.into()))?
     else {
         return Err(ApiError::not_found());
     };
@@ -198,7 +198,7 @@ pub async fn collections(
         .storage
         .catalogue_collections(&filter, after.as_ref(), page_size)
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(|error| ApiError::internal(error.into()))?;
     let next_cursor = page.next.as_ref().map(cursor::encode_collection);
     Ok(Json(CollectionList {
         items: page
@@ -253,7 +253,7 @@ pub async fn images(
                 .storage
                 .catalogue_images_newest(&filter, after.as_ref(), page_size)
                 .await
-                .map_err(ApiError::internal)?;
+                .map_err(|error| ApiError::internal(error.into()))?;
             let next_cursor = page.next.as_ref().map(cursor::encode_newest_image);
             let items = page
                 .images
@@ -273,7 +273,7 @@ pub async fn images(
                 .storage
                 .catalogue_images_shuffled(&filter, seed, after.as_ref(), page_size)
                 .await
-                .map_err(ApiError::internal)?;
+                .map_err(|error| ApiError::internal(error.into()))?;
             let next_cursor = page.next.as_ref().map(cursor::encode_shuffle_image);
             let items = page
                 .images
@@ -330,7 +330,7 @@ pub async fn image_collection_images(
         .storage
         .catalogue_image_collection_images(id, after.as_ref(), page_size)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(|error| ApiError::internal(error.into()))?
     else {
         return Err(ApiError::not_found());
     };
@@ -370,7 +370,7 @@ pub async fn image(
         .storage
         .catalogue_image(id)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(|error| ApiError::internal(error.into()))?
         .ok_or_else(ApiError::not_found)?;
     Ok(Json(image_item(found, &state.public_url)))
 }
@@ -399,7 +399,7 @@ pub async fn images_batch(
         .storage
         .catalogue_images(&ids)
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(|error| ApiError::internal(error.into()))?;
     let mut found: HashMap<i64, CatalogueImage> =
         found.into_iter().map(|image| (image.id, image)).collect();
     let mut items = Vec::with_capacity(ids.len());
@@ -428,7 +428,7 @@ pub async fn cities(State(state): State<CatalogueState>) -> Result<Json<CityList
         .storage
         .catalogue_cities()
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(|error| ApiError::internal(error.into()))?;
     Ok(Json(CityList {
         items: cities.into_iter().map(CityItem::from).collect(),
         next_cursor: None,
@@ -461,7 +461,7 @@ pub async fn collection(
         .storage
         .catalogue_collection(id)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(|error| ApiError::internal(error.into()))?
         .ok_or_else(ApiError::not_found)?;
     Ok(Json(CollectionDetail::from(detail)))
 }
@@ -1072,7 +1072,7 @@ pub async fn rendition(
         .storage
         .catalogue_rendition(&digest)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(|error| ApiError::internal(error.into()))?
     else {
         return Ok(rendition_not_found());
     };
