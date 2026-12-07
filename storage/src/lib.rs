@@ -558,15 +558,21 @@ impl Storage {
 
     /// Every surviving Designer, in normalised name order.
     pub async fn designers(&self) -> Result<Vec<Designer>> {
-        sqlx::query_as!(
-            Designer,
+        let rows = sqlx::query!(
             "SELECT id, name::text AS \"name!\" FROM designer
               WHERE merged_into_id IS NULL
               ORDER BY normalise_name(name), id"
         )
         .fetch_all(&self.pool)
         .await
-        .map_err(Error::database("reading the Designers"))
+        .map_err(Error::database("reading the Designers"))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| Designer {
+                id: DesignerId::new(row.id),
+                name: row.name,
+            })
+            .collect())
     }
 
     /// One surviving Designer's surviving Collections.

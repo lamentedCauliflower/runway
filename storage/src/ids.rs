@@ -38,12 +38,6 @@ macro_rules! id {
             }
         }
 
-        impl From<i64> for $name {
-            fn from(id: i64) -> Self {
-                Self(id)
-            }
-        }
-
         impl From<$name> for i64 {
             fn from(id: $name) -> Self {
                 id.0

@@ -1306,8 +1306,8 @@ struct ImageRow {
     position: i32,
     image_collection_id: i64,
     image_collection_kind: ImageCollectionKind,
-    collection_id: CollectionId,
-    designer_id: DesignerId,
+    collection_id: i64,
+    designer_id: i64,
     designer_name: String,
     season_year: i16,
     season_term: SeasonTerm,
@@ -1337,9 +1337,9 @@ fn image_from_row(row: ImageRow) -> CatalogueImage {
             kind: row.image_collection_kind,
         },
         collection: CatalogueCollection {
-            id: row.collection_id,
+            id: CollectionId::new(row.collection_id),
             designer: Designer {
-                id: row.designer_id,
+                id: DesignerId::new(row.designer_id),
                 name: row.designer_name,
             },
             season: Season {
