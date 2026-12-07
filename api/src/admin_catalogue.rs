@@ -729,7 +729,7 @@ async fn designer_view(
         .storage
         .designers()
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(|error| ApiError::internal(error.into()))?;
     let csrf = admin::csrf_token(&session.token);
     render(
         &DesignerTemplate {
@@ -2050,7 +2050,7 @@ pub async fn rendition(
         .storage
         .rendition_bytes(&digest)
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(|error| ApiError::internal(error.into()))?;
     let mut response = Response::new(Body::from(bytes));
     response.headers_mut().insert(
         header::CONTENT_TYPE,

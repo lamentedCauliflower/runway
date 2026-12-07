@@ -13,7 +13,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use crate::Error;
 use sqlx::AssertSqlSafe;
 use sqlx::migrate::{Migration, Migrator};
 use sqlx::postgres::{PgConnection, PgPool};
@@ -30,18 +30,18 @@ const LOCK_FACTOR: i64 = 0x3d32_ad9e;
 
 /// Apply the embedded migrations, ignoring applied migrations this binary does
 /// not embed, so an older binary keeps starting on a newer database.
-pub(crate) async fn run(pool: &PgPool) -> Result<()> {
+pub(crate) async fn run(pool: &PgPool) -> Result<(), Error> {
     let mut conn = pool
         .acquire()
         .await
-        .context("taking a connection for the migrations")?;
+        .map_err(Error::database("taking a connection for the migrations"))?;
     let lock_id = lock_id(&mut conn).await?;
     loop {
         let taken: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
             .bind(lock_id)
             .fetch_one(&mut *conn)
             .await
-            .context("taking the migration lock")?;
+            .map_err(Error::database("taking the migration lock"))?;
         if taken {
             break;
         }
@@ -56,11 +56,11 @@ pub(crate) async fn run(pool: &PgPool) -> Result<()> {
         .bind(lock_id)
         .execute(&mut *conn)
         .await
-        .context("releasing the migration lock")?;
+        .map_err(Error::database("releasing the migration lock"))?;
     migrated
 }
 
-async fn under_lock(conn: &mut PgConnection) -> Result<()> {
+async fn under_lock(conn: &mut PgConnection) -> Result<(), Error> {
     drop_invalid_indexes(conn).await?;
     let mut migrator = Migrator::with_migrations(MIGRATIONS.iter().cloned().collect());
     migrator.set_ignore_missing(true);
@@ -68,24 +68,24 @@ async fn under_lock(conn: &mut PgConnection) -> Result<()> {
     migrator
         .run_direct(None, conn, false)
         .await
-        .context("applying the embedded migrations")
+        .map_err(Error::Migrate)
 }
 
 /// An interrupted concurrent build leaves an INVALID index that makes the
 /// pending migration fail with 42P07 on every later start, so drop the ones
 /// the pending migrations create, so that they can run again. An index of an
 /// applied migration is never dropped: its migration will not build it again.
-async fn drop_invalid_indexes(conn: &mut PgConnection) -> Result<()> {
+async fn drop_invalid_indexes(conn: &mut PgConnection) -> Result<(), Error> {
     let table_exists: bool =
         sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
             .fetch_one(&mut *conn)
             .await
-            .context("looking for the migrations table")?;
+            .map_err(Error::database("looking for the migrations table"))?;
     let applied: Vec<i64> = if table_exists {
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success")
             .fetch_all(&mut *conn)
             .await
-            .context("reading the applied migrations")?
+            .map_err(Error::database("reading the applied migrations"))?
     } else {
         Vec::new()
     };
@@ -111,12 +111,14 @@ async fn drop_invalid_indexes(conn: &mut PgConnection) -> Result<()> {
     .bind(&names)
     .fetch_all(&mut *conn)
     .await
-    .context("looking for the INVALID indexes the pending migrations build")?;
+    .map_err(Error::database(
+        "looking for the INVALID indexes the pending migrations build",
+    ))?;
     for drop in drops {
         sqlx::query(AssertSqlSafe(drop))
             .execute(&mut *conn)
             .await
-            .context("dropping an INVALID index")?;
+            .map_err(Error::database("dropping an INVALID index"))?;
     }
     Ok(())
 }
@@ -144,11 +146,13 @@ fn concurrent_index_names(migration: &Migration) -> Vec<String> {
 
 /// sqlx's lock id for this database, so that its blocking lock and this
 /// polling lock are the same lock.
-async fn lock_id(conn: &mut PgConnection) -> Result<i64> {
+async fn lock_id(conn: &mut PgConnection) -> Result<i64, Error> {
     let database: String = sqlx::query_scalar("SELECT current_database()")
         .fetch_one(&mut *conn)
         .await
-        .context("reading the database name for the migration lock")?;
+        .map_err(Error::database(
+            "reading the database name for the migration lock",
+        ))?;
     Ok(LOCK_FACTOR * i64::from(crc32_iso_hdlc(database.as_bytes())))
 }
 

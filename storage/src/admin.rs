@@ -89,6 +89,9 @@ pub enum Error {
         #[source]
         source: sqlx::Error,
     },
+    /// The crate root could not read the Storage Budget.
+    #[error(transparent)]
+    Storage(#[from] crate::Error),
 }
 
 impl Error {
@@ -401,12 +404,7 @@ impl Storage {
         })
         .collect();
 
-        let storage_budget_override = sqlx::query_scalar!(
-            "SELECT budget::bigint AS \"budget!\" FROM storage_budget_override"
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(Error::database("reading the Storage Budget override"))?;
+        let storage_budget_override = self.storage_budget_override().await?;
 
         Ok(WorkersDashboard {
             storage_budget_override,
