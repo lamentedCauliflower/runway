@@ -1,8 +1,15 @@
-//! The Storage Budget: the most bytes of Renditions the catalogue may hold.
+//! The Storage Budget, and the byte-count type every byte quantity uses.
 //!
-//! `RUNWAY_STORAGE_BUDGET` is a whole number of bytes, or a number with a
-//! suffix: `KB`, `MB`, `GB`, `TB` are powers of 1000, and `KiB`, `MiB`, `GiB`,
-//! `TiB` are powers of 1024. Unset means no limit. The Admin Console's budget form and JSON API parse with [`parse`], so an Admin can set exactly what the Worker accepts in its environment.
+//! [`Bytes`] is a whole number of bytes, so a count carries its unit in its
+//! type: Rendition byte sizes, stored and added bytes, a Heartbeat's stored
+//! bytes, and the Storage Budget itself.
+//!
+//! `RUNWAY_STORAGE_BUDGET` is the most bytes of Renditions the catalogue may
+//! hold: a whole number of bytes, or a number with a suffix. `KB`, `MB`, `GB`,
+//! `TB` are powers of 1000, and `KiB`, `MiB`, `GiB`, `TiB` are powers of 1024.
+//! Unset means no limit. The Admin Console's budget form and JSON API parse
+//! with [`parse`], so an Admin can set exactly what the Worker accepts in its
+//! environment.
 
 use std::fmt;
 use std::ops::{Add, Div};
@@ -15,9 +22,14 @@ impl Bytes {
     /// No bytes at all.
     pub const ZERO: Self = Self(0);
 
-    /// The count as a non-negative whole number, or `None` for a negative one.
-    pub const fn new(bytes: i64) -> Option<Self> {
-        if bytes < 0 { None } else { Some(Self(bytes)) }
+    /// The count as a non-negative whole number, or [`Negative`] for a
+    /// negative one.
+    pub const fn new(bytes: i64) -> Result<Self, Negative> {
+        if bytes < 0 {
+            Err(Negative(bytes))
+        } else {
+            Ok(Self(bytes))
+        }
     }
 
     /// The count as a whole number of bytes.
@@ -31,28 +43,20 @@ impl Bytes {
 #[error("a byte count cannot be negative: {0}")]
 pub struct Negative(i64);
 
-impl TryFrom<i64> for Bytes {
-    type Error = Negative;
-
-    fn try_from(bytes: i64) -> Result<Self, Self::Error> {
-        Self::new(bytes).ok_or(Negative(bytes))
-    }
-}
-
+// `worker/tests/worker.rs` prints a Rendition's `byte_size` with `{}`, and
+// those end-to-end tests stay unmodified, so a `Bytes` prints as its number.
 impl fmt::Display for Bytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
     }
 }
 
-impl From<Bytes> for i64 {
-    fn from(bytes: Bytes) -> Self {
-        bytes.0
-    }
-}
-
-// The tests and the Console do arithmetic on the counts, so a `Bytes` compares
-// with and divides like the number it holds.
+// The tests of other crates compare (both ways), order, add and divide a byte
+// count against the `i64` their helpers take (`set_budget_override`,
+// `start_with_budget` and `heartbeat_budget` in `worker/tests/worker.rs`), as
+// do this module's tests of `parse`, so a `Bytes` does what the number it holds
+// does. `Add` and `Div` return the bare `i64` those helpers compare with, so
+// arithmetic drops the unit.
 impl PartialEq<i64> for Bytes {
     fn eq(&self, other: &i64) -> bool {
         self.0 == *other

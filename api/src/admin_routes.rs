@@ -606,7 +606,7 @@ pub enum BudgetValue {
 impl BudgetValue {
     fn bytes(self) -> anyhow::Result<budget::Bytes> {
         match self {
-            Self::Bytes(bytes) => budget::Bytes::new(bytes).ok_or_else(|| {
+            Self::Bytes(bytes) => budget::Bytes::new(bytes).map_err(|_| {
                 anyhow::anyhow!("{bytes:?} is not a byte size: a Storage Budget is at least zero")
             }),
             Self::Size(size) => budget::parse(&size).map_err(anyhow::Error::from),

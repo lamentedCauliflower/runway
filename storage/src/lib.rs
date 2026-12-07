@@ -1553,7 +1553,7 @@ impl Storage {
             source,
         })?;
         let added = match object.rows_affected() {
-            1 => Bytes::new(bytes.len() as i64).expect("a non-empty Rendition has bytes"),
+            1 => Bytes::new(bytes.len() as i64).expect("a slice's length fits in i64"),
             _ => Bytes::ZERO,
         };
         // An inserted row has xmax = 0; a row updated through ON CONFLICT has

@@ -228,7 +228,7 @@ impl Progress {
     /// otherwise `RUNWAY_STORAGE_BUDGET`, which is `None` when unset.
     pub fn budget(&self) -> Option<Bytes> {
         match self.inner.budget_override.load(Ordering::SeqCst) {
-            override_budget if override_budget >= 0 => Bytes::new(override_budget),
+            override_budget if override_budget >= 0 => Bytes::new(override_budget).ok(),
             _ => self.inner.env_budget,
         }
     }
