@@ -38,11 +38,17 @@ pub use ids::{
 
 /// The settings this slice needs.
 pub struct Settings {
+    /// The Postgres URL, which may hold a password.
     pub database_url: String,
+    /// The S3 endpoint.
     pub s3_endpoint: String,
+    /// The S3 region.
     pub s3_region: String,
+    /// The bucket the objects live in.
     pub s3_bucket: String,
+    /// The S3 access key id.
     pub s3_access_key_id: String,
+    /// The S3 secret access key.
     pub s3_secret_access_key: SecretString,
 }
 
@@ -75,34 +81,45 @@ pub enum Error {
     /// The S3 bucket could not be ensured.
     #[error("ensuring the bucket {bucket}")]
     Bucket {
+        /// The bucket that could not be ensured.
         bucket: String,
+        /// What S3 said.
         #[source]
         source: Box<SdkError<CreateBucketError>>,
     },
     /// An object could not be put into S3.
     #[error("putting the object {key}")]
     PutObject {
+        /// The object's key.
         key: String,
+        /// What S3 said.
         #[source]
         source: Box<SdkError<PutObjectError>>,
     },
     /// An object could not be read from S3.
     #[error("getting the object {key}")]
     GetObject {
+        /// The object's key.
         key: String,
+        /// What S3 said.
         #[source]
         source: Box<SdkError<GetObjectError>>,
     },
     /// A stored object's body could not be read.
     #[error("reading the object {key}")]
     ReadObject {
+        /// The object's key.
         key: String,
+        /// What failed while reading the body.
         #[source]
         source: ByteStreamError,
     },
     /// A Rendition with no bytes was offered.
     #[error("cannot store an empty {kind:?} Rendition")]
-    EmptyRendition { kind: RenditionKind },
+    EmptyRendition {
+        /// The kind that was offered.
+        kind: RenditionKind,
+    },
     /// The migrations could not be applied.
     #[error("applying the embedded migrations")]
     Migrate(#[source] sqlx::migrate::MigrateError),
@@ -124,14 +141,20 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(type_name = "season_term", rename_all = "snake_case")]
 pub enum SeasonTerm {
+    /// The year alone, with no term.
     YearOnly,
+    /// Cruise.
     Cruise,
+    /// Spring/Summer.
     SpringSummer,
+    /// Prefall.
     Prefall,
+    /// Fall/Winter.
     FallWinter,
 }
 
 impl SeasonTerm {
+    /// The term as the database stores it.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::YearOnly => "year_only",
@@ -143,22 +166,31 @@ impl SeasonTerm {
     }
 }
 
+/// A Season: a year and the term it adds, or the year alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Season {
+    /// The four-digit year.
     pub year: i16,
+    /// The term the year adds.
     pub term: SeasonTerm,
 }
 
+/// The part of fashion a Collection belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(type_name = "category", rename_all = "snake_case")]
 pub enum Category {
+    /// Ready-to-wear.
     ReadyToWear,
+    /// Haute couture.
     HauteCouture,
+    /// Swimwear.
     Swim,
+    /// Bridal.
     Bridal,
 }
 
 impl Category {
+    /// The category as the database stores it.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ReadyToWear => "ready_to_wear",
@@ -169,14 +201,18 @@ impl Category {
     }
 }
 
+/// Who a Collection is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(type_name = "gender", rename_all = "snake_case")]
 pub enum Gender {
+    /// Womenswear.
     Women,
+    /// Menswear.
     Men,
 }
 
 impl Gender {
+    /// The gender as the database stores it.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Women => "women",
@@ -185,17 +221,24 @@ impl Gender {
     }
 }
 
+/// What kind of Image Collection a page of a show is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(type_name = "image_collection_kind", rename_all = "snake_case")]
 pub enum ImageCollectionKind {
+    /// The runway show.
     Runway,
+    /// Detail shots.
     Details,
+    /// Atmosphere shots.
     Atmosphere,
+    /// Backstage shots.
     Backstage,
+    /// The lookbook.
     Lookbook,
 }
 
 impl ImageCollectionKind {
+    /// The kind as the database stores it.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Runway => "runway",
@@ -210,66 +253,103 @@ impl ImageCollectionKind {
 /// One listing row's catalogue meaning, as a Source reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageCollectionDescriptor {
+    /// The Designer's name.
     pub designer_name: String,
+    /// The Season it belongs to.
     pub season: Season,
+    /// Its category.
     pub category: Category,
+    /// Its gender.
     pub gender: Gender,
+    /// What kind of Image Collection it is.
     pub kind: ImageCollectionKind,
+    /// The City it was shown in, when the Source reports one.
     pub city: Option<City>,
+    /// The Source's own reference for it.
     pub source_ref: String,
+    /// The Source's URL for it.
     pub source_url: String,
 }
 
 /// One Image on an Image Collection page, as a Source reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageDescriptor {
+    /// The Source's own reference for the Image.
     pub source_ref: String,
+    /// The Source's URL for the Image.
     pub source_url: String,
 }
 
+/// A Designer in the catalogue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Designer {
+    /// The Designer's id.
     pub id: DesignerId,
+    /// The Designer's name.
     pub name: String,
 }
 
+/// A City a Collection was shown in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct City {
+    /// The country's name.
     pub country: String,
+    /// The city's name.
     pub name: String,
 }
 
+/// A Designer's Collection: one Season, category and gender.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Collection {
+    /// The Collection's id.
     pub id: CollectionId,
+    /// The Season it belongs to.
     pub season: Season,
+    /// Its category.
     pub category: Category,
+    /// Its gender.
     pub gender: Gender,
+    /// The City it was shown in, when one is recorded.
     pub city: Option<City>,
 }
 
+/// One Image Collection of a Collection, with the facts of its last check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageCollection {
+    /// The Image Collection's id.
     pub id: ImageCollectionId,
+    /// What kind of Image Collection it is.
     pub kind: ImageCollectionKind,
+    /// The Source's own reference for it.
     pub source_ref: String,
+    /// The Source's URL for it.
     pub source_url: String,
+    /// How many Images the Source reported, when it was checked.
     pub reported_count: Option<i32>,
+    /// When it was last checked.
     pub checked_at: Option<DateTime<Utc>>,
 }
 
+/// One Image of an Image Collection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Image {
+    /// The Source's own reference for the Image.
     pub source_ref: String,
+    /// The Source's URL for the Image.
     pub source_url: String,
+    /// Its position on the page.
     pub position: i32,
+    /// Whether the Source still lists it.
     pub listed: bool,
 }
 
+/// Which size of an Image a Rendition is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(type_name = "rendition_kind", rename_all = "snake_case")]
 pub enum RenditionKind {
+    /// The full-size Rendition.
     Full,
+    /// The thumbnail Rendition.
     Thumbnail,
 }
 
@@ -285,11 +365,17 @@ impl RenditionKind {
 /// One stored size of an Image, with the facts about its stored bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rendition {
+    /// Which size it is.
     pub kind: RenditionKind,
+    /// The sha256 of its bytes, which also names their object.
     pub sha256: Vec<u8>,
+    /// Its width in pixels.
     pub width: i32,
+    /// Its height in pixels.
     pub height: i32,
+    /// The size of its bytes.
     pub byte_size: Bytes,
+    /// Its MIME type.
     pub content_type: String,
 }
 
@@ -304,11 +390,16 @@ struct RenditionRow {
     content_type: String,
 }
 
+/// One Image download claimed under a lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageDownloadWork {
+    /// The work unit's id.
     pub id: i64,
+    /// The Image's id.
     pub image_id: ImageId,
+    /// The Source's own reference for the Image.
     pub source_ref: String,
+    /// The Image's URL.
     pub source_url: String,
     /// Tries so far, this one included.
     pub attempts: i32,
@@ -322,9 +413,13 @@ pub struct ImageDownloadWork {
 /// small enough to count through their partial indexes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgressCounts {
+    /// Image Collections the Source has listed.
     pub image_collections_discovered: i64,
+    /// Image Collections whose page has been read.
     pub image_collections_fetched: i64,
+    /// Listing pages still queued.
     pub listing_pages_queued: i64,
+    /// Image Collection Fetches still queued.
     pub image_collection_fetches_queued: i64,
 }
 
@@ -332,10 +427,15 @@ pub struct ProgressCounts {
 /// startup and keeps a running figure from then on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogueCounts {
+    /// Images with a full Rendition.
     pub images_stored: i64,
+    /// Listing pages that finally failed.
     pub listing_pages_failed: i64,
+    /// Image Collection Fetches that finally failed.
     pub image_collection_fetches_failed: i64,
+    /// Image downloads still queued.
     pub image_downloads_queued: i64,
+    /// Image downloads that finally failed.
     pub image_downloads_failed: i64,
 }
 
@@ -343,12 +443,19 @@ pub struct CatalogueCounts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(type_name = "worker_state", rename_all = "snake_case")]
 pub enum WorkerState {
+    /// The Worker is starting up.
     Starting,
+    /// The Worker is walking listings.
     Discovering,
+    /// The Worker is fetching pages and Images.
     Fetching,
+    /// The Worker waits for the next Refresh.
     WaitingForRefresh,
+    /// An Admin paused the Source.
     Paused,
+    /// The Storage Budget is reached.
     AtStorageBudget,
+    /// The Worker is stopping.
     Stopping,
 }
 
@@ -369,21 +476,37 @@ impl WorkerState {
 /// One Worker instance's report of itself, written to `worker_heartbeat`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Heartbeat {
+    /// The Worker instance's id.
     pub instance_id: Uuid,
+    /// The Source it works on.
     pub source_id: SourceId,
+    /// When the instance started.
     pub started_at: DateTime<Utc>,
+    /// When this report was made.
     pub reported_at: DateTime<Utc>,
+    /// The phase it is in.
     pub state: WorkerState,
+    /// How many units it runs at once.
     pub concurrency: i64,
+    /// Image Collections the Source has listed.
     pub image_collections_discovered: i64,
+    /// Image Collections whose page has been read.
     pub image_collections_fetched: i64,
+    /// Images with a full Rendition.
     pub images_stored: i64,
+    /// The bytes it has stored.
     pub stored_bytes: Bytes,
+    /// Listing pages still queued.
     pub listing_pages_queued: i64,
+    /// Listing pages that finally failed.
     pub listing_pages_failed: i64,
+    /// Image Collection Fetches still queued.
     pub image_collection_fetches_queued: i64,
+    /// Image Collection Fetches that finally failed.
     pub image_collection_fetches_failed: i64,
+    /// Image downloads still queued.
     pub image_downloads_queued: i64,
+    /// Image downloads that finally failed.
     pub image_downloads_failed: i64,
 }
 
@@ -391,19 +514,25 @@ pub struct Heartbeat {
 /// whether the Rendition itself is new.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoredRendition {
+    /// The bytes it added to the catalogue.
     pub added_bytes: Bytes,
+    /// Whether the Rendition itself is new.
     pub created: bool,
 }
 
 /// Which of 0007's three work queues, as 0023's `work_queue` names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkQueue {
+    /// The listing page queue.
     ListingPage,
+    /// The Image Collection Fetch queue.
     ImageCollectionFetch,
+    /// The Image download queue.
     ImageDownload,
 }
 
 impl WorkQueue {
+    /// The queue as the database names it.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ListingPage => "listing_page",
@@ -412,6 +541,7 @@ impl WorkQueue {
         }
     }
 
+    /// The queue a database name holds, or `None` for an unknown one.
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "listing_page" => Some(Self::ListingPage),
@@ -422,18 +552,25 @@ impl WorkQueue {
     }
 }
 
+/// One listing page claimed under a lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListingPageWork {
+    /// The work unit's id.
     pub id: i64,
+    /// The page's URL.
     pub url: String,
     /// Tries so far, this one included.
     pub attempts: i32,
 }
 
+/// One Image Collection Fetch claimed under a lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageCollectionFetchWork {
+    /// The work unit's id.
     pub id: i64,
+    /// The Source's own reference for the Image Collection.
     pub source_ref: String,
+    /// The Image Collection's URL.
     pub source_url: String,
     /// Tries so far, this one included.
     pub attempts: i32,
@@ -445,11 +582,14 @@ pub struct ImageCollectionFetchWork {
 /// what its Crawl Order key needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DueRecheck {
+    /// The Source's own reference for the Image Collection.
     pub source_ref: String,
+    /// The Season its Crawl Order key needs.
     pub season: Season,
 }
 
-#[derive(Clone)]
+/// The catalogue's Postgres pool and S3 client.
+#[derive(Debug, Clone)]
 pub struct Storage {
     pool: PgPool,
     s3: S3,
@@ -457,6 +597,11 @@ pub struct Storage {
 }
 
 impl Storage {
+    /// Connect to Postgres and S3 from `settings`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when Postgres cannot be reached.
     pub async fn connect(settings: &Settings) -> Result<Self> {
         let pool = PgPoolOptions::new()
             .connect(&settings.database_url)
@@ -483,12 +628,21 @@ impl Storage {
         })
     }
 
+    /// Apply the embedded migrations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Migrate`] when a migration fails.
     pub async fn migrate(&self) -> Result<()> {
         migrate::run(&self.pool).await
     }
 
     /// RustFS answers 200 for a bucket it already owns; other S3 providers say
     /// 409 BucketAlreadyOwnedByYou. Both mean the bucket is there.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Bucket`] when the bucket cannot be ensured.
     pub async fn ensure_bucket(&self) -> Result<()> {
         match self.s3.create_bucket().bucket(&self.bucket).send().await {
             Ok(_) => Ok(()),
@@ -506,6 +660,11 @@ impl Storage {
         }
     }
 
+    /// The Source with this name, creating it when it is new.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be written.
     pub async fn register_source(&self, name: &str) -> Result<SourceId> {
         let id = sqlx::query_scalar!(
             "INSERT INTO source (name) VALUES ($1::text)
@@ -522,6 +681,11 @@ impl Storage {
         Ok(SourceId::new(id))
     }
 
+    /// Every Source's name, in name order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn list_sources(&self) -> Result<Vec<String>> {
         sqlx::query_scalar!("SELECT name::text AS \"name!\" FROM source ORDER BY name")
             .fetch_all(&self.pool)
@@ -532,6 +696,10 @@ impl Storage {
     /// Store one listing row's Image Collection, with its Designer and
     /// Collection, and enqueue the Fetch it needs under its Crawl Order key, in
     /// one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when a read or write fails.
     pub async fn discover_image_collection(
         &self,
         source_id: SourceId,
@@ -561,6 +729,10 @@ impl Storage {
     }
 
     /// Every surviving Designer, in normalised name order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn designers(&self) -> Result<Vec<Designer>> {
         let rows = sqlx::query!(
             "SELECT id, name::text AS \"name!\" FROM designer
@@ -580,6 +752,10 @@ impl Storage {
     }
 
     /// One surviving Designer's surviving Collections.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn designer_collections(&self, designer_id: DesignerId) -> Result<Vec<Collection>> {
         let rows = sqlx::query!(
             r#"
@@ -623,6 +799,10 @@ impl Storage {
     }
 
     /// One Collection's Image Collections, with the check when one was made.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn collection_image_collections(
         &self,
         collection_id: CollectionId,
@@ -666,6 +846,10 @@ impl Storage {
 
     /// Every Image Collection whose last check is older than `age`,
     /// with the Season its Crawl Order key needs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn due_image_collection_rechecks(
         &self,
         source_id: SourceId,
@@ -703,6 +887,10 @@ impl Storage {
 
     /// Enqueue one Image Collection's recheck Fetch under its Crawl Order key;
     /// one already pending is left alone. Returns whether a unit became due.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be written.
     pub async fn enqueue_image_collection_recheck(
         &self,
         source_id: SourceId,
@@ -733,6 +921,10 @@ impl Storage {
     /// Enqueue a fresh Fetch for every Image Collection whose latest Fetch
     /// failed, so it gets a new round of attempts. Returns how many became
     /// pending.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when a read or write fails.
     pub async fn retry_failed_image_collection_fetches(
         &self,
         source_id: SourceId,
@@ -752,6 +944,10 @@ impl Storage {
     }
 
     /// Enqueue one listing page; a page already pending is a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be written.
     pub async fn enqueue_listing_page(&self, source_id: SourceId, url: &str) -> Result<()> {
         sqlx::query!(
             "INSERT INTO listing_page_work (source_id, url, order_key)
@@ -771,6 +967,10 @@ impl Storage {
     }
 
     /// Claim one pending listing page under a lease, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when a read or write fails.
     pub async fn claim_listing_page(
         &self,
         source_id: SourceId,
@@ -816,6 +1016,11 @@ impl Storage {
         Ok(claimed)
     }
 
+    /// Mark a listing page done.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be written.
     pub async fn complete_listing_page(&self, id: i64) -> Result<()> {
         sqlx::query!(
             "UPDATE listing_page_work
@@ -835,6 +1040,10 @@ impl Storage {
     /// Record a failed try: queue the unit again after `backoff`, or
     /// mark it failed once it has had `max_attempts` tries. Returns whether it
     /// finally failed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be written.
     pub async fn fail_listing_page(
         &self,
         id: i64,
@@ -868,6 +1077,10 @@ impl Storage {
 
     /// Return a claimed listing page to its queue for a clean stop. The
     /// interrupted try is not a failure, so it gives its attempt back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be written.
     pub async fn release_listing_page(&self, id: i64) -> Result<()> {
         sqlx::query!(
             "UPDATE listing_page_work
@@ -886,6 +1099,10 @@ impl Storage {
     }
 
     /// Whether any of the Source's listing pages is still queued or running.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn pending_listing_pages(&self, source_id: SourceId) -> Result<bool> {
         let pending = sqlx::query_scalar!(
             "SELECT count(*) AS \"pending!\" FROM listing_page_work
@@ -899,6 +1116,10 @@ impl Storage {
     }
 
     /// The URLs of the Source's pending listing pages.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn pending_listing_page_urls(&self, source_id: SourceId) -> Result<Vec<String>> {
         sqlx::query_scalar!(
             "SELECT url::text AS \"url!\" FROM listing_page_work
@@ -912,6 +1133,10 @@ impl Storage {
     }
 
     /// Record that a listing's latest walk completed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be written.
     pub async fn record_listing_walk(&self, source_id: SourceId, listing: &str) -> Result<()> {
         sqlx::query!(
             "INSERT INTO source_listing_walk (source_id, listing, completed_at)
@@ -931,6 +1156,10 @@ impl Storage {
     }
 
     /// Whether every one of the Source's listings has a completed walk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn has_completed_walks(
         &self,
         source_id: SourceId,
@@ -958,6 +1187,10 @@ impl Storage {
 
     /// The Source's listings whose latest completed walk is missing or older
     /// than `age`; a Refresh walks those again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn stale_listings(
         &self,
         source_id: SourceId,
@@ -991,6 +1224,10 @@ impl Storage {
     }
 
     /// Claim one pending Fetch under a lease, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when a read or write fails.
     pub async fn claim_image_collection_fetch(
         &self,
         source_id: SourceId,
@@ -1060,6 +1297,11 @@ impl Storage {
         Ok(Some(work))
     }
 
+    /// Mark an Image Collection Fetch done.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be written.
     pub async fn complete_image_collection_fetch(&self, id: i64) -> Result<()> {
         sqlx::query!(
             "UPDATE image_collection_fetch_work
@@ -1079,6 +1321,10 @@ impl Storage {
     /// Record a failed try: queue the unit again after `backoff`, or
     /// mark it failed once it has had `max_attempts` tries. Returns whether it
     /// finally failed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be written.
     pub async fn fail_image_collection_fetch(
         &self,
         id: i64,
@@ -1112,6 +1358,10 @@ impl Storage {
 
     /// Return a claimed Fetch to its queue for a clean stop, giving its
     /// attempt back because the stop is not a failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be written.
     pub async fn release_image_collection_fetch(&self, id: i64) -> Result<()> {
         sqlx::query!(
             "UPDATE image_collection_fetch_work
@@ -1130,6 +1380,10 @@ impl Storage {
     }
 
     /// Whether any of the Source's Fetches is still queued or running.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn pending_image_collection_fetches(&self, source_id: SourceId) -> Result<bool> {
         let pending = sqlx::query_scalar!(
             "SELECT count(*) AS \"pending!\" FROM image_collection_fetch_work
@@ -1146,6 +1400,10 @@ impl Storage {
     /// Source dropped as unlisted, record the check, and queue downloads under
     /// their Image Collection's Crawl Order key. Returns how many downloads it
     /// newly enqueued.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when a read or write fails.
     pub async fn apply_image_collection_images(
         &self,
         source_id: SourceId,
@@ -1307,6 +1565,10 @@ impl Storage {
     }
 
     /// Claim one pending Image download under a lease, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when a read or write fails.
     pub async fn claim_image_download(
         &self,
         source_id: SourceId,
@@ -1379,6 +1641,11 @@ impl Storage {
         }))
     }
 
+    /// Mark an Image download done.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be written.
     pub async fn complete_image_download(&self, id: i64) -> Result<()> {
         sqlx::query!(
             "UPDATE image_download_work
@@ -1398,6 +1665,10 @@ impl Storage {
     /// Record a failed try: queue the unit again after `backoff`, or
     /// mark it failed once it has had `max_attempts` tries. Returns whether the
     /// unit finally failed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be written.
     pub async fn fail_image_download(
         &self,
         id: i64,
@@ -1431,6 +1702,10 @@ impl Storage {
 
     /// Return a claimed Image download to its queue for a clean stop, giving
     /// its attempt back because the stop is not a failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be written.
     pub async fn release_image_download(&self, id: i64) -> Result<()> {
         sqlx::query!(
             "UPDATE image_download_work
@@ -1449,6 +1724,10 @@ impl Storage {
     }
 
     /// Whether any of the Source's Image downloads is still queued or running.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn pending_image_downloads(&self, source_id: SourceId) -> Result<bool> {
         let pending = sqlx::query_scalar!(
             "SELECT count(*) AS \"pending!\" FROM image_download_work
@@ -1466,6 +1745,10 @@ impl Storage {
     /// Renditions are stored, so a thumbnail is exactly its finished marker; a
     /// full Rendition alone can be left behind by a failed unit's second half.
     /// Returns how many became pending.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when a read or write fails.
     pub async fn retry_failed_image_downloads(&self, source_id: SourceId) -> Result<usize> {
         let mut tx = self
             .pool
@@ -1485,6 +1768,10 @@ impl Storage {
     }
 
     /// How many of the Source's units are running, over every queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn running_work(&self, source_id: SourceId) -> Result<usize> {
         let running = sqlx::query_scalar!(
             "SELECT (SELECT count(*) FROM listing_page_work
@@ -1508,6 +1795,12 @@ impl Storage {
     /// Returns the bytes it added to the catalogue, and whether the Rendition
     /// itself is new (an Image may be downloaded again after its thumbnail
     /// failed, keeping its full Rendition).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::EmptyRendition`] when `bytes` is empty,
+    /// [`Error::PutObject`] when S3 refuses the object, and
+    /// [`Error::Database`] when a read or write fails.
     pub async fn store_rendition(
         &self,
         image_id: ImageId,
@@ -1603,6 +1896,10 @@ impl Storage {
     }
 
     /// One Image's Renditions, full before thumbnail.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn image_renditions(&self, image_id: ImageId) -> Result<Vec<Rendition>> {
         let rows = sqlx::query_as!(
             RenditionRow,
@@ -1641,6 +1938,11 @@ impl Storage {
     }
 
     /// A stored object's bytes, by the sha256 that names it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::GetObject`] when S3 refuses the object and
+    /// [`Error::ReadObject`] when its body cannot be read.
     pub async fn rendition_bytes(&self, sha256: &[u8]) -> Result<Vec<u8>> {
         let key = object_key(sha256);
         let response = self
@@ -1663,6 +1965,10 @@ impl Storage {
     }
 
     /// The Storage Budget: every stored object's byte size, each once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the sum cannot be read.
     pub async fn stored_bytes(&self) -> Result<Bytes> {
         let bytes = sqlx::query_scalar!(
             "SELECT coalesce(sum(byte_size), 0)::bigint AS \"bytes!\" FROM stored_object"
@@ -1675,6 +1981,10 @@ impl Storage {
 
     /// Whether an Admin has paused this Source's crawl (migration 0011). A row
     /// means paused; deleting it means resumed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be read.
     pub async fn source_paused(&self, source_id: SourceId) -> Result<bool> {
         sqlx::query_scalar!(
             "SELECT EXISTS (SELECT 1 FROM source_pause WHERE source_id = $1::smallint)
@@ -1688,6 +1998,10 @@ impl Storage {
 
     /// The Storage Budget an Admin set, if one is set; otherwise
     /// `RUNWAY_STORAGE_BUDGET` applies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be read.
     pub async fn storage_budget_override(&self) -> Result<Option<Bytes>> {
         let budget = sqlx::query_scalar!(
             "SELECT budget::bigint AS \"budget!\" FROM storage_budget_override"
@@ -1699,6 +2013,10 @@ impl Storage {
     }
 
     /// The progress counts whose tables stay small enough to read every time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the counts cannot be read.
     pub async fn progress_counts(&self, source_id: SourceId) -> Result<ProgressCounts> {
         let row = sqlx::query!(
             r#"
@@ -1733,6 +2051,10 @@ impl Storage {
 
     /// Upsert this Worker instance's Heartbeat and, in the same transaction,
     /// the Storage Budget it applies. With no budget its budget row is removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when a read or write fails.
     pub async fn report_heartbeat(
         &self,
         heartbeat: &Heartbeat,
@@ -1827,6 +2149,10 @@ impl Storage {
     /// The progress counts too large to repeat: the Images with a full
     /// Rendition, and every queue's failed units and Image downloads. The
     /// Worker seeds its running figures from these once at startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the counts cannot be read.
     pub async fn catalogue_counts(&self, source_id: SourceId) -> Result<CatalogueCounts> {
         let row = sqlx::query!(
             r#"
@@ -1862,6 +2188,10 @@ impl Storage {
     }
 
     /// One Image Collection's Images in position order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn image_collection_images(
         &self,
         image_collection_id: ImageCollectionId,

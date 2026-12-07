@@ -53,7 +53,7 @@ impl std::fmt::Debug for SessionToken {
 
 /// The Admin a request is signed in as.
 #[derive(Debug, Serialize, ToSchema)]
-pub struct SessionInfo {
+pub struct SignedInAdmin {
     pub login: String,
 }
 
@@ -229,13 +229,13 @@ pub async fn post_session(
     get,
     path = "/api/session",
     responses(
-        (status = 200, body = SessionInfo),
+        (status = 200, body = SignedInAdmin),
         (status = 401, body = ErrorBody),
         (status = 500, body = ErrorBody),
     )
 )]
-pub async fn get_session(Extension(session): Extension<AdminSession>) -> Json<SessionInfo> {
-    Json(SessionInfo {
+pub async fn get_session(Extension(session): Extension<AdminSession>) -> Json<SignedInAdmin> {
+    Json(SignedInAdmin {
         login: session.login,
     })
 }

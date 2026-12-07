@@ -445,6 +445,12 @@ async fn the_admin_openapi_document_parses_as_3_1() {
     assert!(document["paths"]["/api/sessions"]["post"].is_object());
     assert!(document["paths"]["/api/session"]["get"].is_object());
     assert!(document["paths"]["/api/sessions/current"]["delete"].is_object());
+    assert_eq!(
+        document["paths"]["/api/session"]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"]["$ref"],
+        "#/components/schemas/SignedInAdmin",
+        "the signed-in Admin's schema is named for what it holds"
+    );
 }
 
 #[tokio::test]

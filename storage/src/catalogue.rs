@@ -38,8 +38,11 @@ impl Error {
 /// A City as the filter offers it: its id joins a Collection to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogueCity {
+    /// The City's id, which the Collection filter takes.
     pub id: i32,
+    /// The city's name.
     pub name: String,
+    /// The country's name.
     pub country: String,
 }
 
@@ -47,18 +50,26 @@ pub struct CatalogueCity {
 /// Merge chain and its City when it has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogueCollection {
+    /// The Collection's id.
     pub id: CollectionId,
+    /// Its Designer, resolved through the Merge chain.
     pub designer: Designer,
+    /// Its Season.
     pub season: Season,
+    /// Its category.
     pub category: Category,
+    /// Its gender.
     pub gender: Gender,
+    /// The City it was shown in, when one is recorded.
     pub city: Option<CatalogueCity>,
 }
 
 /// One of a Collection's visible Image Collections.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectionImageCollection {
+    /// The Image Collection's id.
     pub id: ImageCollectionId,
+    /// What kind of Image Collection it is.
     pub kind: ImageCollectionKind,
 }
 
@@ -66,17 +77,24 @@ pub struct CollectionImageCollection {
 /// merged into it included.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogueCollectionDetail {
+    /// The Collection itself.
     pub collection: CatalogueCollection,
+    /// Its visible Image Collections.
     pub image_collections: Vec<CollectionImageCollection>,
 }
 
 /// One stored size of an Image, with the facts about its stored bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogueRendition {
+    /// The sha256 of its bytes, which also names their object.
     pub sha256: Vec<u8>,
+    /// Its width in pixels.
     pub width: i32,
+    /// Its height in pixels.
     pub height: i32,
+    /// The size of its bytes.
     pub byte_size: Bytes,
+    /// Its MIME type.
     pub content_type: String,
 }
 
@@ -84,18 +102,26 @@ pub struct CatalogueRendition {
 /// Collection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogueImage {
+    /// The Image's id.
     pub id: ImageId,
+    /// Its position on the page.
     pub position: i32,
+    /// The Image Collection it belongs to.
     pub image_collection: CollectionImageCollection,
+    /// The Collection it belongs to.
     pub collection: CatalogueCollection,
+    /// Its thumbnail Rendition.
     pub thumbnail: CatalogueRendition,
+    /// Its full Rendition.
     pub full: CatalogueRendition,
 }
 
 /// Where an Images page stopped: the keyset position `(position, id)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImagePosition {
+    /// The Image's position on the page.
     pub position: i32,
+    /// The Image's id.
     pub id: ImageId,
 }
 
@@ -103,18 +129,26 @@ pub struct ImagePosition {
 /// position to continue after when there are more.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImagePage {
+    /// The page's Images.
     pub images: Vec<CatalogueImage>,
+    /// Where to continue after this page, when there are more.
     pub next: Option<ImagePosition>,
 }
 
 /// The filters `GET /v1/collections` accepts; each is optional.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CollectionFilter {
+    /// Keep only this Designer's Collections.
     pub designer: Option<DesignerId>,
+    /// Keep only this Season year's Collections.
     pub season_year: Option<i16>,
+    /// Keep only this Season term's Collections.
     pub season_term: Option<SeasonTerm>,
+    /// Keep only this category's Collections.
     pub category: Option<Category>,
+    /// Keep only this gender's Collections.
     pub gender: Option<Gender>,
+    /// Keep only Collections shown in this City.
     pub city: Option<i32>,
 }
 
@@ -122,7 +156,9 @@ pub struct CollectionFilter {
 /// Collection's kind.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ImageFeedFilter {
+    /// The Collection filters.
     pub collection: CollectionFilter,
+    /// Keep only this kind of Image Collection.
     pub kind: Option<ImageCollectionKind>,
 }
 
@@ -130,18 +166,26 @@ pub struct ImageFeedFilter {
 /// Season and id, then the Image Collection, the position and the Image id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NewestImagePosition {
+    /// The survivor Collection's Season year.
     pub season_year: i16,
+    /// The survivor Collection's Season term.
     pub season_term: SeasonTerm,
+    /// The survivor Collection's id.
     pub collection_id: CollectionId,
+    /// The Image Collection's id.
     pub image_collection_id: ImageCollectionId,
+    /// The Image's position on the page.
     pub position: i32,
+    /// The Image's id.
     pub id: ImageId,
 }
 
 /// One page of the newest-first Image feed and where to continue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewestImagePage {
+    /// The page's Images.
     pub images: Vec<CatalogueImage>,
+    /// Where to continue after this page, when there are more.
     pub next: Option<NewestImagePosition>,
 }
 
@@ -149,16 +193,22 @@ pub struct NewestImagePage {
 /// seed's start key, and whether the walk has wrapped to the start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShuffleImagePosition {
+    /// The Image's shuffle key.
     pub key: i64,
+    /// The Image's id.
     pub id: ImageId,
+    /// The seed's start key.
     pub start_key: i64,
+    /// Whether the walk has wrapped to the start.
     pub wrapped: bool,
 }
 
 /// One page of the shuffled Image feed and where to continue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShuffleImagePage {
+    /// The page's Images.
     pub images: Vec<CatalogueImage>,
+    /// Where to continue after this page, when there are more.
     pub next: Option<ShuffleImagePosition>,
 }
 
@@ -166,8 +216,11 @@ pub struct ShuffleImagePage {
 /// `(season_year, season_term, id)` in newest-first order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CollectionPosition {
+    /// The Collection's Season year.
     pub season_year: i16,
+    /// The Collection's Season term.
     pub season_term: SeasonTerm,
+    /// The Collection's id.
     pub id: CollectionId,
 }
 
@@ -175,7 +228,9 @@ pub struct CollectionPosition {
 /// after when there are more.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectionPage {
+    /// The page's Collections.
     pub collections: Vec<CatalogueCollection>,
+    /// Where to continue after this page, when there are more.
     pub next: Option<CollectionPosition>,
 }
 
@@ -185,7 +240,9 @@ pub struct CollectionPage {
 /// continues exactly where this one ended, with no offset and no repetition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesignerPosition {
+    /// The Designer's normalised name.
     pub normalised_name: String,
+    /// The Designer's id.
     pub id: DesignerId,
 }
 
@@ -193,7 +250,9 @@ pub struct DesignerPosition {
 /// the position to continue after when there are more.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesignerPage {
+    /// The page's Designers.
     pub designers: Vec<Designer>,
+    /// Where to continue after this page, when there are more.
     pub next: Option<DesignerPosition>,
 }
 
@@ -201,15 +260,20 @@ pub struct DesignerPage {
 /// normalised name and id that break its ties.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DesignerSearchPosition {
+    /// The trigram distance that ranked it.
     pub distance: f32,
+    /// The Designer's normalised name.
     pub normalised_name: String,
+    /// The Designer's id.
     pub id: DesignerId,
 }
 
 /// One page of a ranked search, closest first, and where to continue.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DesignerSearchPage {
+    /// The page's Designers, closest first.
     pub designers: Vec<Designer>,
+    /// Where to continue after this page, when there are more.
     pub next: Option<DesignerSearchPosition>,
 }
 
@@ -217,7 +281,9 @@ pub struct DesignerSearchPage {
 /// merged into it, newest Season first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesignerWithCollections {
+    /// The Designer.
     pub designer: Designer,
+    /// Its visible Collections and those of every Designer merged into it.
     pub collections: Vec<CatalogueCollection>,
 }
 
@@ -225,6 +291,10 @@ impl Storage {
     /// The Client an unrevoked API key belongs to, or `None` when no key has
     /// that sha256 or the key is revoked. `api_key_client()` (0009) is the
     /// only lookup, so a revoked key stops working at once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn api_key_client(&self, key_hash: &[u8]) -> Result<Option<ClientId>, Error> {
         sqlx::query_scalar!(
             r#"SELECT api_key_client($1::sha256_digest) AS "client_id""#,
@@ -238,6 +308,10 @@ impl Storage {
 
     /// The stored object a sha256 names, when some visible Image uses it.
     /// `None` covers both an unknown object and one every Image using it hides.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn catalogue_rendition(&self, sha256: &[u8]) -> Result<Option<String>, Error> {
         sqlx::query_scalar!(
             r#"
@@ -255,6 +329,10 @@ impl Storage {
 
     /// Up to `limit` surviving, visible Designers after `after`, in normalised
     /// name order. When more follow, the page's `next` is where to resume.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn catalogue_designers(
         &self,
         after: Option<&DesignerPosition>,
@@ -310,6 +388,10 @@ impl Storage {
     /// of their normalised name to the normalised `query`, closest first, after
     /// `after`. 0013's GiST index serves the `<->` ordering. When more follow,
     /// the page's `next` is where to resume.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn catalogue_designers_search(
         &self,
         query: &str,
@@ -381,6 +463,10 @@ impl Storage {
     /// visible Collections of the survivor and of every Designer merged into
     /// it, newest Season first. `None` when the id is unknown or Hidden, itself
     /// or through its chain.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn catalogue_designer(
         &self,
         id: DesignerId,
@@ -480,6 +566,10 @@ impl Storage {
     /// Up to `limit` surviving, visible Collections matching `filter`, newest
     /// Season first (year, then term, then id, descending), after `after`.
     /// When more follow, the page's `next` is where to resume.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn catalogue_collections(
         &self,
         filter: &CollectionFilter,
@@ -608,6 +698,10 @@ impl Storage {
     }
 
     /// Every City, in name order, so a UI can offer the filter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn catalogue_cities(&self) -> Result<Vec<CatalogueCity>, Error> {
         let rows = sqlx::query!(
             r#"
@@ -634,6 +728,10 @@ impl Storage {
     /// One Collection, its id resolved through the Merge chain, with its
     /// visible Image Collections. `None` when the id names no visible
     /// Collection, merging a Hidden one included.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn catalogue_collection(
         &self,
         id: CollectionId,
@@ -753,6 +851,10 @@ impl Storage {
     /// Renditions, in position order, after `after`. `None` when the Image
     /// Collection is unknown or Hidden, so its list answers 404. An Image its
     /// Source no longer lists is still returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn catalogue_image_collection_images(
         &self,
         image_collection: ImageCollectionId,
@@ -795,6 +897,10 @@ impl Storage {
 
     /// One visible Image with both Renditions. `None` when the id is unknown,
     /// Hidden or short of a Rendition, so its detail answers 404.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn catalogue_image(&self, id: ImageId) -> Result<Option<CatalogueImage>, Error> {
         let mut rows = self
             .catalogue_image_rows(None, Some(std::slice::from_ref(&id)), None, 1)
@@ -807,6 +913,10 @@ impl Storage {
     /// by position, with `filter` and after `after`. The page walks the
     /// Collection browse index and each Collection's Images, so it never sorts
     /// the whole Image table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn catalogue_images_newest(
         &self,
         filter: &ImageFeedFilter,
@@ -965,6 +1075,10 @@ impl Storage {
 
     /// One page of the shuffled Image feed: 0014's fixed order from the seed's
     /// start key, wrapping once, with `filter` and after `after`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn catalogue_images_shuffled(
         &self,
         filter: &ImageFeedFilter,
@@ -1178,6 +1292,10 @@ impl Storage {
 
     /// Up to 100 visible Images by id, each with both Renditions. An id that
     /// is unknown, Hidden or short of a Rendition is simply absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn catalogue_images(&self, ids: &[ImageId]) -> Result<Vec<CatalogueImage>, Error> {
         let rows = self
             .catalogue_image_rows(None, Some(ids), None, ids.len() as i64)

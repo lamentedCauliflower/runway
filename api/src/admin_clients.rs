@@ -90,7 +90,7 @@ fn time_text(time: chrono::DateTime<chrono::Utc>) -> String {
 }
 
 fn key_item(key: ApiKey) -> ApiKeyItem {
-    let revoked = key.revoked();
+    let revoked = key.is_revoked();
     ApiKeyItem {
         id: key.id,
         prefix: key.prefix,
