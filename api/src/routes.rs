@@ -10,6 +10,7 @@ use runway_storage::catalogue::{
     CatalogueCity, CatalogueCollection, CatalogueCollectionDetail, CatalogueImage,
     CatalogueRendition, CollectionFilter, CollectionImageCollection, ImageFeedFilter,
 };
+use runway_storage::{CollectionId, DesignerId};
 use std::collections::HashMap;
 use utoipa::ToSchema;
 
@@ -28,7 +29,8 @@ const CACHE_IMMUTABLE: &str = "public, max-age=31536000, immutable";
 #[derive(Debug, serde::Serialize, ToSchema)]
 pub struct DesignerItem {
     /// The database id, which a merged Designer's id resolves to.
-    pub id: i64,
+    #[schema(value_type = i64)]
+    pub id: DesignerId,
     /// The Designer's name as the catalogue stores it.
     pub name: String,
 }
@@ -45,7 +47,8 @@ pub struct DesignerList {
 #[derive(Debug, serde::Serialize, ToSchema)]
 pub struct DesignerDetail {
     /// The surviving Designer's id, which a merged Designer's id resolves to.
-    pub id: i64,
+    #[schema(value_type = i64)]
+    pub id: DesignerId,
     pub name: String,
     pub collections: Vec<CollectionItem>,
 }
@@ -140,7 +143,7 @@ pub async fn designer(
     State(state): State<CatalogueState>,
     Path(id): Path<String>,
 ) -> Result<Json<DesignerDetail>, ApiError> {
-    let Ok(id) = id.parse::<i64>() else {
+    let Ok(id) = id.parse::<DesignerId>() else {
         return Err(ApiError::not_found());
     };
     let Some(found) = state
@@ -454,7 +457,7 @@ pub async fn collection(
     State(state): State<CatalogueState>,
     Path(id): Path<String>,
 ) -> Result<Json<CollectionDetail>, ApiError> {
-    let Ok(id) = id.parse::<i64>() else {
+    let Ok(id) = id.parse::<CollectionId>() else {
         return Err(ApiError::not_found());
     };
     let detail = state
@@ -821,7 +824,8 @@ pub struct CityItem {
 #[derive(Debug, serde::Serialize, ToSchema)]
 pub struct CollectionItem {
     /// The database id, which a merged Collection's id resolves to.
-    pub id: i64,
+    #[schema(value_type = i64)]
+    pub id: CollectionId,
     pub designer: DesignerItem,
     pub season: SeasonItem,
     pub category: Category,
@@ -849,7 +853,8 @@ pub struct ImageCollectionItem {
 #[derive(Debug, serde::Serialize, ToSchema)]
 pub struct CollectionDetail {
     /// The survivor's id, which a merged id resolves to.
-    pub id: i64,
+    #[schema(value_type = i64)]
+    pub id: CollectionId,
     pub designer: DesignerItem,
     pub season: SeasonItem,
     pub category: Category,

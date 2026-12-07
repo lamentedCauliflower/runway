@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{AssertSqlSafe, PgConnection};
 use std::collections::HashMap;
 
-use crate::{Bytes, Storage, WorkQueue};
+use crate::{Bytes, CollectionId, DesignerId, Storage, WorkQueue};
 
 /// A PHC string a login that does not exist is verified against, so an unknown
 /// login takes as long as a wrong password.
@@ -460,7 +460,7 @@ pub struct AdminActionPage {
 /// One Designer of a Merge Candidate, with what the Console shows for it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergeCandidateSide {
-    pub id: i64,
+    pub id: DesignerId,
     pub name: String,
     /// The names the Designer's Sources give it.
     pub source_names: Vec<String>,
@@ -489,8 +489,8 @@ pub struct MergeCandidatePage {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MergeCandidatePosition {
     pub similarity: f32,
-    pub designer_id: i64,
-    pub other_designer_id: i64,
+    pub designer_id: DesignerId,
+    pub other_designer_id: DesignerId,
 }
 
 /// Why an Admin could not reject a Merge Candidate.
@@ -498,7 +498,7 @@ pub struct MergeCandidatePosition {
 pub enum RejectMergeCandidateError {
     /// No Designer has one of the ids.
     #[error("no Designer has the id {0}")]
-    NotFound(i64),
+    NotFound(DesignerId),
     /// A Designer cannot be paired with itself.
     #[error("a Designer cannot be paired with itself")]
     SameDesigner,
@@ -601,18 +601,21 @@ impl SourceControlError {
 pub enum DesignerMergeError {
     /// No Designer has one of the ids.
     #[error("no Designer has the id {0}")]
-    NotFound(i64),
+    NotFound(DesignerId),
     /// A Designer cannot be folded into itself.
     #[error("a Designer cannot be merged into itself")]
     SelfMerge,
     /// The Designer to merge is already merged into another.
     #[error("Designer {0} is already merged")]
-    AlreadyMerged(i64),
+    AlreadyMerged(DesignerId),
     /// Merging the two would make one Merge chain reach itself.
     #[error(
         "merging Designer {merged} into Designer {survivor} would make its Merge chain reach itself"
     )]
-    Cycle { survivor: i64, merged: i64 },
+    Cycle {
+        survivor: DesignerId,
+        merged: DesignerId,
+    },
     /// Either Designer is Hidden, or under a Hidden record.
     #[error("merging a Hidden Designer, or one under a Hidden record, is refused")]
     Hidden,
@@ -627,18 +630,21 @@ pub enum DesignerMergeError {
 pub enum CollectionMergeError {
     /// No Collection has one of the ids.
     #[error("no Collection has the id {0}")]
-    NotFound(i64),
+    NotFound(CollectionId),
     /// A Collection cannot be folded into itself.
     #[error("a Collection cannot be merged into itself")]
     SelfMerge,
     /// The Collection to merge is already merged into another.
     #[error("Collection {0} is already merged")]
-    AlreadyMerged(i64),
+    AlreadyMerged(CollectionId),
     /// Merging the two would make one Merge chain reach itself.
     #[error(
         "merging Collection {merged} into Collection {survivor} would make its Merge chain reach itself"
     )]
-    Cycle { survivor: i64, merged: i64 },
+    Cycle {
+        survivor: CollectionId,
+        merged: CollectionId,
+    },
     /// Either Collection is Hidden, or under a Hidden record.
     #[error("merging a Hidden Collection, or one under a Hidden record, is refused")]
     Hidden,
@@ -650,7 +656,11 @@ pub enum CollectionMergeError {
     Database(#[source] sqlx::Error),
 }
 
-fn collection_merge_error(error: sqlx::Error, survivor: i64, merged: i64) -> CollectionMergeError {
+fn collection_merge_error(
+    error: sqlx::Error,
+    survivor: CollectionId,
+    merged: CollectionId,
+) -> CollectionMergeError {
     if let sqlx::Error::Database(database) = &error {
         match database.constraint() {
             Some("collection_not_merged_into_itself") => {
@@ -666,7 +676,11 @@ fn collection_merge_error(error: sqlx::Error, survivor: i64, merged: i64) -> Col
     CollectionMergeError::Database(error)
 }
 
-fn designer_merge_error(error: sqlx::Error, survivor: i64, merged: i64) -> DesignerMergeError {
+fn designer_merge_error(
+    error: sqlx::Error,
+    survivor: DesignerId,
+    merged: DesignerId,
+) -> DesignerMergeError {
     if let sqlx::Error::Database(database) = &error {
         match database.constraint() {
             Some("designer_not_merged_into_itself") => return DesignerMergeError::SelfMerge,
@@ -999,8 +1013,8 @@ impl Storage {
     pub async fn merge_designers(
         &self,
         actor_id: i64,
-        survivor: i64,
-        merged: i64,
+        survivor: DesignerId,
+        merged: DesignerId,
     ) -> Result<(), DesignerMergeError> {
         self.merge_designers_as(actor_id, survivor, merged, "designers_merged")
             .await
@@ -1011,8 +1025,8 @@ impl Storage {
     pub async fn approve_merge_candidate(
         &self,
         actor_id: i64,
-        survivor: i64,
-        merged: i64,
+        survivor: DesignerId,
+        merged: DesignerId,
     ) -> Result<(), DesignerMergeError> {
         self.merge_designers_as(actor_id, survivor, merged, "merge_candidate_approved")
             .await
@@ -1021,8 +1035,8 @@ impl Storage {
     async fn merge_designers_as(
         &self,
         actor_id: i64,
-        survivor: i64,
-        merged: i64,
+        survivor: DesignerId,
+        merged: DesignerId,
         kind: &str,
     ) -> Result<(), DesignerMergeError> {
         let mut tx = self
@@ -1031,17 +1045,19 @@ impl Storage {
             .await
             .map_err(|error| designer_merge_error(error, survivor, merged))?;
 
-        let merged_parent =
-            sqlx::query_scalar!("SELECT merged_into_id FROM designer WHERE id = $1", merged)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|error| designer_merge_error(error, survivor, merged))?;
+        let merged_parent = sqlx::query_scalar!(
+            "SELECT merged_into_id FROM designer WHERE id = $1",
+            merged.get()
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| designer_merge_error(error, survivor, merged))?;
         let Some(merged_parent) = merged_parent else {
             return Err(DesignerMergeError::NotFound(merged));
         };
         let survivor_parent = sqlx::query_scalar!(
             "SELECT merged_into_id FROM designer WHERE id = $1",
-            survivor
+            survivor.get()
         )
         .fetch_optional(&mut *tx)
         .await
@@ -1059,8 +1075,8 @@ impl Storage {
 
         let visible = sqlx::query_scalar!(
             "SELECT designer_visible($1) AND designer_visible($2)",
-            survivor,
-            merged
+            survivor.get(),
+            merged.get()
         )
         .fetch_one(&mut *tx)
         .await
@@ -1082,8 +1098,8 @@ impl Storage {
             )
             SELECT EXISTS (SELECT 1 FROM chain WHERE id = $2)
             "#,
-            survivor,
-            merged
+            survivor.get(),
+            merged.get()
         )
         .fetch_one(&mut *tx)
         .await
@@ -1142,8 +1158,8 @@ impl Storage {
              WHERE s.rank = 1
              ORDER BY l.id
             "#,
-            survivor,
-            merged
+            survivor.get(),
+            merged.get()
         )
         .fetch_all(&mut *tx)
         .await
@@ -1151,8 +1167,8 @@ impl Storage {
 
         sqlx::query!(
             "UPDATE designer SET merged_into_id = $1 WHERE id = $2",
-            survivor,
-            merged
+            survivor.get(),
+            merged.get()
         )
         .execute(&mut *tx)
         .await
@@ -1175,8 +1191,8 @@ impl Storage {
             "INSERT INTO admin_action_designer (action_id, designer_id, role)
              VALUES ($1, $2, 'survivor'), ($1, $3, 'merged')",
             designers_action,
-            survivor,
-            merged
+            survivor.get(),
+            merged.get()
         )
         .execute(&mut *tx)
         .await
@@ -1285,8 +1301,8 @@ impl Storage {
              LIMIT $4
             "#,
             after.map(|position| position.similarity),
-            after.map(|position| position.designer_id),
-            after.map(|position| position.other_designer_id),
+            after.map(|position| position.designer_id.get()),
+            after.map(|position| position.other_designer_id.get()),
             limit + 1
         )
         .fetch_all(&mut *tx)
@@ -1303,8 +1319,8 @@ impl Storage {
         let next = if has_more {
             rows.last().map(|row| MergeCandidatePosition {
                 similarity: row.similarity,
-                designer_id: row.designer_id,
-                other_designer_id: row.other_designer_id,
+                designer_id: DesignerId::new(row.designer_id),
+                other_designer_id: DesignerId::new(row.other_designer_id),
             })
         } else {
             None
@@ -1314,9 +1330,9 @@ impl Storage {
             .iter()
             .flat_map(|row| [row.designer_id, row.other_designer_id])
             .collect();
-        let mut source_names: HashMap<i64, Vec<String>> = HashMap::new();
-        let mut collection_counts: HashMap<i64, i64> = HashMap::new();
-        let mut thumbnails: HashMap<i64, Vec<String>> = HashMap::new();
+        let mut source_names: HashMap<DesignerId, Vec<String>> = HashMap::new();
+        let mut collection_counts: HashMap<DesignerId, i64> = HashMap::new();
+        let mut thumbnails: HashMap<DesignerId, Vec<String>> = HashMap::new();
         if !ids.is_empty() {
             for link in sqlx::query!(
                 r#"
@@ -1332,7 +1348,7 @@ impl Storage {
             .map_err(Error::database("reading Merge Candidates' Source Links"))?
             {
                 source_names
-                    .entry(link.designer_id)
+                    .entry(DesignerId::new(link.designer_id))
                     .or_default()
                     .push(link.name);
             }
@@ -1350,7 +1366,7 @@ impl Storage {
             .await
             .map_err(Error::database("counting Merge Candidates' Collections"))?
             {
-                collection_counts.insert(count.designer_id, count.count);
+                collection_counts.insert(DesignerId::new(count.designer_id), count.count);
             }
             for thumbnail in sqlx::query!(
                 r#"
@@ -1382,13 +1398,13 @@ impl Storage {
             .map_err(Error::database("reading Merge Candidates' thumbnails"))?
             {
                 thumbnails
-                    .entry(thumbnail.designer_id)
+                    .entry(DesignerId::new(thumbnail.designer_id))
                     .or_default()
                     .push(thumbnail.sha256);
             }
         }
 
-        let mut side = |id: i64, name: String| MergeCandidateSide {
+        let mut side = |id: DesignerId, name: String| MergeCandidateSide {
             id,
             name,
             source_names: source_names.remove(&id).unwrap_or_default(),
@@ -1399,8 +1415,8 @@ impl Storage {
             .into_iter()
             .map(|row| MergeCandidate {
                 similarity: row.similarity,
-                designer: side(row.designer_id, row.designer_name),
-                other: side(row.other_designer_id, row.other_name),
+                designer: side(DesignerId::new(row.designer_id), row.designer_name),
+                other: side(DesignerId::new(row.other_designer_id), row.other_name),
             })
             .collect();
         Ok(MergeCandidatePage { candidates, next })
@@ -1413,8 +1429,8 @@ impl Storage {
     pub async fn reject_merge_candidate(
         &self,
         actor_id: i64,
-        designer: i64,
-        other: i64,
+        designer: DesignerId,
+        other: DesignerId,
     ) -> Result<(), RejectMergeCandidateError> {
         if designer == other {
             return Err(RejectMergeCandidateError::SameDesigner);
@@ -1426,13 +1442,13 @@ impl Storage {
             .map_err(RejectMergeCandidateError::Database)?;
         let found = sqlx::query_scalar!(
             "SELECT id FROM designer WHERE id = ANY($1)",
-            &[designer, other]
+            &[designer.get(), other.get()]
         )
         .fetch_all(&mut *tx)
         .await
         .map_err(RejectMergeCandidateError::Database)?;
         for id in [designer, other] {
-            if !found.contains(&id) {
+            if !found.contains(&id.get()) {
                 return Err(RejectMergeCandidateError::NotFound(id));
             }
         }
@@ -1443,8 +1459,8 @@ impl Storage {
              VALUES ($1, $2, $3)
              ON CONFLICT (designer_id, other_designer_id) DO NOTHING
              RETURNING designer_id",
-            lower,
-            higher,
+            lower.get(),
+            higher.get(),
             actor_id
         )
         .fetch_optional(&mut *tx)
@@ -1469,8 +1485,8 @@ impl Storage {
             "INSERT INTO admin_action_designer (action_id, designer_id, role)
              VALUES ($1, $2, 'subject'), ($1, $3, 'subject')",
             action,
-            lower,
-            higher
+            lower.get(),
+            higher.get(),
         )
         .execute(&mut *tx)
         .await
@@ -1487,8 +1503,8 @@ impl Storage {
     pub async fn merge_collections(
         &self,
         actor_id: i64,
-        survivor: i64,
-        merged: i64,
+        survivor: CollectionId,
+        merged: CollectionId,
     ) -> Result<(), CollectionMergeError> {
         let mut tx = self
             .pool
@@ -1498,7 +1514,7 @@ impl Storage {
 
         let merged_parent = sqlx::query_scalar!(
             "SELECT merged_into_id FROM collection WHERE id = $1",
-            merged
+            merged.get()
         )
         .fetch_optional(&mut *tx)
         .await
@@ -1508,7 +1524,7 @@ impl Storage {
         };
         let survivor_parent = sqlx::query_scalar!(
             "SELECT merged_into_id FROM collection WHERE id = $1",
-            survivor
+            survivor.get()
         )
         .fetch_optional(&mut *tx)
         .await
@@ -1526,8 +1542,8 @@ impl Storage {
 
         let visible = sqlx::query_scalar!(
             "SELECT collection_visible($1) AND collection_visible($2)",
-            survivor,
-            merged
+            survivor.get(),
+            merged.get()
         )
         .fetch_one(&mut *tx)
         .await
@@ -1549,8 +1565,8 @@ impl Storage {
             )
             SELECT EXISTS (SELECT 1 FROM chain WHERE id = $2)
             "#,
-            survivor,
-            merged
+            survivor.get(),
+            merged.get()
         )
         .fetch_one(&mut *tx)
         .await
@@ -1590,8 +1606,8 @@ impl Storage {
               FROM collection s, collection m
              WHERE s.id = $1 AND m.id = $2
             "#,
-            survivor,
-            merged
+            survivor.get(),
+            merged.get()
         )
         .fetch_one(&mut *tx)
         .await
@@ -1611,8 +1627,8 @@ impl Storage {
             "UPDATE collection SET merged_into_id = $1
               WHERE id = $2 AND merged_into_id IS NULL
              RETURNING id",
-            survivor,
-            merged
+            survivor.get(),
+            merged.get()
         )
         .fetch_optional(&mut *tx)
         .await
@@ -1633,8 +1649,8 @@ impl Storage {
             "INSERT INTO admin_action_collection (action_id, collection_id, role)
              VALUES ($1, $2, 'survivor'), ($1, $3, 'merged')",
             action,
-            survivor,
-            merged
+            survivor.get(),
+            merged.get()
         )
         .execute(&mut *tx)
         .await
@@ -2218,9 +2234,9 @@ pub struct AdminHide {
 /// A Designer as the Console lists it, with its Merge pointer and Hide state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminDesigner {
-    pub id: i64,
+    pub id: DesignerId,
     pub name: String,
-    pub merged_into: Option<i64>,
+    pub merged_into: Option<DesignerId>,
     pub hide: AdminHide,
 }
 
@@ -2248,13 +2264,13 @@ pub struct AdminSourceLink {
 /// A Collection with its direct Designer, its Merge pointer and its Hide state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminCollection {
-    pub id: i64,
+    pub id: CollectionId,
     pub designer: Designer,
     pub season: Season,
     pub category: Category,
     pub gender: Gender,
     pub city: Option<CatalogueCity>,
-    pub merged_into: Option<i64>,
+    pub merged_into: Option<CollectionId>,
     pub hide: AdminHide,
 }
 
@@ -2271,7 +2287,7 @@ pub struct AdminImageCollection {
     pub id: i64,
     pub kind: ImageCollectionKind,
     pub source_ref: String,
-    pub collection_id: i64,
+    pub collection_id: CollectionId,
     pub hide: AdminHide,
 }
 
@@ -2390,8 +2406,8 @@ impl Storage {
     /// The Hide that applies to a record, itself or through what is above it.
     pub async fn admin_hide(&self, kind: RecordKind, id: i64) -> Result<AdminHide, Error> {
         match kind {
-            RecordKind::Designer => self.designer_hide(id).await,
-            RecordKind::Collection => self.collection_hide(id).await,
+            RecordKind::Designer => self.designer_hide(DesignerId::new(id)).await,
+            RecordKind::Collection => self.collection_hide(CollectionId::new(id)).await,
             RecordKind::ImageCollection => self.image_collection_hide(id).await,
             RecordKind::Image => self.image_hide(id).await,
         }
@@ -2611,7 +2627,7 @@ impl Storage {
     }
 
     /// The Hide that applies to a Designer: its own or its Merge survivor's.
-    async fn designer_hide(&self, id: i64) -> Result<AdminHide, Error> {
+    async fn designer_hide(&self, id: DesignerId) -> Result<AdminHide, Error> {
         let row = sqlx::query_as!(
             HideRow,
             r#"
@@ -2635,7 +2651,7 @@ impl Storage {
               LEFT JOIN designer_hidden_reason r ON r.designer_id = h.designer_id
              LIMIT 1
             "#,
-            id
+            id.get()
         )
         .fetch_optional(&self.pool)
         .await
@@ -2647,7 +2663,7 @@ impl Storage {
 
     /// The Hide that applies to a Collection: itself or a Collection in its
     /// Merge chain, or the Designer of any of them.
-    async fn collection_hide(&self, id: i64) -> Result<AdminHide, Error> {
+    async fn collection_hide(&self, id: CollectionId) -> Result<AdminHide, Error> {
         let row = sqlx::query_as!(
             HideRow,
             r#"
@@ -2702,7 +2718,7 @@ impl Storage {
               JOIN admin a ON a.id = hide.hidden_by
              LIMIT 1
             "#,
-            id
+            id.get()
         )
         .fetch_optional(&self.pool)
         .await
@@ -2888,7 +2904,7 @@ impl Storage {
         limit: i64,
     ) -> Result<AdminDesignerPage, Error> {
         let name = after.map(|position| position.normalised_name.as_str());
-        let id = after.map_or(0, |position| position.id);
+        let id = after.map_or(DesignerId::new(0), |position| position.id);
         let mut rows = sqlx::query!(
             r#"
             SELECT d.id AS "id!",
@@ -2901,7 +2917,7 @@ impl Storage {
              LIMIT $3
             "#,
             name,
-            id,
+            id.get(),
             limit + 1
         )
         .fetch_all(&self.pool)
@@ -2914,18 +2930,19 @@ impl Storage {
         let next = if has_more {
             rows.last().map(|row| DesignerPosition {
                 normalised_name: row.normalised_name.clone(),
-                id: row.id,
+                id: DesignerId::new(row.id),
             })
         } else {
             None
         };
         let mut designers = Vec::with_capacity(rows.len());
         for row in rows {
+            let id = DesignerId::new(row.id);
             designers.push(AdminDesigner {
-                id: row.id,
+                id,
                 name: row.name,
-                merged_into: row.merged_into_id,
-                hide: self.designer_hide(row.id).await?,
+                merged_into: row.merged_into_id.map(DesignerId::new),
+                hide: self.designer_hide(id).await?,
             });
         }
         Ok(AdminDesignerPage { designers, next })
@@ -2943,7 +2960,7 @@ impl Storage {
             Some(position) => (
                 Some(position.distance),
                 Some(position.normalised_name.as_str()),
-                Some(position.id),
+                Some(position.id.get()),
             ),
             None => (None, None, None),
         };
@@ -2981,32 +2998,33 @@ impl Storage {
             rows.last().map(|row| DesignerSearchPosition {
                 distance: row.distance,
                 normalised_name: row.normalised_name.clone(),
-                id: row.id,
+                id: DesignerId::new(row.id),
             })
         } else {
             None
         };
         let mut designers = Vec::with_capacity(rows.len());
         for row in rows {
+            let id = DesignerId::new(row.id);
             designers.push(AdminDesigner {
-                id: row.id,
+                id,
                 name: row.name,
-                merged_into: row.merged_into_id,
-                hide: self.designer_hide(row.id).await?,
+                merged_into: row.merged_into_id.map(DesignerId::new),
+                hide: self.designer_hide(id).await?,
             });
         }
         Ok(AdminDesignerSearchPage { designers, next })
     }
 
     /// One Designer, Hidden or merged, or `None` when the id names none.
-    pub async fn admin_designer(&self, id: i64) -> Result<Option<AdminDesigner>, Error> {
+    pub async fn admin_designer(&self, id: DesignerId) -> Result<Option<AdminDesigner>, Error> {
         let row = sqlx::query!(
             r#"
             SELECT id AS "id!", name::text AS "name!", merged_into_id
               FROM designer
              WHERE id = $1
             "#,
-            id
+            id.get()
         )
         .fetch_optional(&self.pool)
         .await
@@ -3015,9 +3033,9 @@ impl Storage {
         )))?;
         match row {
             Some(row) => Ok(Some(AdminDesigner {
-                id: row.id,
+                id: DesignerId::new(row.id),
                 name: row.name,
-                merged_into: row.merged_into_id,
+                merged_into: row.merged_into_id.map(DesignerId::new),
                 hide: self.designer_hide(id).await?,
             })),
             None => Ok(None),
@@ -3027,7 +3045,7 @@ impl Storage {
     /// Every Source Link's name for a Designer, in Source order.
     pub async fn admin_designer_source_links(
         &self,
-        id: i64,
+        id: DesignerId,
     ) -> Result<Vec<AdminSourceLink>, Error> {
         let rows = sqlx::query!(
             r#"
@@ -3037,7 +3055,7 @@ impl Storage {
              WHERE l.designer_id = $1
              ORDER BY s.name, l.name
             "#,
-            id
+            id.get()
         )
         .fetch_all(&self.pool)
         .await
@@ -3058,7 +3076,7 @@ impl Storage {
     /// merged into it are not listed here.
     pub async fn admin_designer_collections(
         &self,
-        designer: i64,
+        designer: DesignerId,
         after: Option<&CollectionPosition>,
         limit: i64,
     ) -> Result<AdminCollectionPage, Error> {
@@ -3158,7 +3176,7 @@ impl Storage {
               LEFT JOIN city ct ON ct.id = cc.city_id
              ORDER BY p.season_year DESC, p.season_term DESC, p.id DESC
             "#,
-            filter.designer,
+            filter.designer.map(DesignerId::get),
             filter.season_year,
             filter.season_term.map(SeasonTerm::as_str),
             filter.category.map(Category::as_str),
@@ -3166,7 +3184,7 @@ impl Storage {
             filter.city,
             after.map(|position| position.season_year),
             after.map(|position| position.season_term.as_str()),
-            after.map(|position| position.id),
+            after.map(|position| position.id.get()),
             limit + 1,
             include_merged_designers
         )
@@ -3183,17 +3201,18 @@ impl Storage {
             rows.last().map(|row| CollectionPosition {
                 season_year: row.season_year,
                 season_term: row.season_term,
-                id: row.id,
+                id: CollectionId::new(row.id),
             })
         } else {
             None
         };
         let mut collections = Vec::with_capacity(rows.len());
         for row in rows {
+            let id = CollectionId::new(row.id);
             collections.push(AdminCollection {
-                id: row.id,
+                id,
                 designer: Designer {
-                    id: row.designer_id,
+                    id: DesignerId::new(row.designer_id),
                     name: row.designer_name,
                 },
                 season: Season {
@@ -3203,15 +3222,18 @@ impl Storage {
                 category: row.category,
                 gender: row.gender,
                 city: admin_city(row.city_id, row.city_name, row.city_country),
-                merged_into: row.merged_into_id,
-                hide: self.collection_hide(row.id).await?,
+                merged_into: row.merged_into_id.map(CollectionId::new),
+                hide: self.collection_hide(id).await?,
             });
         }
         Ok(AdminCollectionPage { collections, next })
     }
 
     /// One Collection, Hidden or merged, or `None` when the id names none.
-    pub async fn admin_collection(&self, id: i64) -> Result<Option<AdminCollection>, Error> {
+    pub async fn admin_collection(
+        &self,
+        id: CollectionId,
+    ) -> Result<Option<AdminCollection>, Error> {
         let row = sqlx::query!(
             r#"
             SELECT c.id AS "id!",
@@ -3231,7 +3253,7 @@ impl Storage {
               LEFT JOIN city ct ON ct.id = cc.city_id
              WHERE c.id = $1
             "#,
-            id
+            id.get()
         )
         .fetch_optional(&self.pool)
         .await
@@ -3240,9 +3262,9 @@ impl Storage {
         )))?;
         match row {
             Some(row) => Ok(Some(AdminCollection {
-                id: row.id,
+                id: CollectionId::new(row.id),
                 designer: Designer {
-                    id: row.designer_id,
+                    id: DesignerId::new(row.designer_id),
                     name: row.designer_name,
                 },
                 season: Season {
@@ -3252,7 +3274,7 @@ impl Storage {
                 category: row.category,
                 gender: row.gender,
                 city: admin_city(row.city_id, row.city_name, row.city_country),
-                merged_into: row.merged_into_id,
+                merged_into: row.merged_into_id.map(CollectionId::new),
                 hide: self.collection_hide(id).await?,
             })),
             None => Ok(None),
@@ -3263,7 +3285,7 @@ impl Storage {
     /// included.
     pub async fn admin_collection_image_collections(
         &self,
-        collection: i64,
+        collection: CollectionId,
         after: Option<i64>,
         limit: i64,
     ) -> Result<AdminImageCollectionPage, Error> {
@@ -3279,7 +3301,7 @@ impl Storage {
              ORDER BY id
              LIMIT $3
             "#,
-            collection,
+            collection.get(),
             after,
             limit + 1
         )
@@ -3299,7 +3321,7 @@ impl Storage {
                 id: row.id,
                 kind: row.kind,
                 source_ref: row.source_ref,
-                collection_id: row.collection_id,
+                collection_id: CollectionId::new(row.collection_id),
                 hide: self.image_collection_hide(row.id).await?,
             });
         }
@@ -3335,7 +3357,7 @@ impl Storage {
                 id: row.id,
                 kind: row.kind,
                 source_ref: row.source_ref,
-                collection_id: row.collection_id,
+                collection_id: CollectionId::new(row.collection_id),
                 hide: self.image_collection_hide(id).await?,
             })),
             None => Ok(None),
@@ -3481,7 +3503,10 @@ impl Storage {
         let Some(row) = row else {
             return Ok(None);
         };
-        let Some(collection) = self.admin_collection(row.collection_id).await? else {
+        let Some(collection) = self
+            .admin_collection(CollectionId::new(row.collection_id))
+            .await?
+        else {
             return Ok(None);
         };
         Ok(Some(AdminImageDetail {
@@ -3512,7 +3537,7 @@ impl Storage {
                 id: row.image_collection_id,
                 kind: row.image_collection_kind,
                 source_ref: row.image_collection_source_ref,
-                collection_id: row.collection_id,
+                collection_id: CollectionId::new(row.collection_id),
                 hide: self.image_collection_hide(row.image_collection_id).await?,
             },
             collection,

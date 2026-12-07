@@ -2595,6 +2595,7 @@ dependencies = [
  "chrono",
  "getrandom 0.4.3",
  "secrecy",
+ "serde",
  "sha2",
  "sqlx",
  "thiserror",

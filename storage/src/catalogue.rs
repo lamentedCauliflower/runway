@@ -7,7 +7,10 @@
 
 use std::collections::HashMap;
 
-use crate::{Bytes, Category, Designer, Gender, ImageCollectionKind, Season, SeasonTerm, Storage};
+use crate::{
+    Bytes, Category, CollectionId, Designer, DesignerId, Gender, ImageCollectionKind, Season,
+    SeasonTerm, Storage,
+};
 
 /// Why reading the Catalogue failed.
 #[derive(Debug, thiserror::Error)]
@@ -44,7 +47,7 @@ pub struct CatalogueCity {
 /// Merge chain and its City when it has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogueCollection {
-    pub id: i64,
+    pub id: CollectionId,
     pub designer: Designer,
     pub season: Season,
     pub category: Category,
@@ -107,7 +110,7 @@ pub struct ImagePage {
 /// The filters `GET /v1/collections` accepts; each is optional.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CollectionFilter {
-    pub designer: Option<i64>,
+    pub designer: Option<DesignerId>,
     pub season_year: Option<i16>,
     pub season_term: Option<SeasonTerm>,
     pub category: Option<Category>,
@@ -129,7 +132,7 @@ pub struct ImageFeedFilter {
 pub struct NewestImagePosition {
     pub season_year: i16,
     pub season_term: SeasonTerm,
-    pub collection_id: i64,
+    pub collection_id: CollectionId,
     pub image_collection_id: i64,
     pub position: i32,
     pub id: i64,
@@ -165,7 +168,7 @@ pub struct ShuffleImagePage {
 pub struct CollectionPosition {
     pub season_year: i16,
     pub season_term: SeasonTerm,
-    pub id: i64,
+    pub id: CollectionId,
 }
 
 /// One page of Collections, newest Season first, and the position to continue
@@ -183,7 +186,7 @@ pub struct CollectionPage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesignerPosition {
     pub normalised_name: String,
-    pub id: i64,
+    pub id: DesignerId,
 }
 
 /// One page of surviving, visible Designers, in normalised name order, and
@@ -200,7 +203,7 @@ pub struct DesignerPage {
 pub struct DesignerSearchPosition {
     pub distance: f32,
     pub normalised_name: String,
-    pub id: i64,
+    pub id: DesignerId,
 }
 
 /// One page of a ranked search, closest first, and where to continue.
@@ -257,7 +260,7 @@ impl Storage {
         limit: i64,
     ) -> Result<DesignerPage, Error> {
         let name = after.map(|position| position.normalised_name.as_str());
-        let id = after.map_or(0, |position| position.id);
+        let id = after.map_or(DesignerId::new(0), |position| position.id);
         let mut rows = sqlx::query!(
             r#"
             SELECT d.id AS "id!",
@@ -273,7 +276,7 @@ impl Storage {
              LIMIT $3
             "#,
             name,
-            id,
+            id.get(),
             limit + 1
         )
         .fetch_all(&self.pool)
@@ -288,14 +291,14 @@ impl Storage {
         let next = if has_more {
             rows.last().map(|row| DesignerPosition {
                 normalised_name: row.normalised_name.clone(),
-                id: row.id,
+                id: DesignerId::new(row.id),
             })
         } else {
             None
         };
         for row in rows {
             designers.push(Designer {
-                id: row.id,
+                id: DesignerId::new(row.id),
                 name: row.name,
             });
         }
@@ -316,7 +319,7 @@ impl Storage {
             Some(position) => (
                 Some(position.distance),
                 Some(position.normalised_name.as_str()),
-                Some(position.id),
+                Some(position.id.get()),
             ),
             None => (None, None, None),
         };
@@ -359,14 +362,14 @@ impl Storage {
             rows.last().map(|row| DesignerSearchPosition {
                 distance: row.distance,
                 normalised_name: row.normalised_name.clone(),
-                id: row.id,
+                id: DesignerId::new(row.id),
             })
         } else {
             None
         };
         for row in rows {
             designers.push(Designer {
-                id: row.id,
+                id: DesignerId::new(row.id),
                 name: row.name,
             });
         }
@@ -379,7 +382,7 @@ impl Storage {
     /// or through its chain.
     pub async fn catalogue_designer(
         &self,
-        id: i64,
+        id: DesignerId,
     ) -> Result<Option<DesignerWithCollections>, Error> {
         let designer = sqlx::query!(
             r#"
@@ -398,7 +401,7 @@ impl Storage {
              WHERE d.id = (SELECT id FROM chain WHERE merged_into_id IS NULL)
                AND designer_visible($1)
             "#,
-            id
+            id.get()
         )
         .fetch_optional(&self.pool)
         .await
@@ -450,13 +453,13 @@ impl Storage {
         )))?;
 
         let designer = Designer {
-            id: designer.id,
+            id: DesignerId::new(designer.id),
             name: designer.name,
         };
         let collections = rows
             .into_iter()
             .map(|row| CatalogueCollection {
-                id: row.id,
+                id: CollectionId::new(row.id),
                 designer: designer.clone(),
                 season: Season {
                     year: row.season_year,
@@ -555,7 +558,7 @@ impl Storage {
               LEFT JOIN city ct ON ct.id = cc.city_id
              ORDER BY p.season_year DESC, p.season_term DESC, p.id DESC
             "#,
-            filter.designer,
+            filter.designer.map(DesignerId::get),
             filter.season_year,
             filter.season_term.map(SeasonTerm::as_str),
             filter.category.map(Category::as_str),
@@ -563,7 +566,7 @@ impl Storage {
             filter.city,
             after.map(|position| position.season_year),
             after.map(|position| position.season_term.as_str()),
-            after.map(|position| position.id),
+            after.map(|position| position.id.get()),
             limit + 1
         )
         .fetch_all(&self.pool)
@@ -579,16 +582,16 @@ impl Storage {
             rows.last().map(|row| CollectionPosition {
                 season_year: row.season_year,
                 season_term: row.season_term,
-                id: row.id,
+                id: CollectionId::new(row.id),
             })
         } else {
             None
         };
         for row in rows {
             collections.push(CatalogueCollection {
-                id: row.id,
+                id: CollectionId::new(row.id),
                 designer: Designer {
-                    id: row.designer_id,
+                    id: DesignerId::new(row.designer_id),
                     name: row.designer_name,
                 },
                 season: Season {
@@ -632,7 +635,7 @@ impl Storage {
     /// Collection, merging a Hidden one included.
     pub async fn catalogue_collection(
         &self,
-        id: i64,
+        id: CollectionId,
     ) -> Result<Option<CatalogueCollectionDetail>, Error> {
         let survivor = sqlx::query_scalar!(
             r#"
@@ -649,14 +652,14 @@ impl Storage {
               FROM up
              WHERE up.merged_into_id IS NULL AND collection_visible(up.id)
             "#,
-            id
+            id.get()
         )
         .fetch_optional(&self.pool)
         .await
         .map_err(Error::database(format!(
             "resolving Collection {id} through its Merge chain"
         )))?;
-        let Some(survivor) = survivor else {
+        let Some(survivor) = survivor.map(CollectionId::new) else {
             return Ok(None);
         };
 
@@ -688,7 +691,7 @@ impl Storage {
               LEFT JOIN city ct ON ct.id = cc.city_id
              WHERE c.id = $1
             "#,
-            survivor
+            survivor.get()
         )
         .fetch_one(&self.pool)
         .await
@@ -712,7 +715,7 @@ impl Storage {
                AND image_collection_visible(ic.id)
              ORDER BY ic.id
             "#,
-            survivor
+            survivor.get()
         )
         .fetch_all(&self.pool)
         .await
@@ -722,9 +725,9 @@ impl Storage {
 
         Ok(Some(CatalogueCollectionDetail {
             collection: CatalogueCollection {
-                id: row.id,
+                id: CollectionId::new(row.id),
                 designer: Designer {
-                    id: row.designer_id,
+                    id: DesignerId::new(row.designer_id),
                     name: row.designer_name,
                 },
                 season: Season {
@@ -917,7 +920,7 @@ impl Storage {
              ORDER BY season_year DESC, season_term DESC, collection_id DESC,
                       image_collection_id, position, id
             "#,
-            collection.designer,
+            collection.designer.map(DesignerId::get),
             collection.season_year,
             collection.season_term.map(SeasonTerm::as_str),
             collection.category.map(Category::as_str),
@@ -926,7 +929,7 @@ impl Storage {
             filter.kind.map(ImageCollectionKind::as_str),
             after.map(|position| position.season_year),
             after.map(|position| position.season_term.as_str()),
-            after.map(|position| position.collection_id),
+            after.map(|position| position.collection_id.get()),
             after.map(|position| position.image_collection_id),
             after.map(|position| position.position),
             after.map(|position| position.id),
@@ -944,7 +947,7 @@ impl Storage {
             rows.last().map(|row| NewestImagePosition {
                 season_year: row.season_year,
                 season_term: row.season_term,
-                collection_id: row.collection_id,
+                collection_id: CollectionId::new(row.collection_id),
                 image_collection_id: row.image_collection_id,
                 position: row.position,
                 id: row.id,
@@ -1140,7 +1143,7 @@ impl Storage {
              ORDER BY image_shuffle_key(i.id), i.id
              LIMIT $12
             "#,
-            collection.designer,
+            collection.designer.map(DesignerId::get),
             collection.season_year,
             collection.season_term.map(SeasonTerm::as_str),
             collection.category.map(Category::as_str),
@@ -1334,9 +1337,9 @@ fn image_from_row(row: ImageRow) -> CatalogueImage {
             kind: row.image_collection_kind,
         },
         collection: CatalogueCollection {
-            id: row.collection_id,
+            id: CollectionId::new(row.collection_id),
             designer: Designer {
-                id: row.designer_id,
+                id: DesignerId::new(row.designer_id),
                 name: row.designer_name,
             },
             season: Season {
