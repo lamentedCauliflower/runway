@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use runway_storage::{Heartbeat as Report, Storage, WorkerState};
+use runway_storage::{Heartbeat as Report, SourceId, Storage, WorkerState};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -20,7 +20,7 @@ pub struct Heartbeat {
 struct Inner {
     storage: Storage,
     instance_id: Uuid,
-    source_id: i16,
+    source_id: SourceId,
     started_at: DateTime<Utc>,
     state: Mutex<WorkerState>,
     progress: Progress,
@@ -45,7 +45,7 @@ impl Heartbeat {
     /// logged and the crawl goes on.
     pub async fn start(
         storage: Storage,
-        source_id: i16,
+        source_id: SourceId,
         progress: Progress,
         interval: Duration,
     ) -> (Self, Reporter) {

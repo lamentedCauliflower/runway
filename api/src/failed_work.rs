@@ -7,8 +7,8 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
-use runway_storage::WorkQueue;
 use runway_storage::admin::{FailedWorkPage, FailedWorkUnit, RetryFailedWorkError};
+use runway_storage::{SourceId, WorkQueue};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -62,7 +62,7 @@ fn parse_queue(queue: &str) -> Result<WorkQueue, ApiError> {
     WorkQueue::parse(queue).ok_or_else(ApiError::not_found)
 }
 
-async fn source_id(state: &AdminState, source: &str) -> Result<i16, ApiError> {
+async fn source_id(state: &AdminState, source: &str) -> Result<SourceId, ApiError> {
     state
         .storage
         .source_id(source)

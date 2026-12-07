@@ -40,7 +40,7 @@ async fn store_rendition(
     let bytes = bytes(label);
     env.storage
         .store_rendition(
-            image.image_id,
+            runway_storage::ImageId::new(image.image_id),
             RenditionKind::Full,
             &bytes,
             1200,

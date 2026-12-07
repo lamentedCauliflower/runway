@@ -11,7 +11,7 @@ use runway_storage::catalogue::{
     CollectionPosition, DesignerPosition, DesignerSearchPosition, ImagePosition,
     NewestImagePosition, ShuffleImagePosition,
 };
-use runway_storage::{CollectionId, DesignerId};
+use runway_storage::{CollectionId, DesignerId, ImageCollectionId, ImageId};
 
 use crate::error::ApiError;
 
@@ -94,7 +94,7 @@ struct ImagePayload {
 pub fn encode_image(position: &ImagePosition) -> String {
     let payload = ImagePayload {
         position: position.position,
-        id: position.id,
+        id: position.id.get(),
     };
     let bytes = serde_json::to_vec(&payload).expect("a cursor payload serialises");
     URL_SAFE_NO_PAD.encode(bytes)
@@ -105,7 +105,7 @@ pub fn decode_image(cursor: &str) -> Result<ImagePosition, ApiError> {
     let payload: ImagePayload = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
     Ok(ImagePosition {
         position: payload.position,
-        id: payload.id,
+        id: ImageId::new(payload.id),
     })
 }
 
@@ -160,9 +160,9 @@ pub fn encode_newest_image(position: &NewestImagePosition) -> String {
         year: position.season_year,
         term: position.season_term.as_str().to_string(),
         collection: position.collection_id.get(),
-        image_collection: position.image_collection_id,
+        image_collection: position.image_collection_id.get(),
         position: position.position,
-        id: position.id,
+        id: position.id.get(),
     };
     let bytes = serde_json::to_vec(&payload).expect("a cursor payload serialises");
     URL_SAFE_NO_PAD.encode(bytes)
@@ -177,9 +177,9 @@ pub fn decode_newest_image(cursor: &str) -> Result<NewestImagePosition, ApiError
             .ok_or_else(malformed)?
             .into(),
         collection_id: CollectionId::new(payload.collection),
-        image_collection_id: payload.image_collection,
+        image_collection_id: ImageCollectionId::new(payload.image_collection),
         position: payload.position,
-        id: payload.id,
+        id: ImageId::new(payload.id),
     })
 }
 
@@ -196,7 +196,7 @@ struct ShuffleImagePayload {
 pub fn encode_shuffle_image(position: &ShuffleImagePosition) -> String {
     let payload = ShuffleImagePayload {
         key: position.key,
-        id: position.id,
+        id: position.id.get(),
         start: position.start_key,
         wrapped: position.wrapped,
     };
@@ -209,7 +209,7 @@ pub fn decode_shuffle_image(cursor: &str) -> Result<ShuffleImagePosition, ApiErr
     let payload: ShuffleImagePayload = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
     Ok(ShuffleImagePosition {
         key: payload.key,
-        id: payload.id,
+        id: ImageId::new(payload.id),
         start_key: payload.start,
         wrapped: payload.wrapped,
     })

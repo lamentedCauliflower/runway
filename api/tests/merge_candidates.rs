@@ -168,7 +168,7 @@ async fn candidates_are_visible_surviving_designers_above_the_threshold() {
     let thumbnail = hex(&Sha256::digest(&bytes));
     env.storage
         .store_rendition(
-            image.image_id,
+            runway_storage::ImageId::new(image.image_id),
             RenditionKind::Thumbnail,
             &bytes,
             120,

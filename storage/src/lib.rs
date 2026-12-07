@@ -31,7 +31,7 @@ mod ids;
 mod migrate;
 
 pub use budget::Bytes;
-pub use ids::{CollectionId, DesignerId};
+pub use ids::{CollectionId, DesignerId, ImageCollectionId, ImageId, SourceId};
 
 /// The settings this slice needs.
 pub struct Settings {
@@ -247,7 +247,7 @@ pub struct Collection {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageCollection {
-    pub id: i64,
+    pub id: ImageCollectionId,
     pub kind: ImageCollectionKind,
     pub source_ref: String,
     pub source_url: String,
@@ -304,7 +304,7 @@ struct RenditionRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageDownloadWork {
     pub id: i64,
-    pub image_id: i64,
+    pub image_id: ImageId,
     pub source_ref: String,
     pub source_url: String,
     /// Tries so far, this one included.
@@ -367,7 +367,7 @@ impl WorkerState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Heartbeat {
     pub instance_id: Uuid,
-    pub source_id: i16,
+    pub source_id: SourceId,
     pub started_at: DateTime<Utc>,
     pub reported_at: DateTime<Utc>,
     pub state: WorkerState,
@@ -503,8 +503,8 @@ impl Storage {
         }
     }
 
-    pub async fn register_source(&self, name: &str) -> Result<i16> {
-        sqlx::query_scalar!(
+    pub async fn register_source(&self, name: &str) -> Result<SourceId> {
+        let id = sqlx::query_scalar!(
             "INSERT INTO source (name) VALUES ($1::text)
              ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
              RETURNING id",
@@ -515,7 +515,8 @@ impl Storage {
         .map_err(|source| Error::Database {
             operation: format!("registering the Source {name}"),
             source,
-        })
+        })?;
+        Ok(SourceId::new(id))
     }
 
     pub async fn list_sources(&self) -> Result<Vec<String>> {
@@ -530,7 +531,7 @@ impl Storage {
     /// one transaction.
     pub async fn discover_image_collection(
         &self,
-        source_id: i16,
+        source_id: SourceId,
         descriptor: &ImageCollectionDescriptor,
         order_key: i64,
     ) -> Result<()> {
@@ -650,7 +651,7 @@ impl Storage {
         Ok(rows
             .into_iter()
             .map(|row| ImageCollection {
-                id: row.id,
+                id: ImageCollectionId::new(row.id),
                 kind: row.kind,
                 source_ref: row.source_ref,
                 source_url: row.source_url,
@@ -664,7 +665,7 @@ impl Storage {
     /// with the Season its Crawl Order key needs.
     pub async fn due_image_collection_rechecks(
         &self,
-        source_id: i16,
+        source_id: SourceId,
         age: Duration,
     ) -> Result<Vec<DueRecheck>> {
         let rows = sqlx::query!(
@@ -679,7 +680,7 @@ impl Storage {
                AND k.checked_at < now() - make_interval(secs => $2)
              ORDER BY ic.ref
             "#,
-            source_id,
+            source_id.get(),
             age.as_secs_f64()
         )
         .fetch_all(&self.pool)
@@ -701,7 +702,7 @@ impl Storage {
     /// one already pending is left alone. Returns whether a unit became due.
     pub async fn enqueue_image_collection_recheck(
         &self,
-        source_id: i16,
+        source_id: SourceId,
         source_ref: &str,
         order_key: i64,
     ) -> Result<bool> {
@@ -713,7 +714,7 @@ impl Storage {
                  WHERE state IN ('queued', 'running')
              DO NOTHING
              RETURNING id",
-            source_id,
+            source_id.get(),
             source_ref,
             order_key
         )
@@ -729,7 +730,10 @@ impl Storage {
     /// Enqueue a fresh Fetch for every Image Collection whose latest Fetch
     /// failed, so it gets a new round of attempts. Returns how many became
     /// pending.
-    pub async fn retry_failed_image_collection_fetches(&self, source_id: i16) -> Result<usize> {
+    pub async fn retry_failed_image_collection_fetches(
+        &self,
+        source_id: SourceId,
+    ) -> Result<usize> {
         let mut tx = self
             .pool
             .begin()
@@ -745,13 +749,13 @@ impl Storage {
     }
 
     /// Enqueue one listing page; a page already pending is a no-op.
-    pub async fn enqueue_listing_page(&self, source_id: i16, url: &str) -> Result<()> {
+    pub async fn enqueue_listing_page(&self, source_id: SourceId, url: &str) -> Result<()> {
         sqlx::query!(
             "INSERT INTO listing_page_work (source_id, url, order_key)
              VALUES ($1::smallint, $2::text::http_url, 0)
              ON CONFLICT (source_id, url) WHERE state IN ('queued', 'running')
              DO NOTHING",
-            source_id,
+            source_id.get(),
             url
         )
         .execute(&self.pool)
@@ -766,7 +770,7 @@ impl Storage {
     /// Claim one pending listing page under a lease, if there is one.
     pub async fn claim_listing_page(
         &self,
-        source_id: i16,
+        source_id: SourceId,
         lease: Duration,
     ) -> Result<Option<ListingPageWork>> {
         let mut tx = self
@@ -797,7 +801,7 @@ impl Storage {
              WHERE w.id = claimed.id
             RETURNING w.id, w.url::text AS "url!", w.attempts::integer AS "attempts!"
             "#,
-            source_id,
+            source_id.get(),
             lease.as_secs_f64()
         )
         .fetch_optional(&mut *tx)
@@ -879,11 +883,11 @@ impl Storage {
     }
 
     /// Whether any of the Source's listing pages is still queued or running.
-    pub async fn pending_listing_pages(&self, source_id: i16) -> Result<bool> {
+    pub async fn pending_listing_pages(&self, source_id: SourceId) -> Result<bool> {
         let pending = sqlx::query_scalar!(
             "SELECT count(*) AS \"pending!\" FROM listing_page_work
               WHERE source_id = $1::smallint AND state IN ('queued', 'running')",
-            source_id
+            source_id.get()
         )
         .fetch_one(&self.pool)
         .await
@@ -892,12 +896,12 @@ impl Storage {
     }
 
     /// The URLs of the Source's pending listing pages.
-    pub async fn pending_listing_page_urls(&self, source_id: i16) -> Result<Vec<String>> {
+    pub async fn pending_listing_page_urls(&self, source_id: SourceId) -> Result<Vec<String>> {
         sqlx::query_scalar!(
             "SELECT url::text AS \"url!\" FROM listing_page_work
               WHERE source_id = $1::smallint AND state IN ('queued', 'running')
               ORDER BY id",
-            source_id
+            source_id.get()
         )
         .fetch_all(&self.pool)
         .await
@@ -905,13 +909,13 @@ impl Storage {
     }
 
     /// Record that a listing's latest walk completed.
-    pub async fn record_listing_walk(&self, source_id: i16, listing: &str) -> Result<()> {
+    pub async fn record_listing_walk(&self, source_id: SourceId, listing: &str) -> Result<()> {
         sqlx::query!(
             "INSERT INTO source_listing_walk (source_id, listing, completed_at)
              VALUES ($1::smallint, $2::text::listing_key, now())
              ON CONFLICT (source_id, listing)
              DO UPDATE SET completed_at = EXCLUDED.completed_at",
-            source_id,
+            source_id.get(),
             listing
         )
         .execute(&self.pool)
@@ -924,7 +928,11 @@ impl Storage {
     }
 
     /// Whether every one of the Source's listings has a completed walk.
-    pub async fn has_completed_walks(&self, source_id: i16, listings: &[&str]) -> Result<bool> {
+    pub async fn has_completed_walks(
+        &self,
+        source_id: SourceId,
+        listings: &[&str],
+    ) -> Result<bool> {
         if listings.is_empty() {
             return Ok(false);
         }
@@ -936,7 +944,7 @@ impl Storage {
             "SELECT count(*) AS \"walked!\" FROM source_listing_walk
               WHERE source_id = $1::smallint
                 AND listing::text = ANY($2::text[])",
-            source_id,
+            source_id.get(),
             &listings
         )
         .fetch_one(&self.pool)
@@ -949,7 +957,7 @@ impl Storage {
     /// than `age`; a Refresh walks those again.
     pub async fn stale_listings(
         &self,
-        source_id: i16,
+        source_id: SourceId,
         listings: &[&str],
         age: Duration,
     ) -> Result<Vec<String>> {
@@ -970,7 +978,7 @@ impl Storage {
                 OR w.completed_at < now() - make_interval(secs => $3)
              ORDER BY l.listing
             "#,
-            source_id,
+            source_id.get(),
             &listings,
             age.as_secs_f64()
         )
@@ -982,7 +990,7 @@ impl Storage {
     /// Claim one pending Fetch under a lease, if there is one.
     pub async fn claim_image_collection_fetch(
         &self,
-        source_id: i16,
+        source_id: SourceId,
         lease: Duration,
     ) -> Result<Option<ImageCollectionFetchWork>> {
         let mut tx = self
@@ -1013,7 +1021,7 @@ impl Storage {
             RETURNING w.id, w.image_collection_ref::text AS "source_ref!", w.order_key,
                       w.attempts::integer AS "attempts!"
             "#,
-            source_id,
+            source_id.get(),
             lease.as_secs_f64()
         )
         .fetch_optional(&mut *tx)
@@ -1035,7 +1043,7 @@ impl Storage {
         work.source_url = sqlx::query_scalar!(
             "SELECT url::text AS \"url!\" FROM image_collection
               WHERE source_id = $1::smallint AND ref = $2::text::source_ref",
-            source_id,
+            source_id.get(),
             work.source_ref
         )
         .fetch_one(&mut *tx)
@@ -1119,11 +1127,11 @@ impl Storage {
     }
 
     /// Whether any of the Source's Fetches is still queued or running.
-    pub async fn pending_image_collection_fetches(&self, source_id: i16) -> Result<bool> {
+    pub async fn pending_image_collection_fetches(&self, source_id: SourceId) -> Result<bool> {
         let pending = sqlx::query_scalar!(
             "SELECT count(*) AS \"pending!\" FROM image_collection_fetch_work
               WHERE source_id = $1::smallint AND state IN ('queued', 'running')",
-            source_id
+            source_id.get()
         )
         .fetch_one(&self.pool)
         .await
@@ -1137,7 +1145,7 @@ impl Storage {
     /// newly enqueued.
     pub async fn apply_image_collection_images(
         &self,
-        source_id: i16,
+        source_id: SourceId,
         image_collection_ref: &str,
         reported_count: i32,
         order_key: i64,
@@ -1154,7 +1162,7 @@ impl Storage {
              WHERE ic.source_id = $1::smallint AND ic.ref = $2::text::source_ref
              FOR UPDATE OF c
             "#,
-            source_id,
+            source_id.get(),
             image_collection_ref
         )
         .fetch_optional(&mut *tx)
@@ -1174,7 +1182,7 @@ impl Storage {
                   WHERE ic.id = c.image_collection_id
                     AND ic.source_id = $1::smallint
                     AND ic.ref = $2::text::source_ref",
-                source_id,
+                source_id.get(),
                 image_collection_ref
             )
             .execute(&mut *tx)
@@ -1204,7 +1212,7 @@ impl Storage {
              ON CONFLICT (image_collection_id) DO UPDATE
                 SET reported_count = EXCLUDED.reported_count,
                     checked_at = EXCLUDED.checked_at",
-            source_id,
+            source_id.get(),
             reported_count,
             image_collection_ref
         )
@@ -1228,7 +1236,7 @@ impl Storage {
                         position = EXCLUDED.position,
                         listed = true,
                         last_seen_at = now()",
-                source_id,
+                source_id.get(),
                 image.source_ref,
                 image.source_url,
                 image_collection_ref,
@@ -1253,7 +1261,7 @@ impl Storage {
                 AND image_collection_ref = $2::text::source_ref
                 AND listed
                 AND NOT (ref::text = ANY($3::text[]))",
-            source_id,
+            source_id.get(),
             image_collection_ref,
             &seen
         )
@@ -1277,7 +1285,7 @@ impl Storage {
              ON CONFLICT (source_id, image_ref)
                  WHERE state IN ('queued', 'running')
              DO NOTHING",
-            source_id,
+            source_id.get(),
             image_collection_ref,
             order_key
         )
@@ -1298,7 +1306,7 @@ impl Storage {
     /// Claim one pending Image download under a lease, if there is one.
     pub async fn claim_image_download(
         &self,
-        source_id: i16,
+        source_id: SourceId,
         lease: Duration,
     ) -> Result<Option<ImageDownloadWork>> {
         let mut tx = self
@@ -1334,7 +1342,7 @@ impl Storage {
                       w.attempts::integer AS "attempts!",
                       claimed.state = 'queued' AS "was_queued!"
             "#,
-            source_id,
+            source_id.get(),
             lease.as_secs_f64()
         )
         .fetch_optional(&mut *tx)
@@ -1349,7 +1357,7 @@ impl Storage {
         let image = sqlx::query!(
             "SELECT id, url::text AS \"url!\" FROM image
               WHERE source_id = $1::smallint AND ref = $2::text::source_ref",
-            source_id,
+            source_id.get(),
             claimed.source_ref
         )
         .fetch_one(&mut *tx)
@@ -1360,7 +1368,7 @@ impl Storage {
             .map_err(Error::database("committing a download claim"))?;
         Ok(Some(ImageDownloadWork {
             id: claimed.id,
-            image_id: image.id,
+            image_id: ImageId::new(image.id),
             source_ref: claimed.source_ref,
             source_url: image.url,
             attempts: claimed.attempts,
@@ -1438,11 +1446,11 @@ impl Storage {
     }
 
     /// Whether any of the Source's Image downloads is still queued or running.
-    pub async fn pending_image_downloads(&self, source_id: i16) -> Result<bool> {
+    pub async fn pending_image_downloads(&self, source_id: SourceId) -> Result<bool> {
         let pending = sqlx::query_scalar!(
             "SELECT count(*) AS \"pending!\" FROM image_download_work
               WHERE source_id = $1::smallint AND state IN ('queued', 'running')",
-            source_id
+            source_id.get()
         )
         .fetch_one(&self.pool)
         .await
@@ -1455,7 +1463,7 @@ impl Storage {
     /// Renditions are stored, so a thumbnail is exactly its finished marker; a
     /// full Rendition alone can be left behind by a failed unit's second half.
     /// Returns how many became pending.
-    pub async fn retry_failed_image_downloads(&self, source_id: i16) -> Result<usize> {
+    pub async fn retry_failed_image_downloads(&self, source_id: SourceId) -> Result<usize> {
         let mut tx = self
             .pool
             .begin()
@@ -1474,7 +1482,7 @@ impl Storage {
     }
 
     /// How many of the Source's units are running, over every queue.
-    pub async fn running_work(&self, source_id: i16) -> Result<usize> {
+    pub async fn running_work(&self, source_id: SourceId) -> Result<usize> {
         let running = sqlx::query_scalar!(
             "SELECT (SELECT count(*) FROM listing_page_work
                       WHERE source_id = $1::smallint AND state = 'running')
@@ -1483,7 +1491,7 @@ impl Storage {
                   + (SELECT count(*) FROM image_download_work
                       WHERE source_id = $1::smallint AND state = 'running')
                   AS \"running!\"",
-            source_id
+            source_id.get()
         )
         .fetch_one(&self.pool)
         .await
@@ -1499,7 +1507,7 @@ impl Storage {
     /// failed, keeping its full Rendition).
     pub async fn store_rendition(
         &self,
-        image_id: i64,
+        image_id: ImageId,
         kind: RenditionKind,
         bytes: &[u8],
         width: i32,
@@ -1572,7 +1580,7 @@ impl Storage {
              ON CONFLICT (image_id, kind) DO UPDATE
                 SET sha256 = EXCLUDED.sha256
              RETURNING (xmax = 0) AS \"created!\"",
-            image_id,
+            image_id.get(),
             kind.as_str(),
             &sha256[..]
         )
@@ -1592,7 +1600,7 @@ impl Storage {
     }
 
     /// One Image's Renditions, full before thumbnail.
-    pub async fn image_renditions(&self, image_id: i64) -> Result<Vec<Rendition>> {
+    pub async fn image_renditions(&self, image_id: ImageId) -> Result<Vec<Rendition>> {
         let rows = sqlx::query_as!(
             RenditionRow,
             r#"
@@ -1607,7 +1615,7 @@ impl Storage {
              WHERE r.image_id = $1
              ORDER BY r.kind
             "#,
-            image_id
+            image_id.get()
         )
         .fetch_all(&self.pool)
         .await
@@ -1664,11 +1672,11 @@ impl Storage {
 
     /// Whether an Admin has paused this Source's crawl (migration 0011). A row
     /// means paused; deleting it means resumed.
-    pub async fn source_paused(&self, source_id: i16) -> Result<bool> {
+    pub async fn source_paused(&self, source_id: SourceId) -> Result<bool> {
         sqlx::query_scalar!(
             "SELECT EXISTS (SELECT 1 FROM source_pause WHERE source_id = $1::smallint)
                 AS \"paused!\"",
-            source_id
+            source_id.get()
         )
         .fetch_one(&self.pool)
         .await
@@ -1688,7 +1696,7 @@ impl Storage {
     }
 
     /// The progress counts whose tables stay small enough to read every time.
-    pub async fn progress_counts(&self, source_id: i16) -> Result<ProgressCounts> {
+    pub async fn progress_counts(&self, source_id: SourceId) -> Result<ProgressCounts> {
         let row = sqlx::query!(
             r#"
             SELECT
@@ -1707,7 +1715,7 @@ impl Storage {
                     AND state IN ('queued', 'running'))
                     AS "image_collection_fetches_queued!"
             "#,
-            source_id
+            source_id.get()
         )
         .fetch_one(&self.pool)
         .await
@@ -1761,7 +1769,7 @@ impl Storage {
                    image_downloads_failed = EXCLUDED.image_downloads_failed
             "#,
             instance_id.as_str(),
-            heartbeat.source_id,
+            heartbeat.source_id.get(),
             heartbeat.started_at,
             heartbeat.reported_at,
             heartbeat.state.as_str(),
@@ -1816,7 +1824,7 @@ impl Storage {
     /// The progress counts too large to repeat: the Images with a full
     /// Rendition, and every queue's failed units and Image downloads. The
     /// Worker seeds its running figures from these once at startup.
-    pub async fn catalogue_counts(&self, source_id: i16) -> Result<CatalogueCounts> {
+    pub async fn catalogue_counts(&self, source_id: SourceId) -> Result<CatalogueCounts> {
         let row = sqlx::query!(
             r#"
             SELECT
@@ -1836,7 +1844,7 @@ impl Storage {
                   WHERE source_id = $1::smallint AND state = 'failed')
                     AS "image_downloads_failed!"
             "#,
-            source_id
+            source_id.get()
         )
         .fetch_one(&self.pool)
         .await
@@ -1851,7 +1859,10 @@ impl Storage {
     }
 
     /// One Image Collection's Images in position order.
-    pub async fn image_collection_images(&self, image_collection_id: i64) -> Result<Vec<Image>> {
+    pub async fn image_collection_images(
+        &self,
+        image_collection_id: ImageCollectionId,
+    ) -> Result<Vec<Image>> {
         sqlx::query_as!(
             Image,
             r#"
@@ -1866,7 +1877,7 @@ impl Storage {
              WHERE ic.id = $1
              ORDER BY i.position, i.id
             "#,
-            image_collection_id
+            image_collection_id.get()
         )
         .fetch_all(&self.pool)
         .await
@@ -1881,7 +1892,7 @@ impl Storage {
 /// chain to the survivor, and create one only when there is none.
 async fn upsert_designer(
     conn: &mut Transaction<'_, Postgres>,
-    source_id: i16,
+    source_id: SourceId,
     name: &str,
 ) -> Result<DesignerId> {
     let survivor = sqlx::query_scalar!(
@@ -1929,7 +1940,7 @@ async fn upsert_designer(
          VALUES ($1, $2::smallint, $3::text)
          ON CONFLICT (designer_id, source_id) DO NOTHING",
         designer_id.get(),
-        source_id,
+        source_id.get(),
         name
     )
     .execute(&mut **conn)
@@ -1945,7 +1956,7 @@ async fn upsert_designer(
 /// own Merge pointers too.
 async fn upsert_collection(
     conn: &mut Transaction<'_, Postgres>,
-    source_id: i16,
+    source_id: SourceId,
     designer_id: DesignerId,
     descriptor: &ImageCollectionDescriptor,
 ) -> Result<CollectionId> {
@@ -2051,7 +2062,7 @@ async fn upsert_collection(
          VALUES ($1, $2::smallint)
          ON CONFLICT (collection_id, source_id) DO NOTHING",
         collection_id.get(),
-        source_id
+        source_id.get()
     )
     .execute(&mut **conn)
     .await
@@ -2128,11 +2139,11 @@ async fn set_collection_city(
 
 async fn upsert_image_collection(
     conn: &mut Transaction<'_, Postgres>,
-    source_id: i16,
+    source_id: SourceId,
     collection_id: CollectionId,
     descriptor: &ImageCollectionDescriptor,
-) -> Result<i64> {
-    sqlx::query_scalar!(
+) -> Result<ImageCollectionId> {
+    let id = sqlx::query_scalar!(
         "INSERT INTO image_collection (source_id, ref, url, collection_id, kind)
          VALUES ($1::smallint, $2::text::source_ref, $3::text::http_url, $4,
                  $5::text::image_collection_kind)
@@ -2141,7 +2152,7 @@ async fn upsert_image_collection(
                 collection_id = EXCLUDED.collection_id,
                 kind = EXCLUDED.kind
          RETURNING id",
-        source_id,
+        source_id.get(),
         descriptor.source_ref,
         descriptor.source_url,
         collection_id.get(),
@@ -2155,14 +2166,15 @@ async fn upsert_image_collection(
             descriptor.source_ref
         ),
         source,
-    })
+    })?;
+    Ok(ImageCollectionId::new(id))
 }
 
 /// Enqueue every failed listing page again, newest failed row per URL and
 /// Crawl Order key. A page already pending is left alone.
 pub(crate) async fn enqueue_failed_listing_pages(
     conn: &mut PgConnection,
-    source_id: i16,
+    source_id: SourceId,
 ) -> Result<usize, sqlx::Error> {
     let enqueued = sqlx::query_scalar!(
         r#"
@@ -2177,7 +2189,7 @@ pub(crate) async fn enqueue_failed_listing_pages(
         DO NOTHING
         RETURNING id
         "#,
-        source_id
+        source_id.get()
     )
     .fetch_all(&mut *conn)
     .await?;
@@ -2186,7 +2198,7 @@ pub(crate) async fn enqueue_failed_listing_pages(
 
 pub(crate) async fn enqueue_failed_fetches(
     conn: &mut PgConnection,
-    source_id: i16,
+    source_id: SourceId,
 ) -> Result<usize, sqlx::Error> {
     let enqueued = sqlx::query_scalar!(
         r#"
@@ -2209,7 +2221,7 @@ pub(crate) async fn enqueue_failed_fetches(
         DO NOTHING
         RETURNING id
         "#,
-        source_id
+        source_id.get()
     )
     .fetch_all(&mut *conn)
     .await?;
@@ -2218,7 +2230,7 @@ pub(crate) async fn enqueue_failed_fetches(
 
 pub(crate) async fn enqueue_failed_downloads(
     conn: &mut PgConnection,
-    source_id: i16,
+    source_id: SourceId,
 ) -> Result<usize, sqlx::Error> {
     let enqueued = sqlx::query_scalar!(
         r#"
@@ -2237,7 +2249,7 @@ pub(crate) async fn enqueue_failed_downloads(
         DO NOTHING
         RETURNING id
         "#,
-        source_id
+        source_id.get()
     )
     .fetch_all(&mut *conn)
     .await?;
@@ -2247,15 +2259,15 @@ pub(crate) async fn enqueue_failed_downloads(
 /// Enqueue a Fetch for an Image Collection that has never been checked.
 async fn enqueue_fetch(
     conn: &mut Transaction<'_, Postgres>,
-    source_id: i16,
-    image_collection_id: i64,
+    source_id: SourceId,
+    image_collection_id: ImageCollectionId,
     source_ref: &str,
     order_key: i64,
 ) -> Result<()> {
     let checked = sqlx::query_scalar!(
         "SELECT EXISTS (SELECT 1 FROM image_collection_check
                          WHERE image_collection_id = $1) AS \"checked!\"",
-        image_collection_id
+        image_collection_id.get()
     )
     .fetch_one(&mut **conn)
     .await
@@ -2274,7 +2286,7 @@ async fn enqueue_fetch(
          ON CONFLICT (source_id, image_collection_ref)
              WHERE state IN ('queued', 'running')
          DO NOTHING",
-        source_id,
+        source_id.get(),
         source_ref,
         order_key
     )

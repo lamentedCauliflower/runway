@@ -35,7 +35,7 @@ fn hex(bytes: &[u8]) -> String {
 async fn store_thumbnail(env: &TestEnv, image: &SeededImage, label: &str) {
     env.storage
         .store_rendition(
-            image.image_id,
+            runway_storage::ImageId::new(image.image_id),
             RenditionKind::Thumbnail,
             &bytes(label),
             512,
@@ -50,7 +50,7 @@ async fn store_shared_full(env: &TestEnv, image: &SeededImage, label: &str) -> S
     let full = bytes(label);
     env.storage
         .store_rendition(
-            image.image_id,
+            runway_storage::ImageId::new(image.image_id),
             RenditionKind::Full,
             &full,
             1200,
@@ -471,7 +471,7 @@ async fn an_unlisted_image_with_the_object_is_listed() {
     let shared = store_shared_full(&env, &listed, "the shared full image").await;
     env.storage
         .store_rendition(
-            unlisted,
+            runway_storage::ImageId::new(unlisted),
             RenditionKind::Full,
             &bytes("the shared full image"),
             1200,
