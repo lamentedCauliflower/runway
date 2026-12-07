@@ -1,5 +1,6 @@
-//! The catalogue's record ids, each its own type so the compiler keeps them
-//! apart. Postgres and JSON see them as the integers they wrap.
+//! The record ids of the catalogue and the Console, each its own type so the
+//! compiler keeps them apart. Postgres and JSON see them as the integers they
+//! wrap.
 
 use std::fmt;
 use std::num::ParseIntError;

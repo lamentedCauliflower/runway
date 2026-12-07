@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use crate::{
-    Bytes, Category, CollectionId, Designer, DesignerId, Gender, ImageCollectionId,
+    Bytes, Category, ClientId, CollectionId, Designer, DesignerId, Gender, ImageCollectionId,
     ImageCollectionKind, ImageId, Season, SeasonTerm, Storage,
 };
 
@@ -225,7 +225,7 @@ impl Storage {
     /// The Client an unrevoked API key belongs to, or `None` when no key has
     /// that sha256 or the key is revoked. `api_key_client()` (0009) is the
     /// only lookup, so a revoked key stops working at once.
-    pub async fn api_key_client(&self, key_hash: &[u8]) -> Result<Option<i64>, Error> {
+    pub async fn api_key_client(&self, key_hash: &[u8]) -> Result<Option<ClientId>, Error> {
         sqlx::query_scalar!(
             r#"SELECT api_key_client($1::sha256_digest) AS "client_id""#,
             key_hash
@@ -233,6 +233,7 @@ impl Storage {
         .fetch_one(&self.pool)
         .await
         .map_err(Error::database("reading the Client of an API key"))
+        .map(|id| id.map(ClientId::new))
     }
 
     /// The stored object a sha256 names, when some visible Image uses it.
