@@ -31,7 +31,10 @@ mod ids;
 mod migrate;
 
 pub use budget::Bytes;
-pub use ids::{CollectionId, DesignerId, ImageCollectionId, ImageId, SourceId};
+pub use ids::{
+    AdminActionId, AdminId, ApiKeyId, ClientId, CollectionId, DesignerId, ImageCollectionId,
+    ImageId, SourceId,
+};
 
 /// The settings this slice needs.
 pub struct Settings {

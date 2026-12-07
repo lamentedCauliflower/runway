@@ -11,7 +11,7 @@ use runway_storage::catalogue::{
     CollectionPosition, DesignerPosition, DesignerSearchPosition, ImagePosition,
     NewestImagePosition, ShuffleImagePosition,
 };
-use runway_storage::{CollectionId, DesignerId, ImageCollectionId, ImageId};
+use runway_storage::{AdminActionId, CollectionId, DesignerId, ImageCollectionId, ImageId};
 
 use crate::error::ApiError;
 
@@ -260,14 +260,14 @@ struct AuditPayload {
     id: i64,
 }
 
-pub fn encode_audit(id: i64) -> String {
-    let payload = AuditPayload { id };
+pub fn encode_audit(id: AdminActionId) -> String {
+    let payload = AuditPayload { id: id.get() };
     let bytes = serde_json::to_vec(&payload).expect("a cursor payload serialises");
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-pub fn decode_audit(cursor: &str) -> Result<i64, ApiError> {
+pub fn decode_audit(cursor: &str) -> Result<AdminActionId, ApiError> {
     let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| malformed())?;
     let payload: AuditPayload = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
-    Ok(payload.id)
+    Ok(AdminActionId::new(payload.id))
 }

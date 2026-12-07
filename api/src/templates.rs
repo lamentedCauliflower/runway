@@ -3,6 +3,7 @@
 use askama::Template;
 
 use crate::workers::Dashboard;
+use runway_storage::AdminId;
 
 /// The signed-in home page.
 #[derive(Template, Debug)]
@@ -28,7 +29,7 @@ pub struct WorkersTemplate<'a> {
 /// One row of the Admins page.
 #[derive(Debug)]
 pub struct AdminRowView {
-    pub id: i64,
+    pub id: AdminId,
     pub login: String,
     pub created_at: String,
     pub disabled: bool,

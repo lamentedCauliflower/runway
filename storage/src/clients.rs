@@ -7,13 +7,13 @@ use chrono::{DateTime, Utc};
 use secrecy::SecretString;
 use sha2::{Digest, Sha256};
 
-use crate::Storage;
+use crate::{AdminId, ApiKeyId, ClientId, Storage};
 
 /// One API key as the Console lists it: never its secret, only its prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiKey {
-    pub id: i64,
-    pub client_id: i64,
+    pub id: ApiKeyId,
+    pub client_id: ClientId,
     pub prefix: String,
     pub created_at: DateTime<Utc>,
     /// When the key was revoked; `None` while it works.
@@ -31,7 +31,7 @@ impl ApiKey {
 /// A Client and its keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Client {
-    pub id: i64,
+    pub id: ClientId,
     pub name: String,
     pub created_at: DateTime<Utc>,
     /// Whether the host's configuration declares the Client (ADR 0013).
@@ -125,7 +125,7 @@ impl Storage {
     /// `client_registered` audit entry in the same transaction.
     pub async fn register_client(
         &self,
-        actor_id: i64,
+        actor_id: AdminId,
         name: &str,
     ) -> Result<Client, RegisterClientError> {
         let mut tx = self
@@ -150,7 +150,7 @@ impl Storage {
         let action: i64 = sqlx::query_scalar!(
             "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'client_registered')
              RETURNING id",
-            actor_id
+            actor_id.get()
         )
         .fetch_one(&mut *tx)
         .await
@@ -165,7 +165,7 @@ impl Storage {
         .map_err(RegisterClientError::Database)?;
         tx.commit().await.map_err(RegisterClientError::Database)?;
         Ok(Client {
-            id: created.id,
+            id: ClientId::new(created.id),
             name: name.to_string(),
             created_at: created.created_at,
             declared: false,
@@ -178,8 +178,8 @@ impl Storage {
     /// sha256 and first 8 characters are stored.
     pub async fn issue_api_key(
         &self,
-        actor_id: i64,
-        client_id: i64,
+        actor_id: AdminId,
+        client_id: ClientId,
     ) -> Result<IssuedApiKey, IssueApiKeyError> {
         let secret = generate_api_key().map_err(IssueApiKeyError::Random)?;
         let prefix = secret[..8].to_string();
@@ -196,7 +196,7 @@ impl Storage {
                    EXISTS (SELECT 1 FROM client_declared d WHERE d.client_id = $1)
                        AS "declared!"
             "#,
-            client_id
+            client_id.get()
         )
         .fetch_one(&mut *tx)
         .await
@@ -210,7 +210,7 @@ impl Storage {
         let created = sqlx::query!(
             "INSERT INTO api_key (client_id, key_hash, prefix)
              VALUES ($1, $2::sha256_digest, $3::text) RETURNING id, created_at",
-            client_id,
+            client_id.get(),
             hash,
             prefix
         )
@@ -220,7 +220,7 @@ impl Storage {
         let action: i64 = sqlx::query_scalar!(
             "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'api_key_issued')
              RETURNING id",
-            actor_id
+            actor_id.get()
         )
         .fetch_one(&mut *tx)
         .await
@@ -236,7 +236,7 @@ impl Storage {
         tx.commit().await.map_err(IssueApiKeyError::Database)?;
         Ok(IssuedApiKey {
             key: ApiKey {
-                id: created.id,
+                id: ApiKeyId::new(created.id),
                 client_id,
                 prefix,
                 created_at: created.created_at,
@@ -252,8 +252,8 @@ impl Storage {
     /// final.
     pub async fn revoke_api_key(
         &self,
-        actor_id: i64,
-        key_id: i64,
+        actor_id: AdminId,
+        key_id: ApiKeyId,
     ) -> Result<(), RevokeApiKeyError> {
         let mut tx = self
             .pool
@@ -268,7 +268,7 @@ impl Storage {
                    EXISTS (SELECT 1 FROM api_key_declared d WHERE d.api_key_id = $1)
                        AS "declared!"
             "#,
-            key_id
+            key_id.get()
         )
         .fetch_one(&mut *tx)
         .await
@@ -284,7 +284,7 @@ impl Storage {
         }
         sqlx::query!(
             "INSERT INTO api_key_revoked (api_key_id) VALUES ($1)",
-            key_id
+            key_id.get()
         )
         .execute(&mut *tx)
         .await
@@ -302,7 +302,7 @@ impl Storage {
         let action: i64 = sqlx::query_scalar!(
             "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'api_key_revoked')
              RETURNING id",
-            actor_id
+            actor_id.get()
         )
         .fetch_one(&mut *tx)
         .await
@@ -310,7 +310,7 @@ impl Storage {
         sqlx::query!(
             "INSERT INTO admin_action_api_key (action_id, api_key_id) VALUES ($1, $2)",
             action,
-            key_id
+            key_id.get()
         )
         .execute(&mut *tx)
         .await
@@ -356,7 +356,7 @@ impl Storage {
         let mut clients: Vec<Client> = clients
             .into_iter()
             .map(|row| Client {
-                id: row.id,
+                id: ClientId::new(row.id),
                 name: row.name,
                 created_at: row.created_at,
                 declared: row.declared,
@@ -364,10 +364,13 @@ impl Storage {
             })
             .collect();
         for row in keys {
-            if let Some(client) = clients.iter_mut().find(|client| client.id == row.client_id) {
+            if let Some(client) = clients
+                .iter_mut()
+                .find(|client| client.id.get() == row.client_id)
+            {
                 client.keys.push(ApiKey {
-                    id: row.id,
-                    client_id: row.client_id,
+                    id: ApiKeyId::new(row.id),
+                    client_id: ClientId::new(row.client_id),
                     prefix: row.prefix,
                     created_at: row.created_at,
                     revoked_at: row.revoked_at,
