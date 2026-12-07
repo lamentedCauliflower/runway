@@ -118,7 +118,7 @@ fn redirect(path: String) -> Response {
 fn retry_error(error: RetryFailedWorkError) -> ApiError {
     match error {
         RetryFailedWorkError::NotFound => ApiError::not_found(),
-        RetryFailedWorkError::Database(error) => ApiError::internal(error.into()),
+        RetryFailedWorkError::Database { source, .. } => ApiError::internal(source.into()),
     }
 }
 

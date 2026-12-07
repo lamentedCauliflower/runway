@@ -541,12 +541,21 @@ pub enum RetryFailedWorkError {
     #[error("no failed unit has that id")]
     NotFound,
     /// The database could not be read or written.
-    #[error("retrying the failed unit failed")]
-    Database(#[source] sqlx::Error),
+    #[error("{operation}")]
+    Database {
+        operation: String,
+        #[source]
+        source: sqlx::Error,
+    },
 }
 
-fn retry_error(error: sqlx::Error) -> RetryFailedWorkError {
-    RetryFailedWorkError::Database(error)
+impl RetryFailedWorkError {
+    fn database(operation: impl Into<String>) -> impl FnOnce(sqlx::Error) -> Self {
+        move |source| Self::Database {
+            operation: operation.into(),
+            source,
+        }
+    }
 }
 
 /// Why an Admin could not disable another.
@@ -577,8 +586,21 @@ pub enum SourceControlError {
     #[error("there is no Source named {0:?}")]
     NotFound(String),
     /// The database could not be read or written.
-    #[error("the Source action failed")]
-    Database(#[source] sqlx::Error),
+    #[error("{operation}")]
+    Database {
+        operation: String,
+        #[source]
+        source: sqlx::Error,
+    },
+}
+
+impl SourceControlError {
+    fn database(operation: impl Into<String>) -> impl FnOnce(sqlx::Error) -> Self {
+        move |source| Self::Database {
+            operation: operation.into(),
+            source,
+        }
+    }
 }
 
 /// Why a manual Designer Merge was refused. Each has a message an Admin can
@@ -627,10 +649,6 @@ impl std::error::Error for DesignerMergeError {
             _ => None,
         }
     }
-}
-
-fn source_control_error(error: sqlx::Error) -> SourceControlError {
-    SourceControlError::Database(error)
 }
 
 /// Why a manual Collection Merge was refused. Each has a message an Admin can
@@ -877,11 +895,15 @@ impl Storage {
         name: &str,
         pause: bool,
     ) -> Result<(), SourceControlError> {
-        let mut tx = self.pool.begin().await.map_err(source_control_error)?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(SourceControlError::database("the Source action failed"))?;
         let source: i16 = sqlx::query_scalar!("SELECT id FROM source WHERE name = $1::text", name)
             .fetch_optional(&mut *tx)
             .await
-            .map_err(source_control_error)?
+            .map_err(SourceControlError::database("the Source action failed"))?
             .ok_or_else(|| SourceControlError::NotFound(name.to_string()))?;
         let changed = if pause {
             sqlx::query!(
@@ -892,13 +914,13 @@ impl Storage {
             )
             .execute(&mut *tx)
             .await
-            .map_err(source_control_error)?
+            .map_err(SourceControlError::database("the Source action failed"))?
             .rows_affected()
         } else {
             sqlx::query!("DELETE FROM source_pause WHERE source_id = $1", source)
                 .execute(&mut *tx)
                 .await
-                .map_err(source_control_error)?
+                .map_err(SourceControlError::database("the Source action failed"))?
                 .rows_affected()
         };
         if changed == 0 {
@@ -912,7 +934,7 @@ impl Storage {
             )
             .fetch_one(&mut *tx)
             .await
-            .map_err(source_control_error)?
+            .map_err(SourceControlError::database("the Source action failed"))?
         } else {
             sqlx::query_scalar!(
                 "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'source_resumed')
@@ -921,7 +943,7 @@ impl Storage {
             )
             .fetch_one(&mut *tx)
             .await
-            .map_err(source_control_error)?
+            .map_err(SourceControlError::database("the Source action failed"))?
         };
         sqlx::query!(
             "INSERT INTO admin_action_source (action_id, source_id) VALUES ($1, $2)",
@@ -930,8 +952,10 @@ impl Storage {
         )
         .execute(&mut *tx)
         .await
-        .map_err(source_control_error)?;
-        tx.commit().await.map_err(source_control_error)
+        .map_err(SourceControlError::database("the Source action failed"))?;
+        tx.commit()
+            .await
+            .map_err(SourceControlError::database("the Source action failed"))
     }
 
     /// Set the Storage Budget on behalf of the signed-in Admin, with the
@@ -942,7 +966,13 @@ impl Storage {
         actor_id: i64,
         budget: i64,
     ) -> Result<(), SourceControlError> {
-        let mut tx = self.pool.begin().await.map_err(source_control_error)?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(SourceControlError::database(
+                "starting the Storage Budget transaction",
+            ))?;
         sqlx::query!(
             "INSERT INTO storage_budget_override (budget, set_by)
              VALUES ($1::bigint::byte_budget, $2)
@@ -955,7 +985,9 @@ impl Storage {
         )
         .execute(&mut *tx)
         .await
-        .map_err(source_control_error)?;
+        .map_err(SourceControlError::database(
+            "writing the Storage Budget override",
+        ))?;
         let action: i64 = sqlx::query_scalar!(
             "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'storage_budget_set')
              RETURNING id",
@@ -963,7 +995,9 @@ impl Storage {
         )
         .fetch_one(&mut *tx)
         .await
-        .map_err(source_control_error)?;
+        .map_err(SourceControlError::database(
+            "recording the storage_budget_set action",
+        ))?;
         sqlx::query!(
             "INSERT INTO admin_action_storage_budget (action_id, budget)
              VALUES ($1, $2::bigint::byte_budget)",
@@ -972,27 +1006,43 @@ impl Storage {
         )
         .execute(&mut *tx)
         .await
-        .map_err(source_control_error)?;
-        tx.commit().await.map_err(source_control_error)
+        .map_err(SourceControlError::database(
+            "recording the Storage Budget parameter",
+        ))?;
+        tx.commit().await.map_err(SourceControlError::database(
+            "committing the Storage Budget",
+        ))
     }
 
     /// Clear the Storage Budget override on behalf of the signed-in Admin,
     /// with the `storage_budget_cleared` audit entry in the same transaction.
     /// `RUNWAY_STORAGE_BUDGET` applies again.
     pub async fn clear_storage_budget(&self, actor_id: i64) -> Result<(), SourceControlError> {
-        let mut tx = self.pool.begin().await.map_err(source_control_error)?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(SourceControlError::database(
+                "starting the Storage Budget transaction",
+            ))?;
         sqlx::query!("DELETE FROM storage_budget_override")
             .execute(&mut *tx)
             .await
-            .map_err(source_control_error)?;
+            .map_err(SourceControlError::database(
+                "clearing the Storage Budget override",
+            ))?;
         sqlx::query!(
             "INSERT INTO admin_action (admin_id, kind) VALUES ($1, 'storage_budget_cleared')",
             actor_id
         )
         .execute(&mut *tx)
         .await
-        .map_err(source_control_error)?;
-        tx.commit().await.map_err(source_control_error)
+        .map_err(SourceControlError::database(
+            "recording the storage_budget_cleared action",
+        ))?;
+        tx.commit().await.map_err(SourceControlError::database(
+            "committing the Storage Budget",
+        ))
     }
 
     /// Merge one Designer into another and cascade the loser's Collections
@@ -1942,22 +1992,32 @@ impl Storage {
         source_id: i16,
         queue: WorkQueue,
     ) -> Result<usize, RetryFailedWorkError> {
-        let mut tx = self.pool.begin().await.map_err(retry_error)?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(RetryFailedWorkError::database("starting a retry"))?;
         let enqueued = match queue {
             WorkQueue::ListingPage => crate::enqueue_failed_listing_pages(&mut tx, source_id)
                 .await
-                .map_err(retry_error)?,
+                .map_err(RetryFailedWorkError::database(
+                    "enqueuing the failed listing pages again",
+                ))?,
             WorkQueue::ImageCollectionFetch => crate::enqueue_failed_fetches(&mut tx, source_id)
                 .await
-                .map_err(retry_error)?,
+                .map_err(RetryFailedWorkError::database(
+                    "enqueuing the failed Fetches again",
+                ))?,
             WorkQueue::ImageDownload => crate::enqueue_failed_downloads(&mut tx, source_id)
                 .await
-                .map_err(retry_error)?,
+                .map_err(RetryFailedWorkError::database(
+                "enqueuing the failed Image downloads again",
+            ))?,
         };
-        record_failed_work_retried(&mut tx, actor_id, source_id, queue, enqueued, None)
+        record_failed_work_retried(&mut tx, actor_id, source_id, queue, enqueued, None).await?;
+        tx.commit()
             .await
-            .map_err(retry_error)?;
-        tx.commit().await.map_err(retry_error)?;
+            .map_err(RetryFailedWorkError::database("committing a retry"))?;
         Ok(enqueued)
     }
 
@@ -1971,7 +2031,11 @@ impl Storage {
         queue: WorkQueue,
         work_id: i64,
     ) -> Result<usize, RetryFailedWorkError> {
-        let mut tx = self.pool.begin().await.map_err(retry_error)?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(RetryFailedWorkError::database("starting a retry"))?;
         let enqueued = match queue {
             WorkQueue::ListingPage => {
                 let failed = sqlx::query!(
@@ -1985,7 +2049,9 @@ impl Storage {
                 )
                 .fetch_optional(&mut *tx)
                 .await
-                .map_err(retry_error)?;
+                .map_err(RetryFailedWorkError::database(
+                    "reading the failed listing page",
+                ))?;
                 let Some(failed) = failed else {
                     return Err(RetryFailedWorkError::NotFound);
                 };
@@ -2002,7 +2068,9 @@ impl Storage {
                 )
                 .fetch_optional(&mut *tx)
                 .await
-                .map_err(retry_error)?;
+                .map_err(RetryFailedWorkError::database(
+                    "enqueuing the listing page again",
+                ))?;
                 enqueued.is_some() as usize
             }
             WorkQueue::ImageCollectionFetch => {
@@ -2018,7 +2086,7 @@ impl Storage {
                 )
                 .fetch_optional(&mut *tx)
                 .await
-                .map_err(retry_error)?;
+                .map_err(RetryFailedWorkError::database("reading the failed Fetch"))?;
                 let Some(failed) = failed else {
                     return Err(RetryFailedWorkError::NotFound);
                 };
@@ -2036,7 +2104,7 @@ impl Storage {
                 )
                 .fetch_optional(&mut *tx)
                 .await
-                .map_err(retry_error)?;
+                .map_err(RetryFailedWorkError::database("enqueuing the Fetch again"))?;
                 enqueued.is_some() as usize
             }
             WorkQueue::ImageDownload => {
@@ -2051,7 +2119,9 @@ impl Storage {
                 )
                 .fetch_optional(&mut *tx)
                 .await
-                .map_err(retry_error)?;
+                .map_err(RetryFailedWorkError::database(
+                    "reading the failed download",
+                ))?;
                 let Some(failed) = failed else {
                     return Err(RetryFailedWorkError::NotFound);
                 };
@@ -2068,14 +2138,17 @@ impl Storage {
                 )
                 .fetch_optional(&mut *tx)
                 .await
-                .map_err(retry_error)?;
+                .map_err(RetryFailedWorkError::database(
+                    "enqueuing the Image download again",
+                ))?;
                 enqueued.is_some() as usize
             }
         };
         record_failed_work_retried(&mut tx, actor_id, source_id, queue, enqueued, Some(work_id))
+            .await?;
+        tx.commit()
             .await
-            .map_err(retry_error)?;
-        tx.commit().await.map_err(retry_error)?;
+            .map_err(RetryFailedWorkError::database("committing a retry"))?;
         Ok(enqueued)
     }
 }
@@ -2089,7 +2162,7 @@ async fn record_failed_work_retried(
     queue: WorkQueue,
     enqueued: usize,
     work_id: Option<i64>,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), RetryFailedWorkError> {
     let action: i64 = sqlx::query_scalar!(
         "INSERT INTO admin_action (admin_id, kind)
          VALUES ($1, 'failed_work_retried')
@@ -2097,14 +2170,18 @@ async fn record_failed_work_retried(
         actor_id
     )
     .fetch_one(&mut *conn)
-    .await?;
+    .await
+    .map_err(RetryFailedWorkError::database("recording the retry action"))?;
     sqlx::query!(
         "INSERT INTO admin_action_source (action_id, source_id) VALUES ($1, $2)",
         action,
         source_id
     )
     .execute(&mut *conn)
-    .await?;
+    .await
+    .map_err(RetryFailedWorkError::database(
+        "recording the retry's Source",
+    ))?;
     sqlx::query!(
         "INSERT INTO admin_action_work_retry (action_id, queue, enqueued)
          VALUES ($1, $2::text::work_queue, $3::bigint::tally)",
@@ -2113,7 +2190,10 @@ async fn record_failed_work_retried(
         enqueued as i64
     )
     .execute(&mut *conn)
-    .await?;
+    .await
+    .map_err(RetryFailedWorkError::database(
+        "recording the retry's count",
+    ))?;
     if let Some(work_id) = work_id {
         match queue {
             WorkQueue::ListingPage => sqlx::query!(
@@ -2137,7 +2217,8 @@ async fn record_failed_work_retried(
             ),
         }
         .execute(&mut *conn)
-        .await?;
+        .await
+        .map_err(RetryFailedWorkError::database("recording the retried unit"))?;
     }
     Ok(())
 }
@@ -3596,8 +3677,14 @@ mod tests {
         let errors: Vec<Box<dyn std::error::Error>> = vec![
             Box::new(CreateAdminError::Database(sqlx::Error::RowNotFound)),
             Box::new(DisableAdminError::Database(sqlx::Error::RowNotFound)),
-            Box::new(RetryFailedWorkError::Database(sqlx::Error::RowNotFound)),
-            Box::new(SourceControlError::Database(sqlx::Error::RowNotFound)),
+            Box::new(RetryFailedWorkError::Database {
+                operation: "starting a retry".to_string(),
+                source: sqlx::Error::RowNotFound,
+            }),
+            Box::new(SourceControlError::Database {
+                operation: "committing the Storage Budget".to_string(),
+                source: sqlx::Error::RowNotFound,
+            }),
             Box::new(operation()),
         ];
         for error in errors {
@@ -3606,5 +3693,20 @@ mod tests {
                 "{error:?} keeps its database cause"
             );
         }
+    }
+
+    #[test]
+    fn every_database_error_names_the_step_that_failed() {
+        let retry = RetryFailedWorkError::Database {
+            operation: "committing a retry".to_string(),
+            source: sqlx::Error::RowNotFound,
+        };
+        assert_eq!(retry.to_string(), "committing a retry");
+
+        let budget = SourceControlError::Database {
+            operation: "writing the Storage Budget override".to_string(),
+            source: sqlx::Error::RowNotFound,
+        };
+        assert_eq!(budget.to_string(), "writing the Storage Budget override");
     }
 }
