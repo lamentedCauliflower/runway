@@ -9,7 +9,7 @@ rust-version = "1.99"
 
 [workspace.dependencies]
 anyhow = "1"
-argon2 = "0.5"
+argon2 = { version = "0.5", features = ["std"] }
 aws-sdk-s3 = "1.162"
 axum = "0.8"
 base64 = "0.22"

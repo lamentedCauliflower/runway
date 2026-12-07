@@ -23,11 +23,11 @@ pub enum PasswordError {
     #[error("reading random bytes for a salt")]
     Random(#[source] getrandom::Error),
     /// The salt could not be encoded.
-    #[error("encoding a salt: {0}")]
-    Salt(argon2::password_hash::Error),
+    #[error("encoding a salt")]
+    Salt(#[source] argon2::password_hash::Error),
     /// The password could not be hashed.
-    #[error("hashing the password: {0}")]
-    Hash(argon2::password_hash::Error),
+    #[error("hashing the password")]
+    Hash(#[source] argon2::password_hash::Error),
 }
 
 /// Hash a password with argon2id and the crate's defaults, which fit 0008's
@@ -3612,5 +3612,22 @@ fn admin_rendition(
             })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as _;
+
+    #[test]
+    fn a_password_error_keeps_the_hashing_cause() {
+        let salt = PasswordError::Salt(argon2::password_hash::Error::Password);
+        assert_eq!(salt.to_string(), "encoding a salt");
+        assert!(salt.source().is_some(), "a salt error keeps its cause");
+
+        let hash = PasswordError::Hash(argon2::password_hash::Error::PhcStringField);
+        assert_eq!(hash.to_string(), "hashing the password");
+        assert!(hash.source().is_some(), "a hash error keeps its cause");
     }
 }
