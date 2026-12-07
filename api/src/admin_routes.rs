@@ -533,8 +533,8 @@ async fn source_control_form(
             )
             .await
         }
-        Err(SourceControlError::Database { source, .. }) => {
-            ApiError::internal(source.into()).into_response()
+        Err(err @ SourceControlError::Database { .. }) => {
+            ApiError::internal(err.into()).into_response()
         }
     }
 }
@@ -675,8 +675,8 @@ async fn source_control_json(
     match result {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(SourceControlError::NotFound(_)) => ApiError::not_found().into_response(),
-        Err(SourceControlError::Database { source, .. }) => {
-            ApiError::internal(source.into()).into_response()
+        Err(err @ SourceControlError::Database { .. }) => {
+            ApiError::internal(err.into()).into_response()
         }
     }
 }
