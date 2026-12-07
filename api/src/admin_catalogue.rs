@@ -383,7 +383,6 @@ fn hide_failure(error: HideRecordError) -> (StatusCode, &'static str, String) {
         HideRecordError::MergedInto { .. } => (StatusCode::CONFLICT, "hidden_not_merged", message),
         HideRecordError::InvalidReason => (StatusCode::BAD_REQUEST, "invalid_reason", message),
         other @ (HideRecordError::Database(_) | HideRecordError::Lookup(_)) => {
-            // Through anyhow so the log keeps the failed step and its cause.
             tracing::error!(
                 error = format!("{:#}", anyhow::Error::from(other)),
                 "changing a record's Hidden state failed"
@@ -799,8 +798,11 @@ pub async fn merge_designer_form(
     {
         Ok(()) => redirect_to(&format!("/designers/{survivor}")),
         Err(error) => {
-            if let DesignerMergeError::Database(ref err) = error {
-                tracing::error!(error = format!("{err:#}"), "merging Designers failed");
+            if let DesignerMergeError::Database(source) = &error {
+                tracing::error!(
+                    error = format!("{error}: {source}"),
+                    "merging Designers failed"
+                );
             }
             let status = match &error {
                 DesignerMergeError::NotFound(_) => StatusCode::NOT_FOUND,
@@ -989,9 +991,9 @@ pub async fn approve_merge_candidate_form(
     {
         Ok(()) => redirect_to(&format!("/designers/{}", form.survivor_id)),
         Err(error) => {
-            if let DesignerMergeError::Database(ref err) = error {
+            if let DesignerMergeError::Database(source) = &error {
                 tracing::error!(
-                    error = format!("{err:#}"),
+                    error = format!("{error}: {source}"),
                     "approving a Merge Candidate failed"
                 );
             }
@@ -1041,9 +1043,9 @@ pub async fn reject_merge_candidate_form(
     {
         Ok(()) => redirect_to("/merge-candidates"),
         Err(error) => {
-            if let RejectMergeCandidateError::Database(ref err) = error {
+            if let RejectMergeCandidateError::Database(source) = &error {
                 tracing::error!(
-                    error = format!("{err:#}"),
+                    error = format!("{error}: {source}"),
                     "rejecting a Merge Candidate failed"
                 );
             }
@@ -1325,8 +1327,11 @@ pub async fn merge_collection_form(
     {
         Ok(()) => redirect_to(&format!("/collections/{survivor}")),
         Err(error) => {
-            if let CollectionMergeError::Database(ref err) = error {
-                tracing::error!(error = format!("{err:#}"), "merging Collections failed");
+            if let CollectionMergeError::Database(source) = &error {
+                tracing::error!(
+                    error = format!("{error}: {source}"),
+                    "merging Collections failed"
+                );
             }
             let status = match &error {
                 CollectionMergeError::NotFound(_) => StatusCode::NOT_FOUND,
