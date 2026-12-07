@@ -24,7 +24,7 @@ use crate::workers::{
     Dashboard, HeartbeatQueue, HeartbeatQueues, SourceQueues, SourceView, WorkQueue, WorkerView,
 };
 
-#[derive(OpenApi)]
+#[derive(OpenApi, Debug)]
 #[openapi(
     info(
         title = "runway Admin API",

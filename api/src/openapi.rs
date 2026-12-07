@@ -11,7 +11,7 @@ use crate::routes::{
     ImageItem, ImageList, ImageRendition, ImageRenditions, SeasonItem, SeasonTerm,
 };
 
-#[derive(OpenApi)]
+#[derive(OpenApi, Debug)]
 #[openapi(
     info(
         title = "runway Catalogue API",

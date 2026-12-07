@@ -49,6 +49,7 @@ enum Parsed {
     Rendition(Vec<u8>),
 }
 
+#[derive(Debug)]
 enum Resolved {
     Record(RecordKind, i64),
     Rendition {

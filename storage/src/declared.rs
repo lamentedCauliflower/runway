@@ -22,6 +22,7 @@ pub struct DeclaredAdmin {
 }
 
 /// A Client the host's configuration declares, with the API keys it declares.
+#[derive(Debug)]
 pub struct DeclaredClient {
     pub name: String,
     pub keys: Vec<DeclaredApiKey>,
@@ -29,6 +30,7 @@ pub struct DeclaredClient {
 
 /// An API key the host's configuration declares: its prefix, which a refusal
 /// names, and the sha256 that identifies it. It holds no secret.
+#[derive(Debug)]
 pub struct DeclaredApiKey {
     pub prefix: String,
     pub hash: Vec<u8>,

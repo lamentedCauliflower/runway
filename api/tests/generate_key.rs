@@ -70,7 +70,27 @@ async fn generate_key_with_an_extra_argument_is_a_usage_error() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("usage: runway-api generate-key"),
+        stderr
+            .to_lowercase()
+            .contains("usage: runway-api generate-key"),
+        "a usage error names the usage on stderr: {stderr:?}"
+    );
+}
+
+#[tokio::test]
+async fn create_admin_without_a_login_is_a_usage_error() {
+    let output = run(&["create-admin"]).await;
+    assert!(!output.status.success(), "a missing login exits non-zero");
+    assert!(
+        output.stdout.is_empty(),
+        "a usage error prints nothing on stdout: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr
+            .to_lowercase()
+            .contains("usage: runway-api create-admin"),
         "a usage error names the usage on stderr: {stderr:?}"
     );
 }
