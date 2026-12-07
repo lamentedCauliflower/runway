@@ -51,8 +51,7 @@ impl ApiError {
         )
     }
 
-    pub fn internal(error: impl Into<anyhow::Error>) -> Self {
-        let error = error.into();
+    pub fn internal(error: anyhow::Error) -> Self {
         tracing::error!(error = format!("{error:#}"), "a request failed");
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
