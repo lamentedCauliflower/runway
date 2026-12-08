@@ -17,14 +17,18 @@ use crate::{AdminId, ApiKeyId, ClientId};
 /// credential holds.
 #[derive(Debug)]
 pub struct DeclaredAdmin {
+    /// The Admin's login name.
     pub login: String,
+    /// The password its credential file holds.
     pub password: SecretString,
 }
 
 /// A Client the host's configuration declares, with the API keys it declares.
 #[derive(Debug)]
 pub struct DeclaredClient {
+    /// The Client's name.
     pub name: String,
+    /// The keys the configuration declares for it.
     pub keys: Vec<DeclaredApiKey>,
 }
 
@@ -32,22 +36,34 @@ pub struct DeclaredClient {
 /// names, and the sha256 that identifies it. It holds no secret.
 #[derive(Debug)]
 pub struct DeclaredApiKey {
+    /// The key's first 8 characters, which a refusal names.
     pub prefix: String,
+    /// The key's sha256, which identifies it.
     pub hash: Vec<u8>,
 }
 
 /// What one reconciliation changed, for the log's summary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Changes {
+    /// Admins created from the declaration.
     pub admins_created: usize,
+    /// Existing Admins newly marked Declared.
     pub admins_declared: usize,
+    /// Declared Admins whose password hash was replaced.
     pub passwords_replaced: usize,
+    /// Admins that left the declaration.
     pub admins_undeclared: usize,
+    /// Clients created from the declaration.
     pub clients_created: usize,
+    /// Existing Clients newly marked Declared.
     pub clients_declared: usize,
+    /// Clients that left the declaration.
     pub clients_undeclared: usize,
+    /// API keys created from the declaration.
     pub keys_created: usize,
+    /// Existing API keys newly marked Declared.
     pub keys_declared: usize,
+    /// API keys that left the declaration and were revoked.
     pub keys_undeclared: usize,
 }
 
@@ -57,7 +73,9 @@ pub enum Error {
     /// The database could not be read or written.
     #[error("{operation}")]
     Database {
+        /// The step that failed, for the log line.
         operation: String,
+        /// What Postgres said.
         #[source]
         source: sqlx::Error,
     },
@@ -72,10 +90,16 @@ pub enum Error {
     Verifying(#[source] tokio::task::JoinError),
     /// The declared key belongs to another Client.
     #[error("the declared API key {prefix} belongs to another Client")]
-    KeyOfAnotherClient { prefix: String },
+    KeyOfAnotherClient {
+        /// The key's prefix.
+        prefix: String,
+    },
     /// The declared key is revoked, and is never declared again.
     #[error("the declared API key {prefix} is revoked and is never declared again")]
-    RevokedKey { prefix: String },
+    RevokedKey {
+        /// The key's prefix.
+        prefix: String,
+    },
 }
 
 impl Error {
@@ -88,6 +112,7 @@ impl Error {
 }
 
 /// An Admin row as reconciliation reads it.
+#[derive(Debug)]
 struct Existing {
     id: AdminId,
     password_hash: String,
@@ -102,6 +127,14 @@ impl Storage {
     /// Declared key that leaves is revoked by 0027; a Client that leaves stays
     /// registered. Records that are not Declared and not in the file are left
     /// alone. Nothing is committed unless every change succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when a read or write fails,
+    /// [`Error::Hashing`] or [`Error::HashingTask`] when a password cannot be
+    /// hashed, [`Error::Verifying`] when a stored hash cannot be verified,
+    /// [`Error::KeyOfAnotherClient`] when a declared key belongs elsewhere, and
+    /// [`Error::RevokedKey`] when a declared key is revoked already.
     pub async fn reconcile_declared(
         &self,
         admins: &[DeclaredAdmin],

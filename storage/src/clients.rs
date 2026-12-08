@@ -12,9 +12,13 @@ use crate::{AdminId, ApiKeyId, ClientId, Storage};
 /// One API key as the Console lists it: never its secret, only its prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiKey {
+    /// The key's id.
     pub id: ApiKeyId,
+    /// The Client the key belongs to.
     pub client_id: ClientId,
+    /// The key's first 8 characters, which identify it.
     pub prefix: String,
+    /// When the key was issued.
     pub created_at: DateTime<Utc>,
     /// When the key was revoked; `None` while it works.
     pub revoked_at: Option<DateTime<Utc>>,
@@ -23,7 +27,8 @@ pub struct ApiKey {
 }
 
 impl ApiKey {
-    pub fn revoked(&self) -> bool {
+    /// Whether the key is revoked, and so no longer works.
+    pub fn is_revoked(&self) -> bool {
         self.revoked_at.is_some()
     }
 }
@@ -31,11 +36,15 @@ impl ApiKey {
 /// A Client and its keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Client {
+    /// The Client's id.
     pub id: ClientId,
+    /// The Client's name, unique among Clients.
     pub name: String,
+    /// When the Client was registered.
     pub created_at: DateTime<Utc>,
     /// Whether the host's configuration declares the Client (ADR 0013).
     pub declared: bool,
+    /// The Client's keys, revoked ones included.
     pub keys: Vec<ApiKey>,
 }
 
@@ -43,7 +52,9 @@ pub struct Client {
 /// which is shown once and never stored.
 #[derive(Debug, Clone)]
 pub struct IssuedApiKey {
+    /// The key as the Console lists it.
     pub key: ApiKey,
+    /// The full key, shown once and never stored.
     pub secret: SecretString,
 }
 
@@ -114,6 +125,10 @@ pub enum RevokeApiKeyError {
 /// A fresh API key: 32 random bytes as 43 characters of URL-safe base64
 /// without padding. The Console's issuance and `runway-api generate-key` share
 /// it, so both stay one format.
+///
+/// # Errors
+///
+/// Returns [`Error::Random`] when random bytes cannot be read.
 pub fn generate_api_key() -> Result<String, Error> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(Error::Random)?;
@@ -123,6 +138,12 @@ pub fn generate_api_key() -> Result<String, Error> {
 impl Storage {
     /// Register a Client on behalf of the signed-in Admin, with the
     /// `client_registered` audit entry in the same transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegisterClientError::InvalidName`] or
+    /// [`RegisterClientError::TakenName`] when the name breaks the domain or
+    /// is in use, and [`RegisterClientError::Database`] when a write fails.
     pub async fn register_client(
         &self,
         actor_id: AdminId,
@@ -176,6 +197,13 @@ impl Storage {
     /// Issue a Client an API key on behalf of the signed-in Admin, with the
     /// `api_key_issued` audit entry in the same transaction. Only the key's
     /// sha256 and first 8 characters are stored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IssueApiKeyError::NotFound`] for an unknown Client,
+    /// [`IssueApiKeyError::Declared`] for a Declared Client,
+    /// [`IssueApiKeyError::Random`] when a fresh key cannot be read, and
+    /// [`IssueApiKeyError::Database`] when a read or write fails.
     pub async fn issue_api_key(
         &self,
         actor_id: AdminId,
@@ -250,6 +278,13 @@ impl Storage {
     /// Revoke an API key on behalf of the signed-in Admin, with the
     /// `api_key_revoked` audit entry in the same transaction. A revocation is
     /// final.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RevokeApiKeyError::NotFound`] for an unknown key,
+    /// [`RevokeApiKeyError::Declared`] for a Declared key,
+    /// [`RevokeApiKeyError::AlreadyRevoked`] when it is revoked already, and
+    /// [`RevokeApiKeyError::Database`] when a write fails.
     pub async fn revoke_api_key(
         &self,
         actor_id: AdminId,
@@ -320,6 +355,11 @@ impl Storage {
     }
 
     /// Every Client and its keys, by name, with revoked keys marked.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Clients`] when the Client rows cannot be read and
+    /// [`Error::ApiKeys`] when the key rows cannot be read.
     pub async fn clients(&self) -> Result<Vec<Client>, Error> {
         let clients = sqlx::query!(
             r#"

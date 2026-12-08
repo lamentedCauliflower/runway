@@ -34,6 +34,12 @@ pub enum PasswordError {
 
 /// Hash a password with argon2id and the crate's defaults, which fit 0008's
 /// `argon2id_phc` domain.
+///
+/// # Errors
+///
+/// Returns [`PasswordError::Random`] when a salt cannot be read,
+/// [`PasswordError::Salt`] when it cannot be encoded, and
+/// [`PasswordError::Hash`] when hashing fails.
 pub fn hash_password(password: &str) -> Result<String, PasswordError> {
     let mut salt = [0u8; 16];
     getrandom::fill(&mut salt).map_err(PasswordError::Random)?;
@@ -44,7 +50,7 @@ pub fn hash_password(password: &str) -> Result<String, PasswordError> {
         .map_err(PasswordError::Hash)
 }
 
-/// Without an existing Admin row, a login is verified against [`DUMMY_HASH`]
+/// Without an existing Admin row, a login is verified against `DUMMY_HASH`
 /// so the work matches a wrong password's.
 pub fn verify_password(password_hash: Option<&str>, password: &str) -> bool {
     let hash = password_hash.unwrap_or(DUMMY_HASH);
@@ -60,9 +66,13 @@ pub fn verify_password(password_hash: Option<&str>, password: &str) -> bool {
 /// and whether they are disabled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminCredentials {
+    /// The Admin's id.
     pub id: AdminId,
+    /// The Admin's login name.
     pub login: String,
+    /// The argon2id PHC string the password is verified against.
     pub password_hash: String,
+    /// Whether the Admin may sign in.
     pub enabled: bool,
 }
 
@@ -88,7 +98,9 @@ pub enum Error {
     /// The database could not be read or written.
     #[error("{operation}")]
     Database {
+        /// The step that failed, for the log line.
         operation: String,
+        /// What Postgres said.
         #[source]
         source: sqlx::Error,
     },
@@ -109,56 +121,87 @@ impl Error {
 /// One Worker Heartbeat row as the dashboard shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerHeartbeat {
+    /// The Worker instance's id.
     pub instance_id: String,
+    /// The Source it works on.
     pub source: String,
+    /// The phase it is in.
     pub state: String,
+    /// When the instance started.
     pub started_at: DateTime<Utc>,
+    /// When it last reported.
     pub last_seen_at: DateTime<Utc>,
+    /// How many units it runs at once.
     pub concurrency: i64,
+    /// Images with a full Rendition.
     pub images_stored: i64,
+    /// The bytes it has stored.
     pub stored_bytes: Bytes,
+    /// The Storage Budget it applies, when one is set.
     pub storage_budget: Option<Bytes>,
+    /// Its listing page queue counts.
     pub listing_pages: HeartbeatQueueCounts,
+    /// Its Image Collection Fetch queue counts.
     pub image_collection_fetches: HeartbeatQueueCounts,
+    /// Its Image download queue counts.
     pub image_downloads: HeartbeatQueueCounts,
 }
 
 /// The queued and failed units a Heartbeat reports for one queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeartbeatQueueCounts {
+    /// Units still queued.
     pub queued: i64,
+    /// Units that finally failed.
     pub failed: i64,
 }
 
 /// A queue's current units, counted from the work rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkQueueCounts {
+    /// Units still queued.
     pub queued: i64,
+    /// Units running now.
     pub running: i64,
+    /// Units that finally failed.
     pub failed: i64,
 }
 
 /// One Source's read-only state and the current work in its queues.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceWork {
+    /// The Source's name.
     pub source: String,
+    /// Whether an Admin has paused its crawl.
     pub paused: bool,
+    /// Its listing page queue counts.
     pub listing_pages: WorkQueueCounts,
+    /// Its Image Collection Fetch queue counts.
     pub image_collection_fetches: WorkQueueCounts,
+    /// Its Image download queue counts.
     pub image_downloads: WorkQueueCounts,
 }
 
 /// Everything the Workers dashboard shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkersDashboard {
+    /// The Storage Budget an Admin set, when one is set.
     pub storage_budget_override: Option<Bytes>,
+    /// The live Worker Heartbeats.
     pub workers: Vec<WorkerHeartbeat>,
+    /// Every Source's current work.
     pub sources: Vec<SourceWork>,
 }
 
 impl Storage {
     /// Create an Admin with an already hashed password. `admin_login_key` and
     /// `login_name_format` (0008) name the two refusals the CLI reports.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CreateAdminError::InvalidLogin`] or
+    /// [`CreateAdminError::TakenLogin`] when the login breaks the domain or is
+    /// in use, and [`CreateAdminError::Database`] when a write fails.
     pub async fn create_admin(
         &self,
         login: &str,
@@ -185,6 +228,10 @@ impl Storage {
 
     /// The Admin with this login, disabled or not, or `None` when no Admin has
     /// it. Sign-in verifies the password before it reads `enabled`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be read.
     pub async fn admin_credentials(&self, login: &str) -> Result<Option<AdminCredentials>, Error> {
         sqlx::query!(
             r#"
@@ -213,6 +260,10 @@ impl Storage {
     }
 
     /// The login of an Admin by id, for a session's request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be read.
     pub async fn admin_login(&self, admin_id: AdminId) -> Result<Option<String>, Error> {
         sqlx::query_scalar!(
             "SELECT login::text AS \"login!\" FROM admin WHERE id = $1",
@@ -225,6 +276,10 @@ impl Storage {
 
     /// Open a session, after deleting the expired ones. `false` means the
     /// Admin is disabled: `admin_session_admin_enabled` refused the insert.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when a read or write fails.
     pub async fn create_admin_session(
         &self,
         admin_id: AdminId,
@@ -258,6 +313,10 @@ impl Storage {
     /// The Admin a live session belongs to. This is the only authentication:
     /// `admin_session_admin()` (0008) ignores an expired session and a disabled
     /// Admin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be read.
     pub async fn admin_session_admin(&self, token_hash: &[u8]) -> Result<Option<AdminId>, Error> {
         sqlx::query_scalar!(
             r#"SELECT admin_session_admin($1::sha256_digest) AS "admin_id""#,
@@ -270,6 +329,10 @@ impl Storage {
     }
 
     /// Sign out: delete the session, if it is still there.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be deleted.
     pub async fn delete_admin_session(&self, token_hash: &[u8]) -> Result<(), Error> {
         sqlx::query!(
             "DELETE FROM admin_session WHERE token_hash = $1::sha256_digest",
@@ -284,6 +347,11 @@ impl Storage {
     /// Every Worker Heartbeat, every Source's current queues and the Storage
     /// Budget override. Heartbeats not reported for 24 hours are pruned first;
     /// their budgets go with them (`ON DELETE CASCADE`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read and
+    /// [`Error::Storage`] when the Storage Budget cannot be read.
     pub async fn workers_dashboard(&self) -> Result<WorkersDashboard, Error> {
         sqlx::query!(
             "DELETE FROM worker_heartbeat
@@ -426,10 +494,15 @@ impl Storage {
 /// whether the host's configuration declares them (ADR 0013).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminRow {
+    /// The Admin's id.
     pub id: AdminId,
+    /// The Admin's login name.
     pub login: String,
+    /// When the Admin was created.
     pub created_at: DateTime<Utc>,
+    /// Whether the Admin is disabled.
     pub disabled: bool,
+    /// Whether the host's configuration declares the Admin (ADR 0013).
     pub declared: bool,
 }
 
@@ -437,8 +510,11 @@ pub struct AdminRow {
 /// knows it by, when the record has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminActionTarget {
+    /// The kind of record the action names.
     pub kind: String,
+    /// The record's id.
     pub id: i64,
+    /// The record's label, when it has one.
     pub label: Option<String>,
 }
 
@@ -446,26 +522,37 @@ pub struct AdminActionTarget {
 /// record for its kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminAction {
+    /// The action's id.
     pub id: AdminActionId,
+    /// The Admin who performed it.
     pub admin_id: AdminId,
+    /// That Admin's login name.
     pub admin_login: String,
+    /// When it happened.
     pub acted_at: DateTime<Utc>,
+    /// What kind of action it was.
     pub kind: String,
+    /// The records it named.
     pub targets: Vec<AdminActionTarget>,
+    /// The action's parameters, as text.
     pub parameters: Vec<String>,
 }
 
 /// One page of the audit log, newest first, and where the next page starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminActionPage {
+    /// The page's actions.
     pub actions: Vec<AdminAction>,
+    /// Where the next page starts, when there is one.
     pub next: Option<AdminActionId>,
 }
 
 /// One Designer of a Merge Candidate, with what the Console shows for it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergeCandidateSide {
+    /// The Designer's id.
     pub id: DesignerId,
+    /// The Designer's name.
     pub name: String,
     /// The names the Designer's Sources give it.
     pub source_names: Vec<String>,
@@ -478,23 +565,31 @@ pub struct MergeCandidateSide {
 /// Two Designers whose names may be one house.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergeCandidate {
+    /// How similar the two names are.
     pub similarity: f32,
+    /// One Designer of the pair.
     pub designer: MergeCandidateSide,
+    /// The other Designer of the pair.
     pub other: MergeCandidateSide,
 }
 
 /// One page of Merge Candidates, highest similarity first.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergeCandidatePage {
+    /// The page's candidates.
     pub candidates: Vec<MergeCandidate>,
+    /// Where the next page starts, when there is one.
     pub next: Option<MergeCandidatePosition>,
 }
 
 /// Where the next page of Merge Candidates starts.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MergeCandidatePosition {
+    /// The similarity that ranked it.
     pub similarity: f32,
+    /// The first Designer's id.
     pub designer_id: DesignerId,
+    /// The second Designer's id.
     pub other_designer_id: DesignerId,
 }
 
@@ -516,10 +611,13 @@ pub enum RejectMergeCandidateError {
 /// and the tries it used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailedWorkUnit {
+    /// The work unit's id.
     pub id: i64,
     /// The listing's URL, the Image Collection's ref or the Image's ref.
     pub reference: String,
+    /// The tries it used.
     pub attempts: i32,
+    /// The error of its last try.
     pub last_error: String,
 }
 
@@ -527,7 +625,9 @@ pub struct FailedWorkUnit {
 /// starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailedWorkPage {
+    /// The page's units.
     pub units: Vec<FailedWorkUnit>,
+    /// Where the next page starts, when there is one.
     pub next: Option<i64>,
 }
 
@@ -540,7 +640,9 @@ pub enum RetryFailedWorkError {
     /// The database could not be read or written.
     #[error("{operation}")]
     Database {
+        /// The step that failed, for the log line.
         operation: String,
+        /// What Postgres said.
         #[source]
         source: sqlx::Error,
     },
@@ -585,7 +687,9 @@ pub enum SourceControlError {
     /// The database could not be read or written.
     #[error("{operation}")]
     Database {
+        /// The step that failed, for the log line.
         operation: String,
+        /// What Postgres said.
         #[source]
         source: sqlx::Error,
     },
@@ -618,7 +722,9 @@ pub enum DesignerMergeError {
         "merging Designer {merged} into Designer {survivor} would make its Merge chain reach itself"
     )]
     Cycle {
+        /// The Designer the chain would end at.
         survivor: DesignerId,
+        /// The Designer that would be folded in.
         merged: DesignerId,
     },
     /// Either Designer is Hidden, or under a Hidden record.
@@ -647,7 +753,9 @@ pub enum CollectionMergeError {
         "merging Collection {merged} into Collection {survivor} would make its Merge chain reach itself"
     )]
     Cycle {
+        /// The Collection the chain would end at.
         survivor: CollectionId,
+        /// The Collection that would be folded in.
         merged: CollectionId,
     },
     /// Either Collection is Hidden, or under a Hidden record.
@@ -713,6 +821,12 @@ fn create_admin_error(login: &str, error: sqlx::Error) -> CreateAdminError {
 impl Storage {
     /// Create an Admin on behalf of the signed-in Admin, with the
     /// `admin_created` audit entry naming both in the same transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CreateAdminError::InvalidLogin`] or
+    /// [`CreateAdminError::TakenLogin`] when the login breaks the domain or is
+    /// in use, and [`CreateAdminError::Database`] when a read or write fails.
     pub async fn create_admin_by(
         &self,
         actor_id: AdminId,
@@ -762,6 +876,13 @@ impl Storage {
     /// Disable an Admin on behalf of the signed-in Admin, with the
     /// `admin_disabled` audit entry naming both in the same transaction. 0008's
     /// trigger ends the disabled Admin's sessions in that transaction too.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DisableAdminError::SelfDisable`],
+    /// [`DisableAdminError::NotFound`], [`DisableAdminError::AlreadyDisabled`]
+    /// or [`DisableAdminError::Declared`] when the Admin cannot be disabled,
+    /// and [`DisableAdminError::Database`] when a write fails.
     pub async fn disable_admin(
         &self,
         actor_id: AdminId,
@@ -840,6 +961,11 @@ impl Storage {
     /// `source_paused` audit entry naming the Source in the same transaction.
     /// An already paused Source stays paused and nothing is logged, because
     /// the action changed nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceControlError::NotFound`] for an unknown Source and
+    /// [`SourceControlError::Database`] when a write fails.
     pub async fn pause_source(
         &self,
         actor_id: AdminId,
@@ -852,6 +978,11 @@ impl Storage {
     /// `source_resumed` audit entry naming the Source in the same transaction.
     /// A Source that was not paused stays as it is and nothing is logged,
     /// because there was nothing to resume.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceControlError::NotFound`] for an unknown Source and
+    /// [`SourceControlError::Database`] when a write fails.
     pub async fn resume_source(
         &self,
         actor_id: AdminId,
@@ -934,6 +1065,10 @@ impl Storage {
     /// Set the Storage Budget on behalf of the signed-in Admin, with the
     /// `storage_budget_set` audit entry recording the budget in bytes in the
     /// same transaction. The override replaces any earlier one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceControlError::Database`] when a read or write fails.
     pub async fn set_storage_budget(
         &self,
         actor_id: AdminId,
@@ -990,6 +1125,10 @@ impl Storage {
     /// Clear the Storage Budget override on behalf of the signed-in Admin,
     /// with the `storage_budget_cleared` audit entry in the same transaction.
     /// `RUNWAY_STORAGE_BUDGET` applies again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceControlError::Database`] when a read or write fails.
     pub async fn clear_storage_budget(&self, actor_id: AdminId) -> Result<(), SourceControlError> {
         let mut tx = self
             .pool
@@ -1023,6 +1162,15 @@ impl Storage {
     /// `survivor` and `merged` are both Designer ids; the loser's other
     /// Collections stay where they are. The Merge, every Collection Merge and
     /// their audit entries commit in one transaction, or not at all.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DesignerMergeError::NotFound`],
+    /// [`DesignerMergeError::SelfMerge`],
+    /// [`DesignerMergeError::AlreadyMerged`],
+    /// [`DesignerMergeError::Cycle`] or [`DesignerMergeError::Hidden`] when
+    /// the merge is refused, and [`DesignerMergeError::Database`] when a read
+    /// or write fails.
     pub async fn merge_designers(
         &self,
         actor_id: AdminId,
@@ -1035,6 +1183,15 @@ impl Storage {
 
     /// Approve a Merge Candidate: the same Merge as a manual one, with the
     /// `merge_candidate_approved` audit entry in place of `designers_merged`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DesignerMergeError::NotFound`],
+    /// [`DesignerMergeError::SelfMerge`],
+    /// [`DesignerMergeError::AlreadyMerged`],
+    /// [`DesignerMergeError::Cycle`] or [`DesignerMergeError::Hidden`] when
+    /// the merge is refused, and [`DesignerMergeError::Database`] when a read
+    /// or write fails.
     pub async fn approve_merge_candidate(
         &self,
         actor_id: AdminId,
@@ -1256,6 +1413,10 @@ impl Storage {
     /// One page of Merge Candidates: pairs of surviving, visible Designers
     /// whose normalised names are at least `threshold` similar, highest
     /// similarity first. Rejected pairs are left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn merge_candidates(
         &self,
         threshold: f32,
@@ -1439,6 +1600,12 @@ impl Storage {
     /// `merge_candidate_rejected` audit entry naming both Designers in the same
     /// transaction. The pair is stored once, lower id first, so rejecting it
     /// again in either order changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RejectMergeCandidateError::NotFound`] for an unknown Designer,
+    /// [`RejectMergeCandidateError::SameDesigner`] when both ids match, and
+    /// [`RejectMergeCandidateError::Database`] when a write fails.
     pub async fn reject_merge_candidate(
         &self,
         actor_id: AdminId,
@@ -1513,6 +1680,15 @@ impl Storage {
     /// pointer and writing the `collections_merged` audit entry in the same
     /// transaction. Both must be visible, share Season, Category and Gender,
     /// and have the same Designer once both Designer Merge chains are resolved.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CollectionMergeError::NotFound`],
+    /// [`CollectionMergeError::SelfMerge`],
+    /// [`CollectionMergeError::AlreadyMerged`],
+    /// [`CollectionMergeError::Cycle`], [`CollectionMergeError::Hidden`] or
+    /// [`CollectionMergeError::Mismatch`] when the merge is refused, and
+    /// [`CollectionMergeError::Database`] when a read or write fails.
     pub async fn merge_collections(
         &self,
         actor_id: AdminId,
@@ -1675,6 +1851,10 @@ impl Storage {
     }
 
     /// Every Admin, enabled or disabled, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn admins(&self) -> Result<Vec<AdminRow>, Error> {
         sqlx::query!(
             r#"
@@ -1709,6 +1889,10 @@ impl Storage {
 
     /// One page of the audit log, newest first: the actions before `before`,
     /// each with the targets and parameters its kind recorded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn admin_actions(
         &self,
         before: Option<AdminActionId>,
@@ -1868,6 +2052,10 @@ impl Storage {
 
 impl Storage {
     /// The id of the Source a name names, or `None` when there is none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be read.
     pub async fn source_id(&self, name: &str) -> Result<Option<SourceId>, Error> {
         Ok(
             sqlx::query_scalar!("SELECT id FROM source WHERE name = $1::text", name)
@@ -1880,6 +2068,10 @@ impl Storage {
 
     /// One page of a queue's failed units for a Source, newest first, ending
     /// before `before` when that is given.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn failed_work(
         &self,
         source_id: SourceId,
@@ -1980,6 +2172,10 @@ impl Storage {
     /// Retry every failed unit of one queue for a Source, recording the
     /// `failed_work_retried` action and its count in the same transaction.
     /// Returns how many units became pending.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RetryFailedWorkError::Database`] when a read or write fails.
     pub async fn retry_failed_work(
         &self,
         actor_id: AdminId,
@@ -2018,6 +2214,11 @@ impl Storage {
     /// Retry one failed unit, recording the `failed_work_retried` action that
     /// names it and its count in the same transaction. A unit already pending
     /// is not enqueued twice, so its count is 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RetryFailedWorkError::NotFound`] for an unknown unit and
+    /// [`RetryFailedWorkError::Database`] when a read or write fails.
     pub async fn retry_failed_work_unit(
         &self,
         actor_id: AdminId,
@@ -2243,8 +2444,11 @@ struct HideRow {
 /// Hidden row applies, in which case both strings are empty.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AdminHide {
+    /// Whether a Hidden row applies.
     pub hidden: bool,
+    /// The Admin who hid it, empty when not hidden.
     pub hidden_by: String,
+    /// The reason given, empty when not hidden or none was given.
     pub reason: String,
     /// The record itself has the Hidden row, not one above it.
     pub direct: bool,
@@ -2253,115 +2457,165 @@ pub struct AdminHide {
 /// A Designer as the Console lists it, with its Merge pointer and Hide state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminDesigner {
+    /// The Designer's id.
     pub id: DesignerId,
+    /// The Designer's name.
     pub name: String,
+    /// The Designer it was merged into, when merged.
     pub merged_into: Option<DesignerId>,
+    /// Its Hide state.
     pub hide: AdminHide,
 }
 
 /// One page of Designers in normalised name order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminDesignerPage {
+    /// The page's Designers.
     pub designers: Vec<AdminDesigner>,
+    /// Where the next page starts, when there is one.
     pub next: Option<DesignerPosition>,
 }
 
 /// One page of a typo-tolerant Designer search, closest first.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdminDesignerSearchPage {
+    /// The page's Designers, closest first.
     pub designers: Vec<AdminDesigner>,
+    /// Where the next page starts, when there is one.
     pub next: Option<DesignerSearchPosition>,
 }
 
 /// One Source Link's name for a Designer, and the Source that gave it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminSourceLink {
+    /// The Source that gave the name.
     pub source: String,
+    /// The Source's name for the Designer.
     pub name: String,
 }
 
 /// A Collection with its direct Designer, its Merge pointer and its Hide state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminCollection {
+    /// The Collection's id.
     pub id: CollectionId,
+    /// Its direct Designer.
     pub designer: Designer,
+    /// Its Season.
     pub season: Season,
+    /// Its category.
     pub category: Category,
+    /// Its gender.
     pub gender: Gender,
+    /// The City it was shown in, when one is recorded.
     pub city: Option<CatalogueCity>,
+    /// The Collection it was merged into, when merged.
     pub merged_into: Option<CollectionId>,
+    /// Its Hide state.
     pub hide: AdminHide,
 }
 
 /// One page of a Designer's Collections, newest Season first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminCollectionPage {
+    /// The page's Collections.
     pub collections: Vec<AdminCollection>,
+    /// Where the next page starts, when there is one.
     pub next: Option<CollectionPosition>,
 }
 
 /// An Image Collection with its Source's reference and its Hide state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminImageCollection {
+    /// The Image Collection's id.
     pub id: ImageCollectionId,
+    /// What kind of Image Collection it is.
     pub kind: ImageCollectionKind,
+    /// The Source's own reference for it.
     pub source_ref: String,
+    /// The Collection it belongs to.
     pub collection_id: CollectionId,
+    /// Its Hide state.
     pub hide: AdminHide,
 }
 
 /// One page of a Collection's Image Collections, by id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminImageCollectionPage {
+    /// The page's Image Collections.
     pub image_collections: Vec<AdminImageCollection>,
+    /// Where the next page starts, when there is one.
     pub next: Option<ImageCollectionId>,
 }
 
 /// One stored size of an Image, named by the hex of its sha256.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminRendition {
+    /// The sha256 of its bytes, as lowercase hex.
     pub sha256: String,
+    /// Its width in pixels.
     pub width: i32,
+    /// Its height in pixels.
     pub height: i32,
+    /// The size of its bytes.
     pub byte_size: Bytes,
+    /// Its MIME type.
     pub content_type: String,
 }
 
 /// An Image as the Console shows it, with whatever Renditions are stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminImage {
+    /// The Image's id.
     pub id: ImageId,
+    /// Its position on the page.
     pub position: i32,
+    /// Whether the Source still lists it.
     pub listed: bool,
+    /// When the Source last listed it.
     pub last_seen_at: chrono::DateTime<chrono::Utc>,
+    /// The Source's own reference for it.
     pub source_ref: String,
+    /// The Source's URL for it.
     pub source_url: String,
+    /// Its Hide state.
     pub hide: AdminHide,
+    /// Its thumbnail Rendition, when one is stored.
     pub thumbnail: Option<AdminRendition>,
+    /// Its full Rendition, when one is stored.
     pub full: Option<AdminRendition>,
 }
 
 /// One page of an Image Collection's Images, in position order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminImagePage {
+    /// The page's Images.
     pub images: Vec<AdminImage>,
+    /// Where the next page starts, when there is one.
     pub next: Option<ImagePosition>,
 }
 
 /// An Image with the Image Collection and Collection above it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminImageDetail {
+    /// The Image itself.
     pub image: AdminImage,
+    /// The Image Collection above it.
     pub image_collection: AdminImageCollection,
+    /// The Collection above that.
     pub collection: AdminCollection,
 }
 
 /// The kind of catalogue record an Admin hides or unhides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordKind {
+    /// A Designer.
     Designer,
+    /// A Collection.
     Collection,
+    /// An Image Collection.
     ImageCollection,
+    /// An Image.
     Image,
 }
 
@@ -2409,7 +2663,12 @@ pub enum HideRecordError {
         kind.label(),
         kind.label()
     )]
-    MergedInto { kind: RecordKind, id: i64 },
+    MergedInto {
+        /// The kind of the record that was merged.
+        kind: RecordKind,
+        /// The id it was merged into.
+        id: i64,
+    },
     /// A reason must be at most 2000 characters.
     #[error("the reason must be at most 2000 characters")]
     InvalidReason,
@@ -2423,6 +2682,10 @@ pub enum HideRecordError {
 
 impl Storage {
     /// The Hide that applies to a record, itself or through what is above it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn admin_hide(&self, kind: RecordKind, id: i64) -> Result<AdminHide, Error> {
         match kind {
             RecordKind::Designer => self.designer_hide(DesignerId::new(id)).await,
@@ -2438,6 +2701,14 @@ impl Storage {
     /// `record_hidden` audit entry naming it and the reason in the same
     /// transaction. A record already Hidden is unchanged, and its current
     /// state is answered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HideRecordError::NotFound`],
+    /// [`HideRecordError::MergedInto`] or [`HideRecordError::InvalidReason`]
+    /// when the record cannot be hidden, [`HideRecordError::Lookup`] when its
+    /// Hide state cannot be read, and [`HideRecordError::Database`] when a
+    /// write fails.
     pub async fn hide_record(
         &self,
         actor_id: AdminId,
@@ -2573,6 +2844,12 @@ impl Storage {
     /// Unhide a record on behalf of the signed-in Admin, deleting its Hidden
     /// row and the reason with it, and writing `record_unhidden` in the same
     /// transaction. A record with no Hidden row of its own is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HideRecordError::NotFound`] when the record does not exist,
+    /// [`HideRecordError::Lookup`] when its Hide state cannot be read, and
+    /// [`HideRecordError::Database`] when a write fails.
     pub async fn unhide_record(
         &self,
         actor_id: AdminId,
@@ -2919,6 +3196,10 @@ impl Storage {
 
     /// Up to `limit` Designers after `after`, Hidden and merged ones included,
     /// in normalised name order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn admin_designers(
         &self,
         after: Option<&DesignerPosition>,
@@ -2971,6 +3252,10 @@ impl Storage {
 
     /// Up to `limit` Designers nearest by trigram distance to `query`, Hidden
     /// and merged ones included, after `after`, closest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn admin_designers_search(
         &self,
         query: &str,
@@ -3038,6 +3323,10 @@ impl Storage {
     }
 
     /// One Designer, Hidden or merged, or `None` when the id names none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be read.
     pub async fn admin_designer(&self, id: DesignerId) -> Result<Option<AdminDesigner>, Error> {
         let row = sqlx::query!(
             r#"
@@ -3064,6 +3353,10 @@ impl Storage {
     }
 
     /// Every Source Link's name for a Designer, in Source order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn admin_designer_source_links(
         &self,
         id: DesignerId,
@@ -3095,6 +3388,10 @@ impl Storage {
     /// Up to `limit` Collections of a Designer, newest Season first, Hidden and
     /// merged ones included, and only its own: the Collections of Designers
     /// merged into it are not listed here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn admin_designer_collections(
         &self,
         designer: DesignerId,
@@ -3115,6 +3412,10 @@ impl Storage {
     /// filters mean what they mean in the Catalogue API's Collection list: a
     /// Designer filter resolves to its survivor and counts the Designers merged
     /// into it too.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn admin_collections(
         &self,
         filter: &CollectionFilter,
@@ -3251,6 +3552,10 @@ impl Storage {
     }
 
     /// One Collection, Hidden or merged, or `None` when the id names none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be read.
     pub async fn admin_collection(
         &self,
         id: CollectionId,
@@ -3304,6 +3609,10 @@ impl Storage {
 
     /// Up to `limit` Image Collections of a Collection, by id, Hidden ones
     /// included.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn admin_collection_image_collections(
         &self,
         collection: CollectionId,
@@ -3358,6 +3667,10 @@ impl Storage {
     }
 
     /// One Image Collection, Hidden or not, or `None` when the id names none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be read.
     pub async fn admin_image_collection(
         &self,
         id: ImageCollectionId,
@@ -3392,6 +3705,10 @@ impl Storage {
 
     /// Up to `limit` Images of an Image Collection, in position order, Hidden
     /// and unlisted ones included, after `after`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn admin_image_collection_images(
         &self,
         image_collection: ImageCollectionId,
@@ -3484,6 +3801,10 @@ impl Storage {
     }
 
     /// One Image with the records above it, or `None` when the id names none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be read.
     pub async fn admin_image(&self, id: ImageId) -> Result<Option<AdminImageDetail>, Error> {
         let row = sqlx::query!(
             r#"
@@ -3575,6 +3896,10 @@ impl Storage {
     /// Every Image with a Rendition of one stored object, in Image id order,
     /// Hidden and unlisted Images included. 0016's rendition_sha256_idx serves
     /// the lookup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn admin_images_by_rendition(&self, sha256: &[u8]) -> Result<Vec<AdminImage>, Error> {
         let ids: Vec<ImageId> = sqlx::query_scalar!(
             r#"
@@ -3604,6 +3929,10 @@ impl Storage {
 
     /// A stored object's Content-Type, Hidden or not, or `None` when no object
     /// has that sha256. The Console serves its bytes without 0017's check.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the row cannot be read.
     pub async fn admin_stored_object(&self, sha256: &[u8]) -> Result<Option<String>, Error> {
         sqlx::query_scalar!(
             r#"

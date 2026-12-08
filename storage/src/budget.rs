@@ -111,17 +111,24 @@ pub enum Error {
     /// The value is not a whole number with a known unit.
     #[error("{value:?} is not a whole number of bytes")]
     WholeNumber {
+        /// The value that was refused.
         value: String,
+        /// What the number parser said.
         #[source]
         source: std::num::ParseIntError,
     },
     /// The value times its unit is more than `i64::MAX` bytes.
     #[error("{value:?} is too large a Storage Budget")]
-    TooLarge { value: String },
+    TooLarge {
+        /// The value that was refused.
+        value: String,
+    },
     /// `RUNWAY_STORAGE_BUDGET` holds a value [`parse`] refuses.
     #[error("{VARIABLE} is not a byte size: {value}")]
     NotAByteSize {
+        /// The value that was refused.
         value: String,
+        /// Why [`parse`] refused it.
         #[source]
         source: Box<Error>,
     },
@@ -131,6 +138,11 @@ pub enum Error {
 }
 
 /// The budget from `RUNWAY_STORAGE_BUDGET`, in bytes; `None` when unset.
+///
+/// # Errors
+///
+/// Returns [`Error::NotAByteSize`] when the variable holds a value [`parse`]
+/// refuses, and [`Error::Environment`] when it is not UTF-8.
 pub fn from_env() -> Result<Option<Bytes>, Error> {
     from_value(std::env::var(VARIABLE))
 }
@@ -151,6 +163,11 @@ fn from_value(
 }
 
 /// A whole number, then an optional unit; no unit means bytes.
+///
+/// # Errors
+///
+/// Returns [`Error::WholeNumber`] when the number or unit is unreadable, and
+/// [`Error::TooLarge`] when the value is more than `i64::MAX` bytes.
 pub fn parse(value: &str) -> Result<Bytes, Error> {
     let (digits, unit) = UNITS
         .iter()

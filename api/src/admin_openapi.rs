@@ -15,7 +15,7 @@ use crate::admin_clients::{
 };
 use crate::admin_routes::{
     AdminList, AdminSummary, AuditEntry, AuditPage, AuditTarget, BudgetValue, CreateAdminRequest,
-    SessionInfo, SessionToken, SetStorageBudgetRequest, SignInRequest,
+    SessionToken, SetStorageBudgetRequest, SignInRequest, SignedInAdmin,
 };
 use crate::error::{ErrorBody, ErrorDetail};
 use crate::failed_work::{FailedWorkItem, FailedWorkList, RetryResult};
@@ -75,7 +75,7 @@ use crate::workers::{
     components(schemas(
         SignInRequest,
         SessionToken,
-        SessionInfo,
+        SignedInAdmin,
         CreateAdminRequest,
         SetStorageBudgetRequest,
         BudgetValue,

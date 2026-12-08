@@ -130,6 +130,7 @@ in
     export CARGO_BUILD_WARNINGS=deny
     cargo fmt --check
     cargo clippy --workspace --all-targets
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
     cargo test --workspace
     nix run .#schema-test
     nix fmt -- --ci
