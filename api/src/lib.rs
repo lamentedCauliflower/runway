@@ -45,6 +45,7 @@ const POLL: Duration = Duration::from_secs(1);
 )]
 pub struct Cli {
     #[command(subcommand)]
+    /// The subcommand it names, or none to run the server.
     pub command: Option<Command>,
 }
 
@@ -54,7 +55,10 @@ pub enum Command {
     /// Print one fresh API key in the Console's format.
     GenerateKey,
     /// Create an Admin from its login and the password on stdin.
-    CreateAdmin { login: String },
+    CreateAdmin {
+        /// The Admin's login.
+        login: String,
+    },
 }
 
 /// Runs what the command line asked for: the server, or the subcommand it
