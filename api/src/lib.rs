@@ -46,12 +46,12 @@ const POLL: Duration = Duration::from_secs(1);
 pub struct Cli {
     #[command(subcommand)]
     /// The subcommand it names, or none to run the server.
-    pub command: Option<Command>,
+    command: Option<Command>,
 }
 
 /// What the command line asks `runway-api` to do.
 #[derive(Debug, Subcommand)]
-pub enum Command {
+enum Command {
     /// Print one fresh API key in the Console's format.
     GenerateKey,
     /// Create an Admin from its login and the password on stdin.
