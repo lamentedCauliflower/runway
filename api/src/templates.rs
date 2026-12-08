@@ -3,7 +3,7 @@
 use askama::Template;
 
 use crate::workers::Dashboard;
-use runway_storage::AdminId;
+use runway_storage::{AdminId, CityId, WorkUnitId};
 
 /// The signed-in home page.
 #[derive(Template, Debug)]
@@ -75,7 +75,7 @@ pub struct SignInTemplate<'a> {
 /// One failed unit of a work queue.
 #[derive(Debug)]
 pub struct FailedWorkView {
-    pub id: i64,
+    pub id: WorkUnitId,
     pub reference: String,
     pub attempts: i32,
     pub last_error: String,
@@ -135,7 +135,7 @@ pub struct CollectionFilterView {
 /// One City in the Collections page's City picker.
 #[derive(Debug)]
 pub struct CityOption {
-    pub id: i32,
+    pub id: CityId,
     pub label: String,
     pub selected: bool,
 }
