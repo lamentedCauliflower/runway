@@ -9,8 +9,9 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use std::collections::HashMap;
 
 use crate::{
-    AdminActionId, AdminId, Bytes, CollectionId, DesignerId, ImageCollectionId, ImageId, SourceId,
-    Storage, WorkQueue,
+    AdminActionId, AdminId, Bytes, CollectionId, DesignerId, ImageCollectionFetchId,
+    ImageCollectionId, ImageDownloadId, ImageId, ListingPageId, SourceId, Storage, WorkQueue,
+    WorkUnitId,
 };
 
 /// A PHC string a login that does not exist is verified against, so an unknown
@@ -611,8 +612,8 @@ pub enum RejectMergeCandidateError {
 /// and the tries it used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailedWorkUnit {
-    /// The work unit's id.
-    pub id: i64,
+    /// The work unit's id, with the queue it belongs to.
+    pub id: WorkUnitId,
     /// The listing's URL, the Image Collection's ref or the Image's ref.
     pub reference: String,
     /// The tries it used.
@@ -628,7 +629,7 @@ pub struct FailedWorkPage {
     /// The page's units.
     pub units: Vec<FailedWorkUnit>,
     /// Where the next page starts, when there is one.
-    pub next: Option<i64>,
+    pub next: Option<WorkUnitId>,
 }
 
 /// Why an Admin could not retry a failed unit.
@@ -2076,10 +2077,10 @@ impl Storage {
         &self,
         source_id: SourceId,
         queue: WorkQueue,
-        before: Option<i64>,
+        before: Option<WorkUnitId>,
         limit: i64,
     ) -> Result<FailedWorkPage, Error> {
-        let before = before.unwrap_or(i64::MAX);
+        let before = before.map(WorkUnitId::get).unwrap_or(i64::MAX);
         let mut units: Vec<FailedWorkUnit> = match queue {
             WorkQueue::ListingPage => sqlx::query!(
                 r#"
@@ -2101,7 +2102,7 @@ impl Storage {
             .map_err(Error::database("reading the failed listing pages"))?
             .into_iter()
             .map(|row| FailedWorkUnit {
-                id: row.id,
+                id: WorkUnitId::ListingPage(ListingPageId::new(row.id)),
                 reference: row.reference,
                 attempts: row.attempts,
                 last_error: row.last_error,
@@ -2127,7 +2128,7 @@ impl Storage {
             .map_err(Error::database("reading the failed Fetches"))?
             .into_iter()
             .map(|row| FailedWorkUnit {
-                id: row.id,
+                id: WorkUnitId::ImageCollectionFetch(ImageCollectionFetchId::new(row.id)),
                 reference: row.reference,
                 attempts: row.attempts,
                 last_error: row.last_error,
@@ -2153,7 +2154,7 @@ impl Storage {
             .map_err(Error::database("reading the failed Image downloads"))?
             .into_iter()
             .map(|row| FailedWorkUnit {
-                id: row.id,
+                id: WorkUnitId::ImageDownload(ImageDownloadId::new(row.id)),
                 reference: row.reference,
                 attempts: row.attempts,
                 last_error: row.last_error,
@@ -2223,23 +2224,22 @@ impl Storage {
         &self,
         actor_id: AdminId,
         source_id: SourceId,
-        queue: WorkQueue,
-        work_id: i64,
+        unit: WorkUnitId,
     ) -> Result<usize, RetryFailedWorkError> {
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(RetryFailedWorkError::database("starting a retry"))?;
-        let enqueued = match queue {
-            WorkQueue::ListingPage => {
+        let enqueued = match unit {
+            WorkUnitId::ListingPage(id) => {
                 let failed = sqlx::query!(
                     r#"
                     SELECT url, order_key FROM listing_page_work
                      WHERE id = $1 AND source_id = $2::smallint
                        AND state = 'failed'
                     "#,
-                    work_id,
+                    id.get(),
                     source_id.get()
                 )
                 .fetch_optional(&mut *tx)
@@ -2268,7 +2268,7 @@ impl Storage {
                 ))?;
                 enqueued.is_some() as usize
             }
-            WorkQueue::ImageCollectionFetch => {
+            WorkUnitId::ImageCollectionFetch(id) => {
                 let failed = sqlx::query!(
                     r#"
                     SELECT image_collection_ref, order_key
@@ -2276,7 +2276,7 @@ impl Storage {
                      WHERE id = $1 AND source_id = $2::smallint
                        AND state = 'failed'
                     "#,
-                    work_id,
+                    id.get(),
                     source_id.get()
                 )
                 .fetch_optional(&mut *tx)
@@ -2302,14 +2302,14 @@ impl Storage {
                 .map_err(RetryFailedWorkError::database("enqueuing the Fetch again"))?;
                 enqueued.is_some() as usize
             }
-            WorkQueue::ImageDownload => {
+            WorkUnitId::ImageDownload(id) => {
                 let failed = sqlx::query!(
                     r#"
                     SELECT image_ref, order_key FROM image_download_work
                      WHERE id = $1 AND source_id = $2::smallint
                        AND state = 'failed'
                     "#,
-                    work_id,
+                    id.get(),
                     source_id.get()
                 )
                 .fetch_optional(&mut *tx)
@@ -2339,8 +2339,15 @@ impl Storage {
                 enqueued.is_some() as usize
             }
         };
-        record_failed_work_retried(&mut tx, actor_id, source_id, queue, enqueued, Some(work_id))
-            .await?;
+        record_failed_work_retried(
+            &mut tx,
+            actor_id,
+            source_id,
+            unit.queue(),
+            enqueued,
+            Some(unit),
+        )
+        .await?;
         tx.commit()
             .await
             .map_err(RetryFailedWorkError::database("committing a retry"))?;
@@ -2356,7 +2363,7 @@ async fn record_failed_work_retried(
     source_id: SourceId,
     queue: WorkQueue,
     enqueued: usize,
-    work_id: Option<i64>,
+    unit: Option<WorkUnitId>,
 ) -> Result<(), RetryFailedWorkError> {
     let action: i64 = sqlx::query_scalar!(
         "INSERT INTO admin_action (admin_id, kind)
@@ -2389,26 +2396,26 @@ async fn record_failed_work_retried(
     .map_err(RetryFailedWorkError::database(
         "recording the retry's count",
     ))?;
-    if let Some(work_id) = work_id {
-        match queue {
-            WorkQueue::ListingPage => sqlx::query!(
+    if let Some(unit) = unit {
+        match unit {
+            WorkUnitId::ListingPage(id) => sqlx::query!(
                 "INSERT INTO admin_action_listing_page_work (action_id, work_id)
                  VALUES ($1, $2)",
                 action,
-                work_id
+                id.get()
             ),
-            WorkQueue::ImageCollectionFetch => sqlx::query!(
+            WorkUnitId::ImageCollectionFetch(id) => sqlx::query!(
                 "INSERT INTO admin_action_image_collection_fetch_work
                      (action_id, work_id)
                  VALUES ($1, $2)",
                 action,
-                work_id
+                id.get()
             ),
-            WorkQueue::ImageDownload => sqlx::query!(
+            WorkUnitId::ImageDownload(id) => sqlx::query!(
                 "INSERT INTO admin_action_image_download_work (action_id, work_id)
                  VALUES ($1, $2)",
                 action,
-                work_id
+                id.get()
             ),
         }
         .execute(&mut *conn)
@@ -2429,7 +2436,7 @@ use crate::catalogue::{
     CatalogueCity, CollectionFilter, CollectionPosition, DesignerPosition, DesignerSearchPosition,
     ImagePosition,
 };
-use crate::{Category, Designer, Gender, ImageCollectionKind, Season, SeasonTerm};
+use crate::{Category, CityId, Designer, Gender, ImageCollectionKind, Season, SeasonTerm};
 
 /// One Hide row as the helpers below read it.
 #[derive(Debug, sqlx::FromRow)]
@@ -3503,7 +3510,7 @@ impl Storage {
             filter.season_term.map(SeasonTerm::as_str),
             filter.category.map(Category::as_str),
             filter.gender.map(Gender::as_str),
-            filter.city,
+            filter.city.map(CityId::get),
             after.map(|position| position.season_year),
             after.map(|position| position.season_term.as_str()),
             after.map(|position| position.id.get()),
@@ -3966,7 +3973,11 @@ fn admin_city(
     country: Option<String>,
 ) -> Option<CatalogueCity> {
     match (id, name, country) {
-        (Some(id), Some(name), Some(country)) => Some(CatalogueCity { id, name, country }),
+        (Some(id), Some(name), Some(country)) => Some(CatalogueCity {
+            id: CityId::new(id),
+            name,
+            country,
+        }),
         _ => None,
     }
 }

@@ -10,7 +10,7 @@ use runway_storage::catalogue::{
     CatalogueCity, CatalogueCollection, CatalogueCollectionDetail, CatalogueImage,
     CatalogueRendition, CollectionFilter, CollectionImageCollection, ImageFeedFilter,
 };
-use runway_storage::{CollectionId, DesignerId, ImageCollectionId, ImageId};
+use runway_storage::{CityId, CollectionId, DesignerId, ImageCollectionId, ImageId};
 use std::collections::HashMap;
 use utoipa::ToSchema;
 
@@ -815,7 +815,8 @@ pub struct SeasonItem {
 /// A City a Collection was shown in.
 #[derive(Debug, serde::Serialize, ToSchema)]
 pub struct CityItem {
-    pub id: i32,
+    #[schema(value_type = i32)]
+    pub id: CityId,
     pub name: String,
     pub country: String,
 }

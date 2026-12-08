@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Transaction};
+use std::fmt;
 use std::num::NonZeroU32;
 use std::time::Duration;
 use uuid::Uuid;
@@ -32,8 +33,8 @@ mod migrate;
 
 pub use budget::Bytes;
 pub use ids::{
-    AdminActionId, AdminId, ApiKeyId, ClientId, CollectionId, DesignerId, ImageCollectionId,
-    ImageId, SourceId,
+    AdminActionId, AdminId, ApiKeyId, CityId, ClientId, CollectionId, DesignerId,
+    ImageCollectionFetchId, ImageCollectionId, ImageDownloadId, ImageId, ListingPageId, SourceId,
 };
 
 /// The settings this slice needs.
@@ -394,7 +395,7 @@ struct RenditionRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageDownloadWork {
     /// The work unit's id.
-    pub id: i64,
+    pub id: ImageDownloadId,
     /// The Image's id.
     pub image_id: ImageId,
     /// The Source's own reference for the Image.
@@ -552,11 +553,62 @@ impl WorkQueue {
     }
 }
 
+/// One work unit, named by the queue it belongs to and its id in that queue,
+/// so an id of one queue cannot name a unit of another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(untagged)]
+pub enum WorkUnitId {
+    /// A listing page.
+    ListingPage(ListingPageId),
+    /// An Image Collection Fetch.
+    ImageCollectionFetch(ImageCollectionFetchId),
+    /// An Image download.
+    ImageDownload(ImageDownloadId),
+}
+
+impl WorkUnitId {
+    /// The unit of `queue` with this id, where a cursor, path or row parsed an
+    /// integer into a work unit.
+    pub const fn new(queue: WorkQueue, id: i64) -> Self {
+        match queue {
+            WorkQueue::ListingPage => Self::ListingPage(ListingPageId::new(id)),
+            WorkQueue::ImageCollectionFetch => {
+                Self::ImageCollectionFetch(ImageCollectionFetchId::new(id))
+            }
+            WorkQueue::ImageDownload => Self::ImageDownload(ImageDownloadId::new(id)),
+        }
+    }
+
+    /// The queue the unit belongs to.
+    pub const fn queue(self) -> WorkQueue {
+        match self {
+            Self::ListingPage(_) => WorkQueue::ListingPage,
+            Self::ImageCollectionFetch(_) => WorkQueue::ImageCollectionFetch,
+            Self::ImageDownload(_) => WorkQueue::ImageDownload,
+        }
+    }
+
+    /// The integer Postgres and JSON use for this unit's id.
+    pub const fn get(self) -> i64 {
+        match self {
+            Self::ListingPage(id) => id.get(),
+            Self::ImageCollectionFetch(id) => id.get(),
+            Self::ImageDownload(id) => id.get(),
+        }
+    }
+}
+
+impl fmt::Display for WorkUnitId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
 /// One listing page claimed under a lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListingPageWork {
     /// The work unit's id.
-    pub id: i64,
+    pub id: ListingPageId,
     /// The page's URL.
     pub url: String,
     /// Tries so far, this one included.
@@ -567,7 +619,7 @@ pub struct ListingPageWork {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageCollectionFetchWork {
     /// The work unit's id.
-    pub id: i64,
+    pub id: ImageCollectionFetchId,
     /// The Source's own reference for the Image Collection.
     pub source_ref: String,
     /// The Image Collection's URL.
@@ -982,8 +1034,7 @@ impl Storage {
             .begin()
             .await
             .map_err(Error::database("starting a claim transaction"))?;
-        let claimed = sqlx::query_as!(
-            ListingPageWork,
+        let claimed = sqlx::query!(
             r#"
             WITH claimed AS (
                 SELECT id
@@ -1014,7 +1065,11 @@ impl Storage {
         tx.commit()
             .await
             .map_err(Error::database("committing a claim"))?;
-        Ok(claimed)
+        Ok(claimed.map(|claimed| ListingPageWork {
+            id: ListingPageId::new(claimed.id),
+            url: claimed.url,
+            attempts: claimed.attempts,
+        }))
     }
 
     /// Mark a listing page done.
@@ -1022,12 +1077,12 @@ impl Storage {
     /// # Errors
     ///
     /// Returns [`Error::Database`] when the row cannot be written.
-    pub async fn complete_listing_page(&self, id: i64) -> Result<()> {
+    pub async fn complete_listing_page(&self, id: ListingPageId) -> Result<()> {
         sqlx::query!(
             "UPDATE listing_page_work
                 SET state = 'done', claimed_at = NULL, lease_expires_at = NULL
               WHERE id = $1",
-            id
+            id.get()
         )
         .execute(&self.pool)
         .await
@@ -1047,7 +1102,7 @@ impl Storage {
     /// Returns [`Error::Database`] when the row cannot be written.
     pub async fn fail_listing_page(
         &self,
-        id: i64,
+        id: ListingPageId,
         error: &str,
         max_attempts: NonZeroU32,
         backoff: Duration,
@@ -1062,7 +1117,7 @@ impl Storage {
                     claimed_at = NULL, lease_expires_at = NULL
               WHERE id = $1
             RETURNING state = 'failed' AS \"failed!\"",
-            id,
+            id.get(),
             error,
             i64::from(max_attempts.get()),
             backoff.as_secs_f64()
@@ -1082,13 +1137,13 @@ impl Storage {
     /// # Errors
     ///
     /// Returns [`Error::Database`] when the row cannot be written.
-    pub async fn release_listing_page(&self, id: i64) -> Result<()> {
+    pub async fn release_listing_page(&self, id: ListingPageId) -> Result<()> {
         sqlx::query!(
             "UPDATE listing_page_work
                 SET state = 'queued', claimed_at = NULL, lease_expires_at = NULL,
                     attempts = GREATEST(attempts - 1, 0)::attempt_count
               WHERE id = $1 AND state = 'running'",
-            id
+            id.get()
         )
         .execute(&self.pool)
         .await
@@ -1275,7 +1330,7 @@ impl Storage {
             return Ok(None);
         };
         let mut work = ImageCollectionFetchWork {
-            id: claimed.id,
+            id: ImageCollectionFetchId::new(claimed.id),
             source_ref: claimed.source_ref,
             source_url: String::new(),
             attempts: claimed.attempts,
@@ -1303,12 +1358,12 @@ impl Storage {
     /// # Errors
     ///
     /// Returns [`Error::Database`] when the row cannot be written.
-    pub async fn complete_image_collection_fetch(&self, id: i64) -> Result<()> {
+    pub async fn complete_image_collection_fetch(&self, id: ImageCollectionFetchId) -> Result<()> {
         sqlx::query!(
             "UPDATE image_collection_fetch_work
                 SET state = 'done', claimed_at = NULL, lease_expires_at = NULL
               WHERE id = $1",
-            id
+            id.get()
         )
         .execute(&self.pool)
         .await
@@ -1328,7 +1383,7 @@ impl Storage {
     /// Returns [`Error::Database`] when the row cannot be written.
     pub async fn fail_image_collection_fetch(
         &self,
-        id: i64,
+        id: ImageCollectionFetchId,
         error: &str,
         max_attempts: NonZeroU32,
         backoff: Duration,
@@ -1343,7 +1398,7 @@ impl Storage {
                     claimed_at = NULL, lease_expires_at = NULL
               WHERE id = $1
             RETURNING state = 'failed' AS \"failed!\"",
-            id,
+            id.get(),
             error,
             i64::from(max_attempts.get()),
             backoff.as_secs_f64()
@@ -1363,13 +1418,13 @@ impl Storage {
     /// # Errors
     ///
     /// Returns [`Error::Database`] when the row cannot be written.
-    pub async fn release_image_collection_fetch(&self, id: i64) -> Result<()> {
+    pub async fn release_image_collection_fetch(&self, id: ImageCollectionFetchId) -> Result<()> {
         sqlx::query!(
             "UPDATE image_collection_fetch_work
                 SET state = 'queued', claimed_at = NULL, lease_expires_at = NULL,
                     attempts = GREATEST(attempts - 1, 0)::attempt_count
               WHERE id = $1 AND state = 'running'",
-            id
+            id.get()
         )
         .execute(&self.pool)
         .await
@@ -1633,7 +1688,7 @@ impl Storage {
             .await
             .map_err(Error::database("committing a download claim"))?;
         Ok(Some(ImageDownloadWork {
-            id: claimed.id,
+            id: ImageDownloadId::new(claimed.id),
             image_id: ImageId::new(image.id),
             source_ref: claimed.source_ref,
             source_url: image.url,
@@ -1647,12 +1702,12 @@ impl Storage {
     /// # Errors
     ///
     /// Returns [`Error::Database`] when the row cannot be written.
-    pub async fn complete_image_download(&self, id: i64) -> Result<()> {
+    pub async fn complete_image_download(&self, id: ImageDownloadId) -> Result<()> {
         sqlx::query!(
             "UPDATE image_download_work
                 SET state = 'done', claimed_at = NULL, lease_expires_at = NULL
               WHERE id = $1",
-            id
+            id.get()
         )
         .execute(&self.pool)
         .await
@@ -1672,7 +1727,7 @@ impl Storage {
     /// Returns [`Error::Database`] when the row cannot be written.
     pub async fn fail_image_download(
         &self,
-        id: i64,
+        id: ImageDownloadId,
         error: &str,
         max_attempts: NonZeroU32,
         backoff: Duration,
@@ -1687,7 +1742,7 @@ impl Storage {
                     claimed_at = NULL, lease_expires_at = NULL
               WHERE id = $1
             RETURNING state = 'failed' AS \"failed!\"",
-            id,
+            id.get(),
             error,
             i64::from(max_attempts.get()),
             backoff.as_secs_f64()
@@ -1707,13 +1762,13 @@ impl Storage {
     /// # Errors
     ///
     /// Returns [`Error::Database`] when the row cannot be written.
-    pub async fn release_image_download(&self, id: i64) -> Result<()> {
+    pub async fn release_image_download(&self, id: ImageDownloadId) -> Result<()> {
         sqlx::query!(
             "UPDATE image_download_work
                 SET state = 'queued', claimed_at = NULL, lease_expires_at = NULL,
                     attempts = GREATEST(attempts - 1, 0)::attempt_count
               WHERE id = $1 AND state = 'running'",
-            id
+            id.get()
         )
         .execute(&self.pool)
         .await
@@ -2682,6 +2737,14 @@ mod tests {
             error.to_string(),
             "cannot store an empty Thumbnail Rendition"
         );
+    }
+
+    #[test]
+    fn a_work_unit_id_carries_its_queue_and_its_id() {
+        let unit = WorkUnitId::new(WorkQueue::ImageDownload, 42);
+        assert_eq!(unit.queue(), WorkQueue::ImageDownload);
+        assert_eq!(unit.get(), 42);
+        assert_eq!(unit.to_string(), "42");
     }
 
     #[test]

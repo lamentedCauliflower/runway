@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 
 use crate::{
-    Bytes, Category, ClientId, CollectionId, Designer, DesignerId, Gender, ImageCollectionId,
-    ImageCollectionKind, ImageId, Season, SeasonTerm, Storage,
+    Bytes, Category, CityId, ClientId, CollectionId, Designer, DesignerId, Gender,
+    ImageCollectionId, ImageCollectionKind, ImageId, Season, SeasonTerm, Storage,
 };
 
 /// Why reading the Catalogue failed.
@@ -39,7 +39,7 @@ impl Error {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogueCity {
     /// The City's id, which the Collection filter takes.
-    pub id: i32,
+    pub id: CityId,
     /// The city's name.
     pub name: String,
     /// The country's name.
@@ -149,7 +149,7 @@ pub struct CollectionFilter {
     /// Keep only this gender's Collections.
     pub gender: Option<Gender>,
     /// Keep only Collections shown in this City.
-    pub city: Option<i32>,
+    pub city: Option<CityId>,
 }
 
 /// The filters `GET /v1/images` accepts: the Collection filters and an Image
@@ -654,7 +654,7 @@ impl Storage {
             filter.season_term.map(SeasonTerm::as_str),
             filter.category.map(Category::as_str),
             filter.gender.map(Gender::as_str),
-            filter.city,
+            filter.city.map(CityId::get),
             after.map(|position| position.season_year),
             after.map(|position| position.season_term.as_str()),
             after.map(|position| position.id.get()),
@@ -718,7 +718,7 @@ impl Storage {
         Ok(rows
             .into_iter()
             .map(|row| CatalogueCity {
-                id: row.id,
+                id: CityId::new(row.id),
                 name: row.name,
                 country: row.country,
             })
@@ -1036,7 +1036,7 @@ impl Storage {
             collection.season_term.map(SeasonTerm::as_str),
             collection.category.map(Category::as_str),
             collection.gender.map(Gender::as_str),
-            collection.city,
+            collection.city.map(CityId::get),
             filter.kind.map(ImageCollectionKind::as_str),
             after.map(|position| position.season_year),
             after.map(|position| position.season_term.as_str()),
@@ -1263,7 +1263,7 @@ impl Storage {
             collection.season_term.map(SeasonTerm::as_str),
             collection.category.map(Category::as_str),
             collection.gender.map(Gender::as_str),
-            collection.city,
+            collection.city.map(CityId::get),
             filter.kind.map(ImageCollectionKind::as_str),
             after.map(|(key, _)| key),
             after.map(|(_, id)| id),
@@ -1492,7 +1492,11 @@ fn image_from_row(row: ImageRow) -> CatalogueImage {
 /// A City row's three columns as one value, or `None` when there is no city.
 fn city(id: Option<i32>, name: Option<String>, country: Option<String>) -> Option<CatalogueCity> {
     match (id, name, country) {
-        (Some(id), Some(name), Some(country)) => Some(CatalogueCity { id, name, country }),
+        (Some(id), Some(name), Some(country)) => Some(CatalogueCity {
+            id: CityId::new(id),
+            name,
+            country,
+        }),
         _ => None,
     }
 }

@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use runway_storage::admin::{FailedWorkPage, FailedWorkUnit, RetryFailedWorkError};
-use runway_storage::{SourceId, WorkQueue};
+use runway_storage::{SourceId, WorkQueue, WorkUnitId};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -21,7 +21,8 @@ use crate::templates::{FailedWorkTemplate, FailedWorkView};
 /// One failed unit in the JSON admin API.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct FailedWorkItem {
-    pub id: i64,
+    #[schema(value_type = i64)]
+    pub id: WorkUnitId,
     /// The listing's URL, the Image Collection's ref or the Image's ref.
     pub reference: String,
     pub attempts: i32,
@@ -88,13 +89,18 @@ async fn read_page(
 ) -> Result<(Vec<FailedWorkItem>, Option<String>), ApiError> {
     let source_id = source_id(state, source).await?;
     let page_size = crate::routes::page_size(query.page_size.as_deref())?;
-    let before = query.cursor.as_deref().map(cursor::decode_id).transpose()?;
+    let before = query
+        .cursor
+        .as_deref()
+        .map(cursor::decode_id)
+        .transpose()?
+        .map(|id| WorkUnitId::new(queue, id));
     let page: FailedWorkPage = state
         .storage
         .failed_work(source_id, queue, before, page_size)
         .await
         .map_err(|err| ApiError::internal(err.into()))?;
-    let next_cursor = page.next.map(cursor::encode_id);
+    let next_cursor = page.next.map(|next| cursor::encode_id(next.get()));
     Ok((page.units.into_iter().map(item).collect(), next_cursor))
 }
 
@@ -268,7 +274,7 @@ pub async fn retry_one_json(
     let id = id.parse().map_err(|_| ApiError::not_found())?;
     let enqueued = state
         .storage
-        .retry_failed_work_unit(session.id, source_id, queue, id)
+        .retry_failed_work_unit(session.id, source_id, WorkUnitId::new(queue, id))
         .await
         .map_err(retry_error)?;
     Ok(Json(RetryResult {
@@ -288,7 +294,7 @@ pub async fn retry_one_form(
     let id = id.parse().map_err(|_| ApiError::not_found())?;
     state
         .storage
-        .retry_failed_work_unit(session.id, source_id, queue, id)
+        .retry_failed_work_unit(session.id, source_id, WorkUnitId::new(queue, id))
         .await
         .map_err(retry_error)?;
     Ok(redirect(format!(

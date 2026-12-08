@@ -13,7 +13,9 @@ use runway_storage::admin::{
     DesignerMergeError, HideRecordError, MergeCandidate, RecordKind, RejectMergeCandidateError,
 };
 use runway_storage::catalogue::CatalogueCity;
-use runway_storage::{CollectionId, DesignerId, ImageCollectionId, ImageId, Season, SeasonTerm};
+use runway_storage::{
+    CityId, CollectionId, DesignerId, ImageCollectionId, ImageId, Season, SeasonTerm,
+};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -81,7 +83,8 @@ pub struct SourceLinkItem {
 /// A City as the Console shows it.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct CityItem {
-    pub id: i32,
+    #[schema(value_type = i32)]
+    pub id: CityId,
     pub name: String,
     pub country: String,
 }

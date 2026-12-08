@@ -106,6 +106,26 @@ id! {
     AdminActionId over i64
 }
 
+id! {
+    /// A City's id.
+    CityId over i32
+}
+
+id! {
+    /// A listing page work unit's id.
+    ListingPageId over i64
+}
+
+id! {
+    /// An Image Collection Fetch work unit's id.
+    ImageCollectionFetchId over i64
+}
+
+id! {
+    /// An Image download work unit's id.
+    ImageDownloadId over i64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,28 +143,44 @@ mod tests {
         let image_collection: ImageCollectionId = "2".parse().expect("a whole number is an id");
         let image: ImageId = "3".parse().expect("a whole number is an id");
         let source: SourceId = "4".parse().expect("a smallint is a Source id");
+        let city: CityId = "5".parse().expect("an integer is a City id");
         assert_eq!(
             (
                 collection.get(),
                 image_collection.get(),
                 image.get(),
-                source.get()
+                source.get(),
+                city.get()
             ),
-            (1, 2, 3, 4)
+            (1, 2, 3, 4, 5)
         );
         assert_eq!(
             (
                 collection.to_string(),
                 image_collection.to_string(),
                 image.to_string(),
-                source.to_string()
+                source.to_string(),
+                city.to_string()
             ),
             (
                 "1".to_string(),
                 "2".to_string(),
                 "3".to_string(),
-                "4".to_string()
+                "4".to_string(),
+                "5".to_string()
             )
+        );
+    }
+
+    #[test]
+    fn every_work_unit_id_parses_and_prints_as_its_integer() {
+        let listing: ListingPageId = "6".parse().expect("a whole number is an id");
+        let fetch: ImageCollectionFetchId = "7".parse().expect("a whole number is an id");
+        let download: ImageDownloadId = "8".parse().expect("a whole number is an id");
+        assert_eq!((listing.get(), fetch.get(), download.get()), (6, 7, 8));
+        assert_eq!(
+            (listing.to_string(), fetch.to_string(), download.to_string()),
+            ("6".to_string(), "7".to_string(), "8".to_string())
         );
     }
 
