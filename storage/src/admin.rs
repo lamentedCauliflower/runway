@@ -1166,8 +1166,9 @@ impl Storage {
     /// # Errors
     ///
     /// Returns [`DesignerMergeError::NotFound`],
-    /// [`DesignerMergeError::SelfMerge`], [`DesignerMergeError::AlreadyMerged`]
-    /// or [`DesignerMergeError::Cycle`], [`DesignerMergeError::Hidden`] when
+    /// [`DesignerMergeError::SelfMerge`],
+    /// [`DesignerMergeError::AlreadyMerged`],
+    /// [`DesignerMergeError::Cycle`] or [`DesignerMergeError::Hidden`] when
     /// the merge is refused, and [`DesignerMergeError::Database`] when a read
     /// or write fails.
     pub async fn merge_designers(
@@ -1186,8 +1187,9 @@ impl Storage {
     /// # Errors
     ///
     /// Returns [`DesignerMergeError::NotFound`],
-    /// [`DesignerMergeError::SelfMerge`], [`DesignerMergeError::AlreadyMerged`]
-    /// or [`DesignerMergeError::Cycle`], [`DesignerMergeError::Hidden`] when
+    /// [`DesignerMergeError::SelfMerge`],
+    /// [`DesignerMergeError::AlreadyMerged`],
+    /// [`DesignerMergeError::Cycle`] or [`DesignerMergeError::Hidden`] when
     /// the merge is refused, and [`DesignerMergeError::Database`] when a read
     /// or write fails.
     pub async fn approve_merge_candidate(
