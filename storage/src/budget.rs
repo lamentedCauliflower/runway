@@ -22,8 +22,11 @@ impl Bytes {
     /// No bytes at all.
     pub const ZERO: Self = Self(0);
 
-    /// The count as a non-negative whole number, or [`Negative`] for a
-    /// negative one.
+    /// The count as a non-negative whole number.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Negative`] when the count is negative.
     pub const fn new(bytes: i64) -> Result<Self, Negative> {
         if bytes < 0 {
             Err(Negative(bytes))
