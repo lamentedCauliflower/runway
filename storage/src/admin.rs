@@ -7,6 +7,7 @@ use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Salt
 use chrono::{DateTime, Utc};
 use sqlx::{AssertSqlSafe, PgConnection};
 use std::collections::HashMap;
+use std::fmt;
 
 use crate::{
     AdminActionId, AdminId, Bytes, CollectionId, DesignerId, ImageCollectionFetchId,
@@ -2657,6 +2658,57 @@ impl RecordKind {
     }
 }
 
+/// A catalogue record's id, carrying its kind so a Hide names one record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordId {
+    /// A Designer's id.
+    Designer(DesignerId),
+    /// A Collection's id.
+    Collection(CollectionId),
+    /// An Image Collection's id.
+    ImageCollection(ImageCollectionId),
+    /// An Image's id.
+    Image(ImageId),
+}
+
+impl RecordId {
+    /// The kind of record this id names.
+    pub const fn kind(self) -> RecordKind {
+        match self {
+            Self::Designer(_) => RecordKind::Designer,
+            Self::Collection(_) => RecordKind::Collection,
+            Self::ImageCollection(_) => RecordKind::ImageCollection,
+            Self::Image(_) => RecordKind::Image,
+        }
+    }
+
+    /// The integer Postgres and JSON use for this id.
+    pub const fn get(self) -> i64 {
+        match self {
+            Self::Designer(id) => id.get(),
+            Self::Collection(id) => id.get(),
+            Self::ImageCollection(id) => id.get(),
+            Self::Image(id) => id.get(),
+        }
+    }
+
+    /// This record's kind with the id a Merge read back from Postgres.
+    fn with_id(self, id: i64) -> Self {
+        match self {
+            Self::Designer(_) => Self::Designer(DesignerId::new(id)),
+            Self::Collection(_) => Self::Collection(CollectionId::new(id)),
+            Self::ImageCollection(_) => Self::ImageCollection(ImageCollectionId::new(id)),
+            Self::Image(_) => Self::Image(ImageId::new(id)),
+        }
+    }
+}
+
+impl fmt::Display for RecordId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
 /// Why an Admin could not hide or unhide a record.
 #[derive(Debug, thiserror::Error)]
 pub enum HideRecordError {
@@ -2666,15 +2718,13 @@ pub enum HideRecordError {
     /// A merged record is hidden through the record it was merged into.
     #[error(
         "that {} is merged into {} {id}; hide {} {id} instead",
-        kind.label(),
-        kind.label(),
-        kind.label()
+        id.kind().label(),
+        id.kind().label(),
+        id.kind().label()
     )]
     MergedInto {
-        /// The kind of the record that was merged.
-        kind: RecordKind,
-        /// The id it was merged into.
-        id: i64,
+        /// The record it was merged into, of the same kind as the one asked for.
+        id: RecordId,
     },
     /// A reason must be at most 2000 characters.
     #[error("the reason must be at most 2000 characters")]
@@ -2693,14 +2743,12 @@ impl Storage {
     /// # Errors
     ///
     /// Returns [`Error::Database`] when the rows cannot be read.
-    pub async fn admin_hide(&self, kind: RecordKind, id: i64) -> Result<AdminHide, Error> {
-        match kind {
-            RecordKind::Designer => self.designer_hide(DesignerId::new(id)).await,
-            RecordKind::Collection => self.collection_hide(CollectionId::new(id)).await,
-            RecordKind::ImageCollection => {
-                self.image_collection_hide(ImageCollectionId::new(id)).await
-            }
-            RecordKind::Image => self.image_hide(ImageId::new(id)).await,
+    pub async fn admin_hide(&self, id: RecordId) -> Result<AdminHide, Error> {
+        match id {
+            RecordId::Designer(id) => self.designer_hide(id).await,
+            RecordId::Collection(id) => self.collection_hide(id).await,
+            RecordId::ImageCollection(id) => self.image_collection_hide(id).await,
+            RecordId::Image(id) => self.image_hide(id).await,
         }
     }
 
@@ -2719,10 +2767,11 @@ impl Storage {
     pub async fn hide_record(
         &self,
         actor_id: AdminId,
-        kind: RecordKind,
-        id: i64,
+        id: RecordId,
         reason: Option<&str>,
     ) -> Result<AdminHide, HideRecordError> {
+        let kind = id.kind();
+        let integer = id.get();
         let reason = reason.map(str::trim).filter(|reason| !reason.is_empty());
         if reason.is_some_and(|reason| reason.chars().count() > 2000) {
             return Err(HideRecordError::InvalidReason);
@@ -2733,7 +2782,7 @@ impl Storage {
             RecordKind::Designer | RecordKind::Collection => {
                 let query = format!("SELECT merged_into_id FROM {} WHERE id = $1", kind.as_str());
                 let merged: Option<Option<i64>> = sqlx::query_scalar(AssertSqlSafe(query))
-                    .bind(id)
+                    .bind(integer)
                     .fetch_optional(&mut *tx)
                     .await
                     .map_err(HideRecordError::Database)?;
@@ -2741,7 +2790,9 @@ impl Storage {
                     return Err(HideRecordError::NotFound);
                 };
                 if let Some(survivor) = merged {
-                    return Err(HideRecordError::MergedInto { kind, id: survivor });
+                    return Err(HideRecordError::MergedInto {
+                        id: id.with_id(survivor),
+                    });
                 }
             }
             RecordKind::ImageCollection | RecordKind::Image => {
@@ -2750,7 +2801,7 @@ impl Storage {
                     kind.as_str()
                 );
                 let exists: bool = sqlx::query_scalar(AssertSqlSafe(query))
-                    .bind(id)
+                    .bind(integer)
                     .fetch_one(&mut *tx)
                     .await
                     .map_err(HideRecordError::Database)?;
@@ -2766,16 +2817,13 @@ impl Storage {
             kind.id_column()
         );
         let hidden: bool = sqlx::query_scalar(AssertSqlSafe(hidden_query))
-            .bind(id)
+            .bind(integer)
             .fetch_one(&mut *tx)
             .await
             .map_err(HideRecordError::Database)?;
         if hidden {
             tx.rollback().await.map_err(HideRecordError::Database)?;
-            return self
-                .admin_hide(kind, id)
-                .await
-                .map_err(HideRecordError::Lookup);
+            return self.admin_hide(id).await.map_err(HideRecordError::Lookup);
         }
 
         let hide_query = format!(
@@ -2784,7 +2832,7 @@ impl Storage {
             kind.id_column()
         );
         sqlx::query(AssertSqlSafe(hide_query))
-            .bind(id)
+            .bind(integer)
             .bind(actor_id.get())
             .execute(&mut *tx)
             .await
@@ -2796,7 +2844,7 @@ impl Storage {
                 kind.id_column()
             );
             sqlx::query(AssertSqlSafe(reason_query))
-                .bind(id)
+                .bind(integer)
                 .bind(reason)
                 .execute(&mut *tx)
                 .await
@@ -2827,7 +2875,7 @@ impl Storage {
         };
         sqlx::query(AssertSqlSafe(target_query))
             .bind(action)
-            .bind(id)
+            .bind(integer)
             .execute(&mut *tx)
             .await
             .map_err(HideRecordError::Database)?;
@@ -2843,9 +2891,7 @@ impl Storage {
         }
 
         tx.commit().await.map_err(HideRecordError::Database)?;
-        self.admin_hide(kind, id)
-            .await
-            .map_err(HideRecordError::Lookup)
+        self.admin_hide(id).await.map_err(HideRecordError::Lookup)
     }
 
     /// Unhide a record on behalf of the signed-in Admin, deleting its Hidden
@@ -2860,16 +2906,17 @@ impl Storage {
     pub async fn unhide_record(
         &self,
         actor_id: AdminId,
-        kind: RecordKind,
-        id: i64,
+        id: RecordId,
     ) -> Result<AdminHide, HideRecordError> {
+        let kind = id.kind();
+        let integer = id.get();
         let mut tx = self.pool.begin().await.map_err(HideRecordError::Database)?;
         let exists_query = format!(
             "SELECT EXISTS (SELECT 1 FROM {} WHERE id = $1)",
             kind.as_str()
         );
         let exists: bool = sqlx::query_scalar(AssertSqlSafe(exists_query))
-            .bind(id)
+            .bind(integer)
             .fetch_one(&mut *tx)
             .await
             .map_err(HideRecordError::Database)?;
@@ -2884,16 +2931,13 @@ impl Storage {
             kind.id_column()
         );
         let deleted: Option<i64> = sqlx::query_scalar(AssertSqlSafe(unhide_query))
-            .bind(id)
+            .bind(integer)
             .fetch_optional(&mut *tx)
             .await
             .map_err(HideRecordError::Database)?;
         if deleted.is_none() {
             tx.rollback().await.map_err(HideRecordError::Database)?;
-            return self
-                .admin_hide(kind, id)
-                .await
-                .map_err(HideRecordError::Lookup);
+            return self.admin_hide(id).await.map_err(HideRecordError::Lookup);
         }
 
         let action = sqlx::query_scalar!(
@@ -2920,15 +2964,13 @@ impl Storage {
         };
         sqlx::query(AssertSqlSafe(target_query))
             .bind(action)
-            .bind(id)
+            .bind(integer)
             .execute(&mut *tx)
             .await
             .map_err(HideRecordError::Database)?;
 
         tx.commit().await.map_err(HideRecordError::Database)?;
-        self.admin_hide(kind, id)
-            .await
-            .map_err(HideRecordError::Lookup)
+        self.admin_hide(id).await.map_err(HideRecordError::Lookup)
     }
 
     /// The Hide that applies to a Designer: its own or its Merge survivor's.
@@ -4007,6 +4049,20 @@ fn admin_rendition(
 mod tests {
     use super::*;
     use std::error::Error as _;
+
+    #[test]
+    fn a_record_id_carries_its_kind_and_its_merge_target() {
+        let id = RecordId::Designer(DesignerId::new(42));
+        assert_eq!(id.kind(), RecordKind::Designer);
+        assert_eq!(id.get(), 42);
+
+        let survivor = id.with_id(7);
+        assert_eq!(survivor, RecordId::Designer(DesignerId::new(7)));
+        assert_eq!(
+            HideRecordError::MergedInto { id: survivor }.to_string(),
+            "that Designer is merged into Designer 7; hide Designer 7 instead"
+        );
+    }
 
     #[test]
     fn a_password_error_keeps_the_hashing_cause() {
