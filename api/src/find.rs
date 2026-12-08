@@ -8,8 +8,7 @@ use axum::extract::{Extension, Query, State};
 use axum::http::StatusCode;
 use axum::http::header::{self, HeaderValue};
 use axum::response::{Html, IntoResponse, Response};
-use runway_storage::admin::{AdminImage, RecordKind};
-use runway_storage::{CollectionId, DesignerId, ImageCollectionId, ImageId};
+use runway_storage::admin::{AdminImage, RecordId, RecordKind};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -46,13 +45,13 @@ pub struct FindResult {
 
 #[derive(Debug)]
 enum Parsed {
-    Record(RecordKind, i64),
+    Record(RecordId),
     Rendition(Vec<u8>),
 }
 
 #[derive(Debug)]
 enum Resolved {
-    Record(RecordKind, i64),
+    Record(RecordId),
     Rendition {
         sha256: String,
         images: Vec<AdminImage>,
@@ -62,7 +61,7 @@ enum Resolved {
 #[derive(Debug)]
 enum LookupError {
     Invalid(String),
-    UnknownRecord(RecordKind, i64),
+    UnknownRecord(RecordId),
     UnknownRendition,
     Other(anyhow::Error),
 }
@@ -83,8 +82,8 @@ impl LookupError {
     fn message(&self) -> String {
         match self {
             Self::Invalid(message) => message.clone(),
-            Self::UnknownRecord(kind, id) => {
-                format!("No {} has id {id}.", kind_label(*kind))
+            Self::UnknownRecord(id) => {
+                format!("No {} has id {}.", kind_label(id.kind()), id.get())
             }
             Self::UnknownRendition => "No Rendition has that sha256.".to_string(),
             Self::Other(_) => "The server could not answer the request.".to_string(),
@@ -126,12 +125,15 @@ fn kind(token: &str) -> Option<RecordKind> {
 }
 
 fn record(kind: RecordKind, id: &str) -> Result<Parsed, LookupError> {
-    match id.parse() {
-        Ok(id) => Ok(Parsed::Record(kind, id)),
-        Err(_) => Err(LookupError::invalid(format!(
-            "{id:?} does not name a record."
-        ))),
-    }
+    let parsed = match kind {
+        RecordKind::Designer => id.parse().map(RecordId::Designer),
+        RecordKind::Collection => id.parse().map(RecordId::Collection),
+        RecordKind::ImageCollection => id.parse().map(RecordId::ImageCollection),
+        RecordKind::Image => id.parse().map(RecordId::Image),
+    };
+    parsed
+        .map(Parsed::Record)
+        .map_err(|_| LookupError::invalid(format!("{id:?} does not name a record.")))
 }
 
 /// The part of a Catalogue API URL after `/v1/`, whether or not it has a host.
@@ -204,41 +206,24 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-async fn record_exists(
-    state: &AdminState,
-    kind: RecordKind,
-    id: i64,
-) -> Result<bool, anyhow::Error> {
-    match kind {
-        RecordKind::Designer => Ok(state
-            .storage
-            .admin_designer(DesignerId::new(id))
-            .await?
-            .is_some()),
-        RecordKind::Collection => Ok(state
-            .storage
-            .admin_collection(CollectionId::new(id))
-            .await?
-            .is_some()),
-        RecordKind::ImageCollection => Ok(state
-            .storage
-            .admin_image_collection(ImageCollectionId::new(id))
-            .await?
-            .is_some()),
-        RecordKind::Image => Ok(state.storage.admin_image(ImageId::new(id)).await?.is_some()),
+async fn record_exists(state: &AdminState, id: RecordId) -> Result<bool, anyhow::Error> {
+    match id {
+        RecordId::Designer(id) => Ok(state.storage.admin_designer(id).await?.is_some()),
+        RecordId::Collection(id) => Ok(state.storage.admin_collection(id).await?.is_some()),
+        RecordId::ImageCollection(id) => {
+            Ok(state.storage.admin_image_collection(id).await?.is_some())
+        }
+        RecordId::Image(id) => Ok(state.storage.admin_image(id).await?.is_some()),
     }
 }
 
 async fn resolve(state: &AdminState, query: &str) -> Result<Resolved, LookupError> {
     match parse_lookup(query)? {
-        Parsed::Record(kind, id) => {
-            if record_exists(state, kind, id)
-                .await
-                .map_err(LookupError::Other)?
-            {
-                Ok(Resolved::Record(kind, id))
+        Parsed::Record(id) => {
+            if record_exists(state, id).await.map_err(LookupError::Other)? {
+                Ok(Resolved::Record(id))
             } else {
-                Err(LookupError::UnknownRecord(kind, id))
+                Err(LookupError::UnknownRecord(id))
             }
         }
         Parsed::Rendition(digest) => {
@@ -279,7 +264,7 @@ pub async fn find_page(
     let query = query.q.unwrap_or_default();
     let csrf = admin::csrf_token(&session.token);
     match resolve(&state, &query).await {
-        Ok(Resolved::Record(kind, id)) => see_other(&record_path(kind, id)),
+        Ok(Resolved::Record(id)) => see_other(&record_path(id)),
         Ok(Resolved::Rendition { sha256, images }) => {
             let images: Vec<ImageItem> = images.into_iter().map(image_item).collect();
             render(
@@ -328,11 +313,11 @@ pub async fn find_json(
 ) -> Result<Json<FindResult>, ApiError> {
     let query = query.q.unwrap_or_default();
     match resolve(&state, &query).await {
-        Ok(Resolved::Record(kind, id)) => Ok(Json(FindResult {
+        Ok(Resolved::Record(record)) => Ok(Json(FindResult {
             record: Some(FindRecord {
-                kind: kind_label(kind).to_string(),
-                id,
-                path: record_path(kind, id),
+                kind: kind_label(record.kind()).to_string(),
+                id: record.get(),
+                path: record_path(record),
             }),
             sha256: None,
             images: Vec::new(),
@@ -352,14 +337,14 @@ mod tests {
 
     fn record(query: &str) -> (&'static str, i64) {
         match parse_lookup(query).expect("a record lookup") {
-            Parsed::Record(kind, id) => (
-                match kind {
+            Parsed::Record(id) => (
+                match id.kind() {
                     runway_storage::admin::RecordKind::Designer => "designer",
                     runway_storage::admin::RecordKind::Collection => "collection",
                     runway_storage::admin::RecordKind::ImageCollection => "image-collection",
                     runway_storage::admin::RecordKind::Image => "image",
                 },
-                id,
+                id.get(),
             ),
             Parsed::Rendition(_) => panic!("{query:?} is not a record"),
         }

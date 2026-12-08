@@ -10,7 +10,7 @@ use axum::http::header::{self, HeaderValue};
 use axum::response::{Html, IntoResponse, Response};
 use runway_storage::admin::{
     AdminCollection, AdminDesigner, AdminImage, AdminImageCollection, CollectionMergeError,
-    DesignerMergeError, HideRecordError, MergeCandidate, RecordKind, RejectMergeCandidateError,
+    DesignerMergeError, HideRecordError, MergeCandidate, RecordId, RejectMergeCandidateError,
 };
 use runway_storage::catalogue::CatalogueCity;
 use runway_storage::{
@@ -380,12 +380,12 @@ fn rendition_item(rendition: runway_storage::admin::AdminRendition) -> Rendition
     }
 }
 
-pub(crate) fn record_path(kind: RecordKind, id: i64) -> String {
-    match kind {
-        RecordKind::Designer => format!("/designers/{id}"),
-        RecordKind::Collection => format!("/collections/{id}"),
-        RecordKind::ImageCollection => format!("/image-collections/{id}"),
-        RecordKind::Image => format!("/images/{id}"),
+pub(crate) fn record_path(id: RecordId) -> String {
+    match id {
+        RecordId::Designer(id) => format!("/designers/{id}"),
+        RecordId::Collection(id) => format!("/collections/{id}"),
+        RecordId::ImageCollection(id) => format!("/image-collections/{id}"),
+        RecordId::Image(id) => format!("/images/{id}"),
     }
 }
 
@@ -1637,48 +1637,22 @@ fn empty_page_query() -> PageQuery {
 async fn render_record_page(
     state: &AdminState,
     session: &AdminSession,
-    kind: RecordKind,
-    id: i64,
+    id: RecordId,
     error: &str,
     status: StatusCode,
 ) -> Response {
-    let result = match kind {
-        RecordKind::Designer => {
-            designer_view(
-                state,
-                session,
-                DesignerId::new(id),
-                &empty_page_query(),
-                error,
-                status,
-            )
-            .await
+    let result = match id {
+        RecordId::Designer(id) => {
+            designer_view(state, session, id, &empty_page_query(), error, status).await
         }
-        RecordKind::Collection => {
-            render_collection_page(
-                state,
-                session,
-                CollectionId::new(id),
-                &empty_page_query(),
-                error,
-                status,
-            )
-            .await
+        RecordId::Collection(id) => {
+            render_collection_page(state, session, id, &empty_page_query(), error, status).await
         }
-        RecordKind::ImageCollection => {
-            render_image_collection_page(
-                state,
-                session,
-                ImageCollectionId::new(id),
-                &empty_page_query(),
-                error,
-                status,
-            )
-            .await
+        RecordId::ImageCollection(id) => {
+            render_image_collection_page(state, session, id, &empty_page_query(), error, status)
+                .await
         }
-        RecordKind::Image => {
-            render_image_page(state, session, ImageId::new(id), error, status).await
-        }
+        RecordId::Image(id) => render_image_page(state, session, id, error, status).await,
     };
     result.unwrap_or_else(|error| error.into_response())
 }
@@ -1686,40 +1660,28 @@ async fn render_record_page(
 async fn record_hide_form(
     state: &AdminState,
     session: &AdminSession,
-    kind: RecordKind,
-    id: &str,
+    id: RecordId,
     reason: Option<String>,
 ) -> Response {
-    let Ok(id) = id.parse::<i64>() else {
-        return ApiError::not_found().into_response();
-    };
     match state
         .storage
-        .hide_record(session.id, kind, id, reason.as_deref())
+        .hide_record(session.id, id, reason.as_deref())
         .await
     {
-        Ok(_) => see_other(&record_path(kind, id)),
+        Ok(_) => see_other(&record_path(id)),
         Err(error) => {
             let (status, _, message) = hide_failure(error);
-            render_record_page(state, session, kind, id, &message, status).await
+            render_record_page(state, session, id, &message, status).await
         }
     }
 }
 
-async fn record_unhide_form(
-    state: &AdminState,
-    session: &AdminSession,
-    kind: RecordKind,
-    id: &str,
-) -> Response {
-    let Ok(id) = id.parse::<i64>() else {
-        return ApiError::not_found().into_response();
-    };
-    match state.storage.unhide_record(session.id, kind, id).await {
-        Ok(_) => see_other(&record_path(kind, id)),
+async fn record_unhide_form(state: &AdminState, session: &AdminSession, id: RecordId) -> Response {
+    match state.storage.unhide_record(session.id, id).await {
+        Ok(_) => see_other(&record_path(id)),
         Err(error) => {
             let (status, _, message) = hide_failure(error);
-            render_record_page(state, session, kind, id, &message, status).await
+            render_record_page(state, session, id, &message, status).await
         }
     }
 }
@@ -1727,16 +1689,12 @@ async fn record_unhide_form(
 async fn record_hide_json(
     state: &AdminState,
     session: &AdminSession,
-    kind: RecordKind,
-    id: &str,
+    id: RecordId,
     reason: Option<String>,
 ) -> Response {
-    let Ok(id) = id.parse::<i64>() else {
-        return ApiError::not_found().into_response();
-    };
     match state
         .storage
-        .hide_record(session.id, kind, id, reason.as_deref())
+        .hide_record(session.id, id, reason.as_deref())
         .await
     {
         Ok(hide) => Json(HideState::from(hide)).into_response(),
@@ -1747,16 +1705,8 @@ async fn record_hide_json(
     }
 }
 
-async fn record_unhide_json(
-    state: &AdminState,
-    session: &AdminSession,
-    kind: RecordKind,
-    id: &str,
-) -> Response {
-    let Ok(id) = id.parse::<i64>() else {
-        return ApiError::not_found().into_response();
-    };
-    match state.storage.unhide_record(session.id, kind, id).await {
+async fn record_unhide_json(state: &AdminState, session: &AdminSession, id: RecordId) -> Response {
+    match state.storage.unhide_record(session.id, id).await {
         Ok(hide) => Json(HideState::from(hide)).into_response(),
         Err(error) => {
             let (status, code, message) = hide_failure(error);
@@ -1772,7 +1722,10 @@ pub async fn hide_designer_form(
     Path(id): Path<String>,
     Form(request): Form<HideRequest>,
 ) -> Response {
-    record_hide_form(&state, &session, RecordKind::Designer, &id, request.reason).await
+    let Ok(id) = id.parse::<DesignerId>() else {
+        return ApiError::not_found().into_response();
+    };
+    record_hide_form(&state, &session, RecordId::Designer(id), request.reason).await
 }
 
 /// Unhide a Designer from its page.
@@ -1781,7 +1734,10 @@ pub async fn unhide_designer_form(
     Extension(session): Extension<AdminSession>,
     Path(id): Path<String>,
 ) -> Response {
-    record_unhide_form(&state, &session, RecordKind::Designer, &id).await
+    let Ok(id) = id.parse::<DesignerId>() else {
+        return ApiError::not_found().into_response();
+    };
+    record_unhide_form(&state, &session, RecordId::Designer(id)).await
 }
 
 /// Hide a Collection from its page.
@@ -1791,14 +1747,10 @@ pub async fn hide_collection_form(
     Path(id): Path<String>,
     Form(request): Form<HideRequest>,
 ) -> Response {
-    record_hide_form(
-        &state,
-        &session,
-        RecordKind::Collection,
-        &id,
-        request.reason,
-    )
-    .await
+    let Ok(id) = id.parse::<CollectionId>() else {
+        return ApiError::not_found().into_response();
+    };
+    record_hide_form(&state, &session, RecordId::Collection(id), request.reason).await
 }
 
 /// Unhide a Collection from its page.
@@ -1807,7 +1759,10 @@ pub async fn unhide_collection_form(
     Extension(session): Extension<AdminSession>,
     Path(id): Path<String>,
 ) -> Response {
-    record_unhide_form(&state, &session, RecordKind::Collection, &id).await
+    let Ok(id) = id.parse::<CollectionId>() else {
+        return ApiError::not_found().into_response();
+    };
+    record_unhide_form(&state, &session, RecordId::Collection(id)).await
 }
 
 /// Hide an Image Collection from its page.
@@ -1817,11 +1772,13 @@ pub async fn hide_image_collection_form(
     Path(id): Path<String>,
     Form(request): Form<HideRequest>,
 ) -> Response {
+    let Ok(id) = id.parse::<ImageCollectionId>() else {
+        return ApiError::not_found().into_response();
+    };
     record_hide_form(
         &state,
         &session,
-        RecordKind::ImageCollection,
-        &id,
+        RecordId::ImageCollection(id),
         request.reason,
     )
     .await
@@ -1833,7 +1790,10 @@ pub async fn unhide_image_collection_form(
     Extension(session): Extension<AdminSession>,
     Path(id): Path<String>,
 ) -> Response {
-    record_unhide_form(&state, &session, RecordKind::ImageCollection, &id).await
+    let Ok(id) = id.parse::<ImageCollectionId>() else {
+        return ApiError::not_found().into_response();
+    };
+    record_unhide_form(&state, &session, RecordId::ImageCollection(id)).await
 }
 
 /// Hide an Image from its page.
@@ -1843,7 +1803,10 @@ pub async fn hide_image_form(
     Path(id): Path<String>,
     Form(request): Form<HideRequest>,
 ) -> Response {
-    record_hide_form(&state, &session, RecordKind::Image, &id, request.reason).await
+    let Ok(id) = id.parse::<ImageId>() else {
+        return ApiError::not_found().into_response();
+    };
+    record_hide_form(&state, &session, RecordId::Image(id), request.reason).await
 }
 
 /// Unhide an Image from its page.
@@ -1852,7 +1815,10 @@ pub async fn unhide_image_form(
     Extension(session): Extension<AdminSession>,
     Path(id): Path<String>,
 ) -> Response {
-    record_unhide_form(&state, &session, RecordKind::Image, &id).await
+    let Ok(id) = id.parse::<ImageId>() else {
+        return ApiError::not_found().into_response();
+    };
+    record_unhide_form(&state, &session, RecordId::Image(id)).await
 }
 
 /// `POST /api/designers/{id}/hide`: hide a Designer, with its `record_hidden`
@@ -1878,11 +1844,13 @@ pub async fn hide_designer_json(
     Path(id): Path<String>,
     request: Option<Json<HideRequest>>,
 ) -> Response {
+    let Ok(id) = id.parse::<DesignerId>() else {
+        return ApiError::not_found().into_response();
+    };
     record_hide_json(
         &state,
         &session,
-        RecordKind::Designer,
-        &id,
+        RecordId::Designer(id),
         request.and_then(|request| request.0.reason),
     )
     .await
@@ -1907,7 +1875,10 @@ pub async fn unhide_designer_json(
     Extension(session): Extension<AdminSession>,
     Path(id): Path<String>,
 ) -> Response {
-    record_unhide_json(&state, &session, RecordKind::Designer, &id).await
+    let Ok(id) = id.parse::<DesignerId>() else {
+        return ApiError::not_found().into_response();
+    };
+    record_unhide_json(&state, &session, RecordId::Designer(id)).await
 }
 
 /// `POST /api/collections/{id}/hide`: hide a Collection, with its
@@ -1933,11 +1904,13 @@ pub async fn hide_collection_json(
     Path(id): Path<String>,
     request: Option<Json<HideRequest>>,
 ) -> Response {
+    let Ok(id) = id.parse::<CollectionId>() else {
+        return ApiError::not_found().into_response();
+    };
     record_hide_json(
         &state,
         &session,
-        RecordKind::Collection,
-        &id,
+        RecordId::Collection(id),
         request.and_then(|request| request.0.reason),
     )
     .await
@@ -1962,7 +1935,10 @@ pub async fn unhide_collection_json(
     Extension(session): Extension<AdminSession>,
     Path(id): Path<String>,
 ) -> Response {
-    record_unhide_json(&state, &session, RecordKind::Collection, &id).await
+    let Ok(id) = id.parse::<CollectionId>() else {
+        return ApiError::not_found().into_response();
+    };
+    record_unhide_json(&state, &session, RecordId::Collection(id)).await
 }
 
 /// `POST /api/image-collections/{id}/hide`: hide an Image Collection, with its
@@ -1988,11 +1964,13 @@ pub async fn hide_image_collection_json(
     Path(id): Path<String>,
     request: Option<Json<HideRequest>>,
 ) -> Response {
+    let Ok(id) = id.parse::<ImageCollectionId>() else {
+        return ApiError::not_found().into_response();
+    };
     record_hide_json(
         &state,
         &session,
-        RecordKind::ImageCollection,
-        &id,
+        RecordId::ImageCollection(id),
         request.and_then(|request| request.0.reason),
     )
     .await
@@ -2017,7 +1995,10 @@ pub async fn unhide_image_collection_json(
     Extension(session): Extension<AdminSession>,
     Path(id): Path<String>,
 ) -> Response {
-    record_unhide_json(&state, &session, RecordKind::ImageCollection, &id).await
+    let Ok(id) = id.parse::<ImageCollectionId>() else {
+        return ApiError::not_found().into_response();
+    };
+    record_unhide_json(&state, &session, RecordId::ImageCollection(id)).await
 }
 
 /// `POST /api/images/{id}/hide`: hide an Image, with its `record_hidden` audit
@@ -2043,11 +2024,13 @@ pub async fn hide_image_json(
     Path(id): Path<String>,
     request: Option<Json<HideRequest>>,
 ) -> Response {
+    let Ok(id) = id.parse::<ImageId>() else {
+        return ApiError::not_found().into_response();
+    };
     record_hide_json(
         &state,
         &session,
-        RecordKind::Image,
-        &id,
+        RecordId::Image(id),
         request.and_then(|request| request.0.reason),
     )
     .await
@@ -2072,7 +2055,10 @@ pub async fn unhide_image_json(
     Extension(session): Extension<AdminSession>,
     Path(id): Path<String>,
 ) -> Response {
-    record_unhide_json(&state, &session, RecordKind::Image, &id).await
+    let Ok(id) = id.parse::<ImageId>() else {
+        return ApiError::not_found().into_response();
+    };
+    record_unhide_json(&state, &session, RecordId::Image(id)).await
 }
 
 /// The Console's own Rendition route: any stored object, Hidden or not, to a
