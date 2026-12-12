@@ -7,11 +7,12 @@
 -- so it leaves nothing behind for later files.
 --
 -- The catalogue here is one Source and one Admin, three Designers and their
--- Collections over eight Seasons: a Designer with one Collection in each of
--- 2026's Spring / Summer and 2025's five Seasons, a Collection whose Season is
--- also 2025's Fall / Winter, a Hidden Collection, a Collection under a Hidden
--- Designer, one merged into a Collection of another Season, and one Collection
--- whose Hide and Unhide the last assertions make, all inside this transaction.
+-- Collections over ten Seasons: a Designer with one Collection in each of
+-- 2026's Spring / Summer and 2025's five Seasons, a second Designer's visible
+-- Collection in 2025's Fall / Winter, two Hidden Collections in 2024's Fall /
+-- Winter, a Collection under a Hidden Designer, one merged into a Collection of
+-- another Season, and one Collection whose Hide and Unhide the last assertions
+-- make, all inside this transaction.
 
 BEGIN;
 
@@ -101,12 +102,22 @@ SELECT pg_temp.add_collection('chanel_2025cruise', 'Chanel', 2025, 'cruise',
 SELECT pg_temp.add_collection('chanel_2025yo', 'Chanel', 2025, 'year_only',
   'ready_to_wear', 'women');
 
--- Dior has the only Collection of 2024's Fall / Winter, and it is Hidden, so
--- that Season must have no row.
+-- Dior's visible Collection in 2025's Fall / Winter, beside Chanel's: the view
+-- must list the Season once, not once per visible Collection. The identity key
+-- allows it, because the Designer differs.
+SELECT pg_temp.add_collection('dior_2025fw', 'Dior', 2025, 'fall_winter',
+  'swim', 'men');
+
+-- Dior has the only Collections of 2024's Fall / Winter, and both are Hidden,
+-- so that Season must have no row.
 SELECT pg_temp.add_collection('dior_2024fw', 'Dior', 2024, 'fall_winter',
   'ready_to_wear', 'women');
+SELECT pg_temp.add_collection('dior_2024fw_swim', 'Dior', 2024, 'fall_winter',
+  'swim', 'men');
 INSERT INTO collection_hidden (collection_id, hidden_by)
 SELECT pg_temp.cid('dior_2024fw'), id FROM admin WHERE login = 'ada';
+INSERT INTO collection_hidden (collection_id, hidden_by)
+SELECT pg_temp.cid('dior_2024fw_swim'), id FROM admin WHERE login = 'ada';
 
 -- Maison has the only Collection of 2023's Spring / Summer, and the Designer is
 -- Hidden, so that Season must have no row either.
@@ -207,7 +218,9 @@ $$;
 
 -- The visible Seasons, newest first: 2026's Spring / Summer, then 2025's five
 -- Seasons in the enum's reverse chronological order, then 2021's Cruise. 2024's
--- Fall / Winter, 2023's Spring / Summer and 2022's Prefall are absent.
+-- Fall / Winter, 2023's Spring / Summer and 2022's Prefall are absent. 2025's
+-- Fall / Winter appears once, though Chanel and Dior both have a visible
+-- Collection in it.
 SELECT pg_temp.assert_seasons(
   'visible',
   ARRAY[2026, 2025, 2025, 2025, 2025, 2025, 2021],
