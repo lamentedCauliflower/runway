@@ -9,11 +9,12 @@
 --
 -- The catalogue below has one fixture for each rule the header states: a runway
 -- Image Collection beating a lower-id one of another kind, the fallback when no
--- runway Image Collection has a candidate, position order and the lowest-id tie
--- between two Sources, an unlisted Image sharing a position with a listed one,
--- a Hidden Image, a Hidden Image Collection, a Hidden Collection, a Hidden
--- Designer, Images short of a Rendition, a Merge chain two deep, and
--- Collections with no candidate. It then changes those rows -- Hides and
+-- runway Image Collection has a candidate, position order (a later-inserted
+-- Image at a lower position beats an earlier one at a higher position, so its
+-- id is the higher) and the lowest-id tie between two Sources, an unlisted
+-- Image sharing a position with a listed one, a Hidden Image, a Hidden Image
+-- Collection, a Hidden Collection, a Hidden Designer, Images short of a
+-- Rendition, a Merge chain two deep, and Collections with no candidate. It then changes those rows -- Hides and
 -- Unhides, Merges and Unmerges, a new Rendition and a removed one -- and checks
 -- that each trigger moved the stored Cover as the header says. A final loop
 -- compares every Collection's stored Cover with collection_cover_rule. The
@@ -201,6 +202,14 @@ SELECT pg_temp.add_image('a_runway_unlisted', 'a_runway', 3, false, true, true);
 SELECT pg_temp.add_image('a_runway_listed', 'a_runway', 3, true, true, true);
 SELECT pg_temp.add_image('a_runway_later', 'a_runway', 4);
 
+-- A: position order within one Image Collection. The first Image inserted is
+-- at position 1, so it has the lower id; the later one at position 0 must be the
+-- Cover, which an implementation ordering by id alone would get wrong.
+SELECT pg_temp.add_collection('a_position', 'Alpha', 2018);
+SELECT pg_temp.add_ic('a_position_ic', 'a_position', 'firstview', 'runway');
+SELECT pg_temp.add_image('a_position_at_1', 'a_position_ic', 1);
+SELECT pg_temp.add_image('a_position_at_0', 'a_position_ic', 0);
+
 -- B: no runway Image Collection has a candidate, so the lowest-id Image
 -- Collection of any kind wins, even though its Image is at a later position.
 SELECT pg_temp.add_collection('b_fallback', 'Bravo', 2025);
@@ -343,6 +352,8 @@ DO $$
 BEGIN
   PERFORM pg_temp.assert_cover('a, runway over a lower-id details collection',
     pg_temp.cid('a'), 'a_runway_unlisted');
+  PERFORM pg_temp.assert_cover('a_position, lower position beats lower id',
+    pg_temp.cid('a_position'), 'a_position_at_0');
   PERFORM pg_temp.assert_cover('b_fallback, first of any kind',
     pg_temp.cid('b_fallback'), 'b_details_0');
   PERFORM pg_temp.assert_cover('b_tie, lowest Image Collection id',
