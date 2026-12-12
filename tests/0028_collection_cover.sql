@@ -1,10 +1,11 @@
--- Tests for migration 0028: a Collection's Cover, computed when read.
+-- Tests for migration 0028: a Collection's Cover, stored and kept current.
 --
 -- Each assertion raises an exception when a Cover is not the Image the
--- migration's header names, or when image_servable disagrees with image_visible
--- plus both Renditions. psql runs with ON_ERROR_STOP=on, so a raise fails the
--- harness. The file runs in one transaction and rolls it back, so it leaves
--- nothing behind for later files.
+-- migration's header names, when image_servable disagrees with image_visible
+-- plus both Renditions, or when the stored table has drifted from the rule.
+-- psql runs with ON_ERROR_STOP=on, so a raise fails the harness. The file runs
+-- in one transaction and rolls it back, so it leaves nothing behind for later
+-- files.
 --
 -- The catalogue below has one fixture for each rule the header states: a runway
 -- Image Collection beating a lower-id one of another kind, the fallback when no
@@ -12,9 +13,14 @@
 -- between two Sources, an unlisted Image sharing a position with a listed one,
 -- a Hidden Image, a Hidden Image Collection, a Hidden Collection, a Hidden
 -- Designer, Images short of a Rendition, a Merge chain two deep, and
--- Collections with no candidate. The last assertions PREPARE the function's
--- body and EXPLAIN it, as tests/0021_collection_browse_indexes.sql does, so the
--- walk is shown to use the Image Collection and Image indexes.
+-- Collections with no candidate. It then changes those rows -- Hides and
+-- Unhides, Merges and Unmerges, a new Rendition and a removed one -- and checks
+-- that each trigger moved the stored Cover as the header says. A final loop
+-- compares every Collection's stored Cover with collection_cover_rule. The
+-- last assertions PREPARE the rule's body and EXPLAIN it, as
+-- tests/0021_collection_browse_indexes.sql does, so the walk is shown to use the
+-- Image Collection and Image indexes, and EXPLAIN the read, shown to use
+-- collection_cover_pkey.
 
 BEGIN;
 
@@ -365,19 +371,136 @@ BEGIN
 END
 $$;
 
--- The Cover is computed, not stored: hiding the current one moves it at once to
--- the next candidate, and unhiding it moves it back.
+-- The stored table is the rule's result. This compares every Collection's
+-- stored Cover with collection_cover_rule, so a trigger that missed a row, left
+-- a stale one, or forgot a merged Collection is caught.
+CREATE FUNCTION pg_temp.assert_cover_invariant() RETURNS void
+  LANGUAGE plpgsql
+AS $$
+DECLARE
+  row record;
+  got bigint;
+  expected bigint;
+BEGIN
+  FOR row IN SELECT label, id FROM collections LOOP
+    got := collection_cover(row.id);
+    expected := collection_cover_rule(row.id);
+    IF got IS DISTINCT FROM expected THEN
+      RAISE EXCEPTION 'the stored Cover of % is %, the rule says %',
+        row.label, got, expected;
+    END IF;
+  END LOOP;
+END
+$$;
+
+SELECT pg_temp.assert_cover_invariant();
+
+-- A Hide of an Image that is not the Cover leaves it where it is; a Hide of the
+-- Cover moves it to the next candidate at once, and an Unhide moves it back.
+INSERT INTO image_hidden (image_id, hidden_by)
+VALUES (pg_temp.iid('a_runway_later'), pg_temp.admin_id());
+SELECT pg_temp.assert_cover('a, after an Image that is not its Cover is Hidden',
+  pg_temp.cid('a'), 'a_runway_unlisted');
 INSERT INTO image_hidden (image_id, hidden_by)
 VALUES (pg_temp.iid('a_runway_unlisted'), pg_temp.admin_id());
 SELECT pg_temp.assert_cover('a, after its Cover is Hidden',
   pg_temp.cid('a'), 'a_runway_listed');
+SELECT pg_temp.assert_cover_invariant();
 DELETE FROM image_hidden WHERE image_id = pg_temp.iid('a_runway_unlisted');
 SELECT pg_temp.assert_cover('a, after its Cover is unhidden',
   pg_temp.cid('a'), 'a_runway_unlisted');
 
--- The body of collection_cover, prepared once, so EXPLAIN EXECUTE shows the walk
--- the function really makes. It is the function body with $1 in place of the
--- argument.
+-- An earlier Image that was Hidden at fixture time becomes the Cover when it is
+-- unhidden, and stops being it when it is Hidden again.
+DELETE FROM image_hidden WHERE image_id = pg_temp.iid('a_runway_hidden');
+SELECT pg_temp.assert_cover('a, after an earlier Image is unhidden',
+  pg_temp.cid('a'), 'a_runway_hidden');
+INSERT INTO image_hidden (image_id, hidden_by)
+VALUES (pg_temp.iid('a_runway_hidden'), pg_temp.admin_id());
+SELECT pg_temp.assert_cover('a, after it is Hidden again',
+  pg_temp.cid('a'), 'a_runway_unlisted');
+
+-- A Hidden Image Collection offers its Images back when it is unhidden.
+DELETE FROM image_collection_hidden
+ WHERE image_collection_id = pg_temp.icid('b_hidden_ic_firstview');
+SELECT pg_temp.assert_cover('b_hidden_ic, after its Image Collection is unhidden',
+  pg_temp.cid('b_hidden_ic'), 'b_hidden_ic_hidden_0');
+INSERT INTO image_collection_hidden (image_collection_id, hidden_by)
+VALUES (pg_temp.icid('b_hidden_ic_firstview'), pg_temp.admin_id());
+SELECT pg_temp.assert_cover('b_hidden_ic, after it is Hidden again',
+  pg_temp.cid('b_hidden_ic'), 'b_hidden_ic_visible_0');
+
+-- A Hidden Collection and everything merged into it get Covers when it is
+-- unhidden, and lose them again.
+DELETE FROM collection_hidden WHERE collection_id = pg_temp.cid('c_hidden');
+SELECT pg_temp.assert_cover('c_hidden, after it is unhidden',
+  pg_temp.cid('c_hidden'), 'c_hidden_0');
+SELECT pg_temp.assert_cover('c_hidden_child, after its survivor is unhidden',
+  pg_temp.cid('c_hidden_child'), 'c_hidden_0');
+INSERT INTO collection_hidden (collection_id, hidden_by)
+VALUES (pg_temp.cid('c_hidden'), pg_temp.admin_id());
+SELECT pg_temp.assert_cover('c_hidden_child, after its survivor is Hidden again',
+  pg_temp.cid('c_hidden_child'), NULL);
+
+-- A Hidden Designer's Collections get Covers when it is unhidden, and lose them
+-- again.
+DELETE FROM designer_hidden WHERE designer_id = pg_temp.did('Delta');
+SELECT pg_temp.assert_cover('d_hidden_designer, after its Designer is unhidden',
+  pg_temp.cid('d_hidden_designer'), 'd_hidden_designer_0');
+INSERT INTO designer_hidden (designer_id, hidden_by)
+VALUES (pg_temp.did('Delta'), pg_temp.admin_id());
+SELECT pg_temp.assert_cover('d_hidden_designer, after it is Hidden again',
+  pg_temp.cid('d_hidden_designer'), NULL);
+
+-- The second Rendition makes g_short's Image its Cover; removing it takes the
+-- Cover away again.
+INSERT INTO stored_object (sha256, byte_size, width, height, content_type)
+VALUES (pg_temp.sha('g_short_0 thumbnail'), 200, 300, 450, 'image/jpeg');
+INSERT INTO rendition (image_id, kind, sha256)
+VALUES (pg_temp.iid('g_short_0'), 'thumbnail', pg_temp.sha('g_short_0 thumbnail'));
+SELECT pg_temp.assert_cover('g_short, after an Image gains its second Rendition',
+  pg_temp.cid('g_short'), 'g_short_0');
+DELETE FROM rendition
+ WHERE image_id = pg_temp.iid('g_short_0')
+   AND kind = 'thumbnail'::rendition_kind;
+SELECT pg_temp.assert_cover('g_short, after the Rendition is removed',
+  pg_temp.cid('g_short'), NULL);
+
+-- A new Image becomes a Cover, a later one does not move it.
+SELECT pg_temp.add_ic('g_empty_ic', 'g_empty', 'firstview', 'runway');
+SELECT pg_temp.add_image('g_empty_0', 'g_empty_ic', 0);
+SELECT pg_temp.assert_cover('g_empty, after its first Image',
+  pg_temp.cid('g_empty'), 'g_empty_0');
+SELECT pg_temp.add_image('g_empty_later', 'g_empty_ic', 1);
+SELECT pg_temp.assert_cover('g_empty, after a later Image',
+  pg_temp.cid('g_empty'), 'g_empty_0');
+
+-- A Merge gives the merged Collection its survivor's Cover; an Unmerge gives it
+-- its own again.
+SELECT pg_temp.add_collection('h_survivor', 'Alpha', 2020);
+SELECT pg_temp.add_collection('h_merged', 'Alpha', 2019);
+SELECT pg_temp.add_ic('h_survivor_ic', 'h_survivor', 'firstview', 'runway');
+SELECT pg_temp.add_ic('h_merged_ic', 'h_merged', 'firstview', 'runway');
+SELECT pg_temp.add_image('h_survivor_0', 'h_survivor_ic', 0);
+SELECT pg_temp.add_image('h_merged_0', 'h_merged_ic', 0);
+UPDATE collection SET merged_into_id = pg_temp.cid('h_survivor')
+ WHERE id = pg_temp.cid('h_merged');
+SELECT pg_temp.assert_cover('h_merged, after the Merge',
+  pg_temp.cid('h_merged'), 'h_survivor_0');
+SELECT pg_temp.assert_cover('h_survivor, after the Merge',
+  pg_temp.cid('h_survivor'), 'h_survivor_0');
+UPDATE collection SET merged_into_id = NULL
+ WHERE id = pg_temp.cid('h_merged');
+SELECT pg_temp.assert_cover('h_merged, after the Unmerge',
+  pg_temp.cid('h_merged'), 'h_merged_0');
+SELECT pg_temp.assert_cover('h_survivor, after the Unmerge',
+  pg_temp.cid('h_survivor'), 'h_survivor_0');
+
+SELECT pg_temp.assert_cover_invariant();
+
+-- The body of collection_cover_rule, prepared once, so EXPLAIN EXECUTE shows the
+-- walk the function really makes. It is the function body with $1 in place of
+-- the argument.
 PREPARE collection_cover_body(bigint) AS
   WITH RECURSIVE chain (id, merged_into_id) AS (
     SELECT c.id, c.merged_into_id
@@ -413,6 +536,13 @@ PREPARE collection_cover_body(bigint) AS
    ORDER BY ic.kind <> 'runway'::image_collection_kind, ic.id, first.id
    LIMIT 1;
 
+-- The read, prepared so that EXPLAIN EXECUTE shows it reads the stored Cover by
+-- its primary key.
+PREPARE collection_cover_read(bigint) AS
+  SELECT cc.image_id
+    FROM collection_cover cc
+   WHERE cc.collection_id = $1;
+
 CREATE FUNCTION pg_temp.plan_of(statement text, arguments text) RETURNS text
   LANGUAGE plpgsql
 AS $$
@@ -442,6 +572,11 @@ BEGIN
   END IF;
   IF plan LIKE '%"Node Type": "Seq Scan"%' THEN
     RAISE EXCEPTION 'the walk is served by a sequential scan: %', plan;
+  END IF;
+
+  plan := pg_temp.plan_of('collection_cover_read', pg_temp.cid('a')::text);
+  IF plan NOT LIKE '%collection_cover_pkey%' THEN
+    RAISE EXCEPTION 'the read does not use collection_cover_pkey: %', plan;
   END IF;
 END
 $$;
