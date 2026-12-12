@@ -42,6 +42,10 @@ _Avoid_: photo, picture, look
 One stored size of an Image: the full image, or the thumbnail we make from it.
 _Avoid_: variant, size, version
 
+**Cover**:
+The visible Image that stands for a Collection or a Designer where they are listed: a Collection's first runway Image, or its first Image of any kind when it has no runway Image; a Designer's is that of its newest Collection that has one.
+_Avoid_: thumbnail (that is a Rendition), hero, poster, key image
+
 ### Sources
 
 **Source**:
