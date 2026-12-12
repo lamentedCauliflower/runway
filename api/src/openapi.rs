@@ -8,7 +8,7 @@ use crate::error::{ErrorBody, ErrorDetail};
 use crate::routes::{
     Category, CityItem, CityList, CollectionDetail, CollectionItem, CollectionList, DesignerDetail,
     DesignerItem, DesignerList, Gender, ImageBatch, ImageCollectionItem, ImageCollectionKind,
-    ImageItem, ImageList, ImageRendition, ImageRenditions, SeasonItem, SeasonTerm,
+    ImageItem, ImageList, ImageRendition, ImageRenditions, SeasonItem, SeasonList, SeasonTerm,
 };
 
 #[derive(OpenApi, Debug)]
@@ -28,6 +28,7 @@ use crate::routes::{
         crate::routes::images_batch,
         crate::routes::image,
         crate::routes::cities,
+        crate::routes::seasons,
         crate::routes::rendition
     ),
     components(schemas(
@@ -38,6 +39,7 @@ use crate::routes::{
         CollectionList,
         CollectionDetail,
         SeasonItem,
+        SeasonList,
         SeasonTerm,
         Category,
         Gender,

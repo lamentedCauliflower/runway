@@ -1,0 +1,51 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT season_year AS \"season_year!\",\n                   season_term AS \"season_term!: SeasonTerm\"\n              FROM season_visible\n             ORDER BY season_year DESC, season_term DESC\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "season_year!",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "season_visible",
+            "name": "season_year"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "season_term!: SeasonTerm",
+        "type_info": {
+          "Custom": {
+            "name": "season_term",
+            "kind": {
+              "Enum": [
+                "year_only",
+                "cruise",
+                "spring_summer",
+                "prefall",
+                "fall_winter"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "season_visible",
+            "name": "season_term"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "caab5831a70a3556113f3cbc42047e5a98f7fd65c8551e3c93ce329eb9338248"
+}
