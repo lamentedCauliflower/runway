@@ -351,6 +351,18 @@ VALUES (pg_temp.did('Foxtrot'), pg_temp.admin_id());
 SELECT pg_temp.assert_cover('Foxtrot, after it is Hidden again',
   pg_temp.did('Foxtrot'), NULL);
 
+-- A Designer merged into a Hidden one has no Cover either, at any depth of the
+-- Merge chain, and gets it back when the survivor is unhidden.
+INSERT INTO designer_hidden (designer_id, hidden_by)
+VALUES (pg_temp.did('Golf'), pg_temp.admin_id());
+SELECT pg_temp.assert_cover('Hotel, merged into a Hidden Designer',
+  pg_temp.did('Hotel'), NULL);
+SELECT pg_temp.assert_cover('India, merged two deep into a Hidden Designer',
+  pg_temp.did('India'), NULL);
+DELETE FROM designer_hidden WHERE designer_id = pg_temp.did('Golf');
+SELECT pg_temp.assert_cover('India, after its survivor is unhidden',
+  pg_temp.did('India'), 'i_collection_0');
+
 -- The body of designer_cover, prepared once, so EXPLAIN EXECUTE shows the walk
 -- the function really makes. It is the function body with $1 in place of the
 -- argument.
