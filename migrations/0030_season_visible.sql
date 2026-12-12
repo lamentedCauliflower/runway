@@ -15,8 +15,8 @@
 --     season_year  season_year (0003's smallint domain, 1900 to 2100)
 --     season_term  season_term (0003's enum: year_only, cruise, spring_summer,
 --                  prefall, fall_winter)
---     Both are NOT NULL, inherited from collection, where 0003 declares them
---     NOT NULL.
+--     Both take 0003's NOT NULL columns, so no row of the view has a null in
+--     either attribute.
 --   Candidate keys
 --     {season_year, season_term} is the only candidate key. The loose index
 --     scan below emits each distinct Season of a surviving Collection once,
