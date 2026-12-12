@@ -14,9 +14,11 @@
 -- id is the higher) and the lowest-id tie between two Sources, an unlisted
 -- Image sharing a position with a listed one, a Hidden Image, a Hidden Image
 -- Collection, a Hidden Collection, a Hidden Designer, Images short of a
--- Rendition, a Merge chain two deep, and Collections with no candidate. It then changes those rows -- Hides and
--- Unhides, Merges and Unmerges, a new Rendition and a removed one -- and checks
--- that each trigger moved the stored Cover as the header says. A final loop
+-- Rendition, a Merge chain two deep, and Collections with no candidate. It then
+-- changes those rows through every trigger branch the header names -- Hides and
+-- Unhides, Merges and Unmerges, a new Rendition and a removed one, a moved
+-- Image, Image Collection, Rendition and designer_id, and a changed kind -- and
+-- checks that each moved the stored Cover as the header says. A final loop
 -- compares every Collection's stored Cover with collection_cover_rule. The
 -- last assertions PREPARE the rule's body and EXPLAIN it, as
 -- tests/0021_collection_browse_indexes.sql does, so the walk is shown to use the
@@ -507,6 +509,115 @@ SELECT pg_temp.assert_cover('h_merged, after the Unmerge',
 SELECT pg_temp.assert_cover('h_survivor, after the Unmerge',
   pg_temp.cid('h_survivor'), 'h_survivor_0');
 
+-- A position change moves the Cover: when the position-0 Image moves behind the
+-- next one, that one takes it, and moving it back restores the earlier one. J is
+-- its own fixture because the exclusion constraint gives every listed Image a
+-- distinct position within its Image Collection.
+SELECT pg_temp.add_collection('j_move', 'Bravo', 2022);
+SELECT pg_temp.add_ic('j_move_ic', 'j_move', 'firstview', 'runway');
+SELECT pg_temp.add_image('j_move_first', 'j_move_ic', 0);
+SELECT pg_temp.add_image('j_move_second', 'j_move_ic', 1);
+SELECT pg_temp.assert_cover('j_move, before the move',
+  pg_temp.cid('j_move'), 'j_move_first');
+UPDATE image SET position = 2 WHERE id = pg_temp.iid('j_move_first');
+SELECT pg_temp.assert_cover('j_move, after its Cover moves behind the next Image',
+  pg_temp.cid('j_move'), 'j_move_second');
+SELECT pg_temp.assert_cover_invariant();
+UPDATE image SET position = 0 WHERE id = pg_temp.iid('j_move_first');
+SELECT pg_temp.assert_cover('j_move, after it moves back to position 0',
+  pg_temp.cid('j_move'), 'j_move_first');
+SELECT pg_temp.assert_cover_invariant();
+
+-- A position change on an Image that is not servable and is no Cover
+-- refreshes nothing, and the Cover stays; nor does a later Image become it.
+UPDATE image SET position = 5 WHERE id = pg_temp.iid('a_runway_nofull');
+SELECT pg_temp.assert_cover('a, after an unservable Image moves',
+  pg_temp.cid('a'), 'a_runway_unlisted');
+SELECT pg_temp.assert_cover_invariant();
+UPDATE image SET position = 1 WHERE id = pg_temp.iid('a_runway_nofull');
+
+-- The Cover moving to an Image Collection of another Collection: the old
+-- tree's next candidate takes it, and the new tree takes the Image.
+SELECT pg_temp.add_collection('i_target', 'Alpha', 2017);
+SELECT pg_temp.add_ic('i_target_ic', 'i_target', 'firstview', 'runway');
+UPDATE image
+   SET image_collection_ref =
+         (SELECT ref FROM image_collections WHERE label = 'i_target_ic')
+ WHERE id = pg_temp.iid('a_runway_unlisted');
+SELECT pg_temp.assert_cover('a, after its Cover moves to another Collection',
+  pg_temp.cid('a'), 'a_runway_listed');
+SELECT pg_temp.assert_cover('i_target, after an Image moves in',
+  pg_temp.cid('i_target'), 'a_runway_unlisted');
+SELECT pg_temp.assert_cover_invariant();
+UPDATE image
+   SET image_collection_ref =
+         (SELECT ref FROM image_collections WHERE label = 'a_runway')
+ WHERE id = pg_temp.iid('a_runway_unlisted');
+SELECT pg_temp.assert_cover('a, after its Cover moves back',
+  pg_temp.cid('a'), 'a_runway_unlisted');
+SELECT pg_temp.assert_cover('i_target, after the Image moves out',
+  pg_temp.cid('i_target'), NULL);
+SELECT pg_temp.assert_cover_invariant();
+
+-- A Cover's thumbnail moving to an Image of another Collection's tree: the old
+-- tree takes its next candidate and the receiving Image becomes servable.
+UPDATE rendition SET image_id = pg_temp.iid('g_short_0')
+ WHERE image_id = pg_temp.iid('a_runway_unlisted')
+   AND kind = 'thumbnail'::rendition_kind;
+SELECT pg_temp.assert_cover('a, after its Cover loses its thumbnail',
+  pg_temp.cid('a'), 'a_runway_listed');
+SELECT pg_temp.assert_cover('g_short, after an Image gains a thumbnail',
+  pg_temp.cid('g_short'), 'g_short_0');
+SELECT pg_temp.assert_cover_invariant();
+UPDATE rendition SET image_id = pg_temp.iid('a_runway_unlisted')
+ WHERE image_id = pg_temp.iid('g_short_0')
+   AND kind = 'thumbnail'::rendition_kind;
+SELECT pg_temp.assert_cover('a, after the thumbnail moves back',
+  pg_temp.cid('a'), 'a_runway_unlisted');
+SELECT pg_temp.assert_cover('g_short, after the thumbnail moves away',
+  pg_temp.cid('g_short'), NULL);
+SELECT pg_temp.assert_cover_invariant();
+
+-- A Collection moving to a Hidden Designer loses its Cover, and gets it back
+-- under a visible one.
+UPDATE collection SET designer_id = pg_temp.did('Delta')
+ WHERE id = pg_temp.cid('h_survivor');
+SELECT pg_temp.assert_cover('h_survivor, under a Hidden Designer',
+  pg_temp.cid('h_survivor'), NULL);
+SELECT pg_temp.assert_cover_invariant();
+UPDATE collection SET designer_id = pg_temp.did('Alpha')
+ WHERE id = pg_temp.cid('h_survivor');
+SELECT pg_temp.assert_cover('h_survivor, back under its own Designer',
+  pg_temp.cid('h_survivor'), 'h_survivor_0');
+SELECT pg_temp.assert_cover_invariant();
+
+-- A runway Image Collection becoming another kind reorders the candidates, and
+-- back again.
+UPDATE image_collection SET kind = 'details' WHERE id = pg_temp.icid('a_runway');
+SELECT pg_temp.assert_cover('a, after its runway Image Collection is details',
+  pg_temp.cid('a'), 'a_details_0');
+SELECT pg_temp.assert_cover_invariant();
+UPDATE image_collection SET kind = 'runway' WHERE id = pg_temp.icid('a_runway');
+SELECT pg_temp.assert_cover('a, after it is runway again',
+  pg_temp.cid('a'), 'a_runway_unlisted');
+SELECT pg_temp.assert_cover_invariant();
+
+-- An Image Collection moving to another Collection moves its Images' candidates
+-- with it, refreshing both trees.
+SELECT pg_temp.add_collection('i_empty', 'Alpha', 2016);
+UPDATE image_collection SET collection_id = pg_temp.cid('i_empty')
+ WHERE id = pg_temp.icid('a_position_ic');
+SELECT pg_temp.assert_cover('a_position, after its Image Collection moves away',
+  pg_temp.cid('a_position'), NULL);
+SELECT pg_temp.assert_cover('i_empty, after an Image Collection moves in',
+  pg_temp.cid('i_empty'), 'a_position_at_0');
+SELECT pg_temp.assert_cover_invariant();
+UPDATE image_collection SET collection_id = pg_temp.cid('a_position')
+ WHERE id = pg_temp.icid('a_position_ic');
+SELECT pg_temp.assert_cover('a_position, after it moves back',
+  pg_temp.cid('a_position'), 'a_position_at_0');
+SELECT pg_temp.assert_cover('i_empty, after the Image Collection moves out',
+  pg_temp.cid('i_empty'), NULL);
 SELECT pg_temp.assert_cover_invariant();
 
 -- The body of collection_cover_rule, prepared once, so EXPLAIN EXECUTE shows the
