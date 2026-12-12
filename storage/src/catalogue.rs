@@ -62,6 +62,9 @@ pub struct CatalogueCollection {
     pub gender: Gender,
     /// The City it was shown in, when one is recorded.
     pub city: Option<CatalogueCity>,
+    /// The Image that is its Cover, when the read selected one. The Image
+    /// reads leave it `None`: an Image item's Collection carries no Cover.
+    pub cover: Option<ImageId>,
 }
 
 /// One of a Collection's visible Image Collections.
@@ -522,7 +525,8 @@ impl Storage {
                    c.gender AS "gender!: Gender",
                    ct.id AS "city_id?",
                    ct.name::text AS "city_name",
-                   ct.country::text AS "city_country"
+                   ct.country::text AS "city_country",
+                   collection_cover(c.id) AS "cover_id?"
               FROM collections ch
               JOIN collection c ON c.id = ch.id AND c.merged_into_id IS NULL
               LEFT JOIN collection_city cc ON cc.collection_id = c.id
@@ -555,6 +559,7 @@ impl Storage {
                 category: row.category,
                 gender: row.gender,
                 city: city(row.city_id, row.city_name, row.city_country),
+                cover: row.cover_id.map(ImageId::new),
             })
             .collect();
         Ok(Some(DesignerWithCollections {
@@ -641,7 +646,8 @@ impl Storage {
                    ch.name AS "designer_name!",
                    ct.id AS "city_id?",
                    ct.name::text AS "city_name",
-                   ct.country::text AS "city_country"
+                   ct.country::text AS "city_country",
+                   collection_cover(p.id) AS "cover_id?"
               FROM page p
               JOIN designer_chain ch
                 ON ch.from_id = p.designer_id AND ch.merged_into_id IS NULL
@@ -692,6 +698,7 @@ impl Storage {
                 category: row.category,
                 gender: row.gender,
                 city: city(row.city_id, row.city_name, row.city_country),
+                cover: row.cover_id.map(ImageId::new),
             });
         }
         Ok(CollectionPage { collections, next })
@@ -782,7 +789,8 @@ impl Storage {
                    ch.name AS "designer_name!",
                    ct.id AS "city_id?",
                    ct.name::text AS "city_name",
-                   ct.country::text AS "city_country"
+                   ct.country::text AS "city_country",
+                   collection_cover(c.id) AS "cover_id?"
               FROM collection c
               JOIN designer_chain ch
                 ON ch.from_id = c.designer_id AND ch.merged_into_id IS NULL
@@ -836,6 +844,7 @@ impl Storage {
                 category: row.category,
                 gender: row.gender,
                 city: city(row.city_id, row.city_name, row.city_country),
+                cover: row.cover_id.map(ImageId::new),
             },
             image_collections: image_collections
                 .into_iter()
@@ -1469,6 +1478,7 @@ fn image_from_row(row: ImageRow) -> CatalogueImage {
             category: row.category,
             gender: row.gender,
             city: city(row.city_id, row.city_name, row.city_country),
+            cover: None,
         },
         thumbnail: CatalogueRendition {
             sha256: row.thumbnail_sha256,

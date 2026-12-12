@@ -168,8 +168,9 @@ async fn the_list_is_newest_season_first_with_every_filter() {
             "category": "bridal",
             "gender": "women",
             "city": {"id": paris, "name": "Paris", "country": "France"},
+            "cover": null,
         }),
-        "an item carries its Designer, Season, Category, Gender and City"
+        "an item carries its Designer, Season, Category, Gender, City and a null Cover"
     );
     assert_eq!(
         page["items"][0]["city"],
