@@ -99,7 +99,7 @@ async fn image(api: &Api, id: i64) -> Value {
     response.json().await.expect("a JSON Image")
 }
 
-fn item<'a>(page: &'a Value, id: i64) -> &'a Value {
+fn item(page: &Value, id: i64) -> &Value {
     let list = page["items"]
         .as_array()
         .or_else(|| page["collections"].as_array())
