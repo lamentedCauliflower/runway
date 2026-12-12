@@ -870,7 +870,7 @@ pub struct CityItem {
     pub country: String,
 }
 
-/// One Collection in a list.
+/// A Collection inside an Image item, which carries no Cover.
 #[derive(Debug, serde::Serialize, ToSchema)]
 pub struct CollectionItem {
     /// The database id, which a merged Collection's id resolves to.
