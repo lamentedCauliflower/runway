@@ -147,6 +147,7 @@ async fn a_designer_comes_with_its_visible_collections_newest_season_first() {
                     "category": "ready_to_wear",
                     "gender": "women",
                     "city": {"id": paris, "name": "Paris", "country": "France"},
+                    "cover": null,
                 },
                 {
                     "id": spring,
@@ -155,6 +156,7 @@ async fn a_designer_comes_with_its_visible_collections_newest_season_first() {
                     "category": "ready_to_wear",
                     "gender": "women",
                     "city": null,
+                    "cover": null,
                 },
                 {
                     "id": merged_collection,
@@ -163,6 +165,7 @@ async fn a_designer_comes_with_its_visible_collections_newest_season_first() {
                     "category": "ready_to_wear",
                     "gender": "women",
                     "city": null,
+                    "cover": null,
                 },
                 {
                     "id": older,
@@ -171,6 +174,7 @@ async fn a_designer_comes_with_its_visible_collections_newest_season_first() {
                     "category": "haute_couture",
                     "gender": "men",
                     "city": null,
+                    "cover": null,
                 },
             ],
         })

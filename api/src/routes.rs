@@ -50,7 +50,7 @@ pub struct DesignerDetail {
     #[schema(value_type = i64)]
     pub id: DesignerId,
     pub name: String,
-    pub collections: Vec<CollectionItem>,
+    pub collections: Vec<CollectionWithCover>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -157,11 +157,16 @@ pub async fn designer(
     Ok(Json(DesignerDetail {
         id: found.designer.id,
         name: found.designer.name,
-        collections: found
-            .collections
-            .into_iter()
-            .map(CollectionItem::from)
-            .collect(),
+        collections: {
+            let covers = cover_images(&state, &found.collections).await?;
+            found
+                .collections
+                .into_iter()
+                .map(|collection| {
+                    CollectionWithCover::from_collection(collection, &covers, &state.public_url)
+                })
+                .collect()
+        },
     }))
 }
 
@@ -203,11 +208,14 @@ pub async fn collections(
         .await
         .map_err(|error| ApiError::internal(error.into()))?;
     let next_cursor = page.next.as_ref().map(cursor::encode_collection);
+    let covers = cover_images(&state, &page.collections).await?;
     Ok(Json(CollectionList {
         items: page
             .collections
             .into_iter()
-            .map(CollectionItem::from)
+            .map(|collection| {
+                CollectionWithCover::from_collection(collection, &covers, &state.public_url)
+            })
             .collect(),
         next_cursor,
     }))
@@ -496,7 +504,12 @@ pub async fn collection(
         .await
         .map_err(|error| ApiError::internal(error.into()))?
         .ok_or_else(ApiError::not_found)?;
-    Ok(Json(CollectionDetail::from(detail)))
+    let covers = cover_images(&state, std::slice::from_ref(&detail.collection)).await?;
+    Ok(Json(CollectionDetail::from_detail(
+        detail,
+        &covers,
+        &state.public_url,
+    )))
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -625,6 +638,42 @@ fn designer_item(designer: runway_storage::Designer) -> DesignerItem {
         id: designer.id,
         name: designer.name,
     }
+}
+
+/// The Cover Images of `collections`, read by id in one batch and keyed by id.
+/// An id the batch no longer returns, because the Image was hidden between the
+/// reads, is simply absent, so its Cover is `null`.
+async fn cover_images(
+    state: &CatalogueState,
+    collections: &[CatalogueCollection],
+) -> Result<HashMap<ImageId, CatalogueImage>, ApiError> {
+    let ids: Vec<ImageId> = collections
+        .iter()
+        .filter_map(|collection| collection.cover)
+        .collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    Ok(state
+        .storage
+        .catalogue_images(&ids)
+        .await
+        .map_err(|error| ApiError::internal(error.into()))?
+        .into_iter()
+        .map(|image| (image.id, image))
+        .collect())
+}
+
+fn cover_item(
+    cover: Option<ImageId>,
+    covers: &HashMap<ImageId, CatalogueImage>,
+    public_url: &str,
+) -> Option<ImageItem> {
+    let id = cover?;
+    covers
+        .get(&id)
+        .cloned()
+        .map(|image| image_item(image, public_url))
 }
 
 pub(crate) fn page_size(value: Option<&str>) -> Result<i64, ApiError> {
@@ -851,7 +900,7 @@ pub struct CityItem {
     pub country: String,
 }
 
-/// One Collection in a list.
+/// A Collection inside an Image item, which carries no Cover.
 #[derive(Debug, serde::Serialize, ToSchema)]
 pub struct CollectionItem {
     /// The database id, which a merged Collection's id resolves to.
@@ -865,10 +914,28 @@ pub struct CollectionItem {
     pub city: Option<CityItem>,
 }
 
+/// One Collection in a list, with its Cover.
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct CollectionWithCover {
+    /// The database id, which a merged Collection's id resolves to.
+    #[schema(value_type = i64)]
+    pub id: CollectionId,
+    pub designer: DesignerItem,
+    pub season: SeasonItem,
+    pub category: Category,
+    pub gender: Gender,
+    /// The City it was shown in, or `null` when the catalogue does not know.
+    pub city: Option<CityItem>,
+    /// The Image that stands for the Collection, or `null` when it has no
+    /// visible Image.
+    #[schema(required = true)]
+    pub cover: Option<ImageItem>,
+}
+
 /// A page of Collections, newest Season first, and where to continue.
 #[derive(Debug, serde::Serialize, ToSchema)]
 pub struct CollectionList {
-    pub items: Vec<CollectionItem>,
+    pub items: Vec<CollectionWithCover>,
     /// The opaque cursor of the next page, or `null` on the last page.
     pub next_cursor: Option<String>,
 }
@@ -892,6 +959,10 @@ pub struct CollectionDetail {
     pub category: Category,
     pub gender: Gender,
     pub city: Option<CityItem>,
+    /// The Image that stands for the Collection, or `null` when it has no
+    /// visible Image.
+    #[schema(required = true)]
+    pub cover: Option<ImageItem>,
     /// The Image Collections of it and of the Collections merged into it.
     pub image_collections: Vec<ImageCollectionItem>,
 }
@@ -980,6 +1051,26 @@ impl From<CatalogueCollection> for CollectionItem {
     }
 }
 
+impl CollectionWithCover {
+    fn from_collection(
+        collection: CatalogueCollection,
+        covers: &HashMap<ImageId, CatalogueImage>,
+        public_url: &str,
+    ) -> Self {
+        let cover = cover_item(collection.cover, covers, public_url);
+        let item = CollectionItem::from(collection);
+        Self {
+            id: item.id,
+            designer: item.designer,
+            season: item.season,
+            category: item.category,
+            gender: item.gender,
+            city: item.city,
+            cover,
+        }
+    }
+}
+
 impl From<CatalogueCity> for CityItem {
     fn from(city: CatalogueCity) -> Self {
         Self {
@@ -999,8 +1090,13 @@ impl From<CollectionImageCollection> for ImageCollectionItem {
     }
 }
 
-impl From<CatalogueCollectionDetail> for CollectionDetail {
-    fn from(detail: CatalogueCollectionDetail) -> Self {
+impl CollectionDetail {
+    fn from_detail(
+        detail: CatalogueCollectionDetail,
+        covers: &HashMap<ImageId, CatalogueImage>,
+        public_url: &str,
+    ) -> Self {
+        let cover = cover_item(detail.collection.cover, covers, public_url);
         let item = CollectionItem::from(detail.collection);
         Self {
             id: item.id,
@@ -1009,6 +1105,7 @@ impl From<CatalogueCollectionDetail> for CollectionDetail {
             category: item.category,
             gender: item.gender,
             city: item.city,
+            cover,
             image_collections: detail
                 .image_collections
                 .into_iter()
