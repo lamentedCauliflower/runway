@@ -342,8 +342,8 @@ async fn designers_inside_collection_and_image_items_carry_no_cover() {
     );
 
     let designer_page = designer_detail(&api, designer).await;
-    assert!(
-        designer_page["cover"]["id"] == image_id,
+    assert_eq!(
+        designer_page["cover"]["id"], image_id,
         "the Designer detail itself carries its Cover: {designer_page}"
     );
     assert!(
