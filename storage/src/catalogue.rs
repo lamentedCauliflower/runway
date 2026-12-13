@@ -732,6 +732,34 @@ impl Storage {
             .collect())
     }
 
+    /// Every Season that has a visible Collection, newest first. The view
+    /// `season_visible` owns which Seasons those are, so this read adds no
+    /// visibility rule of its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
+    pub async fn catalogue_seasons(&self) -> Result<Vec<Season>, Error> {
+        let rows = sqlx::query!(
+            r#"
+            SELECT season_year AS "season_year!",
+                   season_term AS "season_term!: SeasonTerm"
+              FROM season_visible
+             ORDER BY season_year DESC, season_term DESC
+            "#
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Error::database("reading the Seasons"))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| Season {
+                year: row.season_year,
+                term: row.season_term,
+            })
+            .collect())
+    }
+
     /// One Collection, its id resolved through the Merge chain, with its
     /// visible Image Collections. `None` when the id names no visible
     /// Collection, merging a Hidden one included.

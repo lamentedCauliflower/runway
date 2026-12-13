@@ -446,6 +446,36 @@ pub async fn cities(State(state): State<CatalogueState>) -> Result<Json<CityList
     }))
 }
 
+/// Every Season that has a visible Collection, newest first, so a UI can
+/// offer the filter. The list is unpaged: the schema bounds it to at most
+/// 1,005 Seasons.
+#[utoipa::path(
+    get,
+    path = "/v1/seasons",
+    responses(
+        (status = 200, body = SeasonList),
+        (status = 401, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+    )
+)]
+pub async fn seasons(State(state): State<CatalogueState>) -> Result<Json<SeasonList>, ApiError> {
+    let seasons = state
+        .storage
+        .catalogue_seasons()
+        .await
+        .map_err(|error| ApiError::internal(error.into()))?;
+    Ok(Json(SeasonList {
+        items: seasons
+            .into_iter()
+            .map(|season| SeasonItem {
+                year: season.year,
+                term: season.term.into(),
+            })
+            .collect(),
+        next_cursor: None,
+    }))
+}
+
 /// One Collection with its visible Image Collections. A merged id answers
 /// with the survivor; an unknown or Hidden id answers 404.
 #[utoipa::path(
@@ -942,6 +972,14 @@ pub struct CollectionDetail {
 pub struct CityList {
     pub items: Vec<CityItem>,
     /// Always `null`: the Cities are never paged.
+    pub next_cursor: Option<String>,
+}
+
+/// Every Season that has a visible Collection, and where to continue.
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct SeasonList {
+    pub items: Vec<SeasonItem>,
+    /// Always `null`: the Seasons are never paged.
     pub next_cursor: Option<String>,
 }
 
