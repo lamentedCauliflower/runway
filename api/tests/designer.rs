@@ -30,7 +30,7 @@ async fn a_misspelt_query_finds_the_designer_first() {
     let page = designer_search_page(&client(), &api, KEY, "chanell", 25, None).await;
     assert_eq!(
         page["items"][0],
-        json!({"id": chanel, "name": "Chanel"}),
+        json!({"id": chanel, "name": "Chanel", "cover": null}),
         "the closest name comes first: {page}"
     );
     assert!(
@@ -139,6 +139,7 @@ async fn a_designer_comes_with_its_visible_collections_newest_season_first() {
         json!({
             "id": chanel,
             "name": "Chanel",
+            "cover": null,
             "collections": [
                 {
                     "id": fall,

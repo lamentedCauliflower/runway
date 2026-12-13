@@ -32,8 +32,8 @@ async fn a_key_lists_the_surviving_visible_designers() {
     assert_eq!(
         page["items"],
         serde_json::json!([
-            {"id": chanel, "name": "Chanel"},
-            {"id": dior, "name": "Dior"},
+            {"id": chanel, "name": "Chanel", "cover": null},
+            {"id": dior, "name": "Dior", "cover": null},
         ])
     );
     assert!(page["next_cursor"].is_null(), "one page holds them all");

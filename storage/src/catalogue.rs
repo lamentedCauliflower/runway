@@ -249,12 +249,21 @@ pub struct DesignerPosition {
     pub id: DesignerId,
 }
 
+/// One surviving, visible Designer with the Image that is its Cover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogueDesigner {
+    /// The Designer.
+    pub designer: Designer,
+    /// The Image that is its Cover, or `None` when it has none.
+    pub cover: Option<ImageId>,
+}
+
 /// One page of surviving, visible Designers, in normalised name order, and
 /// the position to continue after when there are more.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesignerPage {
     /// The page's Designers.
-    pub designers: Vec<Designer>,
+    pub designers: Vec<CatalogueDesigner>,
     /// Where to continue after this page, when there are more.
     pub next: Option<DesignerPosition>,
 }
@@ -275,7 +284,7 @@ pub struct DesignerSearchPosition {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DesignerSearchPage {
     /// The page's Designers, closest first.
-    pub designers: Vec<Designer>,
+    pub designers: Vec<CatalogueDesigner>,
     /// Where to continue after this page, when there are more.
     pub next: Option<DesignerSearchPosition>,
 }
@@ -286,6 +295,8 @@ pub struct DesignerSearchPage {
 pub struct DesignerWithCollections {
     /// The Designer.
     pub designer: Designer,
+    /// The Image that is its Cover, or `None` when it has none.
+    pub cover: Option<ImageId>,
     /// Its visible Collections and those of every Designer merged into it.
     pub collections: Vec<CatalogueCollection>,
 }
@@ -347,7 +358,8 @@ impl Storage {
             r#"
             SELECT d.id AS "id!",
                    d.name::text AS "name!",
-                   normalise_name(d.name) AS "normalised_name!"
+                   normalise_name(d.name) AS "normalised_name!",
+                   designer_cover(d.id) AS "cover_id?"
               FROM designer d
              WHERE d.merged_into_id IS NULL
                AND NOT EXISTS (
@@ -379,9 +391,12 @@ impl Storage {
             None
         };
         for row in rows {
-            designers.push(Designer {
-                id: DesignerId::new(row.id),
-                name: row.name,
+            designers.push(CatalogueDesigner {
+                designer: Designer {
+                    id: DesignerId::new(row.id),
+                    name: row.name,
+                },
+                cover: row.cover_id.map(ImageId::new),
             });
         }
         Ok(DesignerPage { designers, next })
@@ -414,7 +429,8 @@ impl Storage {
             SELECT d.id AS "id!",
                    d.name::text AS "name!",
                    normalise_name(d.name) AS "normalised_name!",
-                   normalise_name(d.name) <-> normalise_name($1::text) AS "distance!"
+                   normalise_name(d.name) <-> normalise_name($1::text) AS "distance!",
+                   designer_cover(d.id) AS "cover_id?"
               FROM designer d
              WHERE d.merged_into_id IS NULL
                AND NOT EXISTS (
@@ -454,9 +470,12 @@ impl Storage {
             None
         };
         for row in rows {
-            designers.push(Designer {
-                id: DesignerId::new(row.id),
-                name: row.name,
+            designers.push(CatalogueDesigner {
+                designer: Designer {
+                    id: DesignerId::new(row.id),
+                    name: row.name,
+                },
+                cover: row.cover_id.map(ImageId::new),
             });
         }
         Ok(DesignerSearchPage { designers, next })
@@ -486,7 +505,8 @@ impl Storage {
                   JOIN chain ON d.id = chain.merged_into_id
             )
             SELECT d.id AS "id!",
-                   d.name::text AS "name!"
+                   d.name::text AS "name!",
+                   designer_cover($1) AS "cover_id?"
               FROM designer d
              WHERE d.id = (SELECT id FROM chain WHERE merged_into_id IS NULL)
                AND designer_visible($1)
@@ -499,6 +519,7 @@ impl Storage {
         let Some(designer) = designer else {
             return Ok(None);
         };
+        let cover = designer.cover_id.map(ImageId::new);
 
         let rows = sqlx::query!(
             r#"
@@ -564,6 +585,7 @@ impl Storage {
             .collect();
         Ok(Some(DesignerWithCollections {
             designer,
+            cover,
             collections,
         }))
     }
