@@ -7,8 +7,9 @@ use axum::http::header::{self, HeaderValue};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use runway_storage::catalogue::{
-    CatalogueCity, CatalogueCollection, CatalogueCollectionDetail, CatalogueImage,
-    CatalogueRendition, CollectionFilter, CollectionImageCollection, ImageFeedFilter,
+    CatalogueCity, CatalogueCollection, CatalogueCollectionDetail, CatalogueDesigner,
+    CatalogueImage, CatalogueRendition, CollectionFilter, CollectionImageCollection,
+    ImageFeedFilter,
 };
 use runway_storage::{CityId, CollectionId, DesignerId, ImageCollectionId, ImageId};
 use std::collections::HashMap;
@@ -35,10 +36,24 @@ pub struct DesignerItem {
     pub name: String,
 }
 
+/// One Designer in a list, with its Cover.
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct DesignerWithCover {
+    /// The database id, which a merged Designer's id resolves to.
+    #[schema(value_type = i64)]
+    pub id: DesignerId,
+    /// The Designer's name as the catalogue stores it.
+    pub name: String,
+    /// The Image that stands for the Designer, or `null` when it has no visible
+    /// Collection with one.
+    #[schema(required = true)]
+    pub cover: Option<ImageItem>,
+}
+
 /// A page of Designers and where to continue.
 #[derive(Debug, serde::Serialize, ToSchema)]
 pub struct DesignerList {
-    pub items: Vec<DesignerItem>,
+    pub items: Vec<DesignerWithCover>,
     /// The opaque cursor of the next page, or `null` on the last page.
     pub next_cursor: Option<String>,
 }
@@ -50,6 +65,10 @@ pub struct DesignerDetail {
     #[schema(value_type = i64)]
     pub id: DesignerId,
     pub name: String,
+    /// The Image that stands for the Designer, or `null` when it has no visible
+    /// Collection with one.
+    #[schema(required = true)]
+    pub cover: Option<ImageItem>,
     pub collections: Vec<CollectionWithCover>,
 }
 
@@ -102,7 +121,16 @@ pub async fn designers(
                 .await
                 .map_err(|error| ApiError::internal(error.into()))?;
             let next_cursor = page.next.as_ref().map(cursor::encode_designer_search);
-            let items = page.designers.into_iter().map(designer_item).collect();
+            let covers = cover_images(
+                &state,
+                page.designers.iter().filter_map(|designer| designer.cover),
+            )
+            .await?;
+            let items = page
+                .designers
+                .into_iter()
+                .map(|designer| designer_with_cover(designer, &covers, &state.public_url))
+                .collect();
             (items, next_cursor)
         }
         None => {
@@ -117,7 +145,16 @@ pub async fn designers(
                 .await
                 .map_err(|error| ApiError::internal(error.into()))?;
             let next_cursor = page.next.as_ref().map(cursor::encode_designer);
-            let items = page.designers.into_iter().map(designer_item).collect();
+            let covers = cover_images(
+                &state,
+                page.designers.iter().filter_map(|designer| designer.cover),
+            )
+            .await?;
+            let items = page
+                .designers
+                .into_iter()
+                .map(|designer| designer_with_cover(designer, &covers, &state.public_url))
+                .collect();
             (items, next_cursor)
         }
     };
@@ -154,19 +191,26 @@ pub async fn designer(
     else {
         return Err(ApiError::not_found());
     };
+    let covers = cover_images(
+        &state,
+        found
+            .collections
+            .iter()
+            .filter_map(|collection| collection.cover)
+            .chain(found.cover),
+    )
+    .await?;
     Ok(Json(DesignerDetail {
         id: found.designer.id,
         name: found.designer.name,
-        collections: {
-            let covers = cover_images(&state, &found.collections).await?;
-            found
-                .collections
-                .into_iter()
-                .map(|collection| {
-                    CollectionWithCover::from_collection(collection, &covers, &state.public_url)
-                })
-                .collect()
-        },
+        cover: cover_item(found.cover, &covers, &state.public_url),
+        collections: found
+            .collections
+            .into_iter()
+            .map(|collection| {
+                CollectionWithCover::from_collection(collection, &covers, &state.public_url)
+            })
+            .collect(),
     }))
 }
 
@@ -208,7 +252,13 @@ pub async fn collections(
         .await
         .map_err(|error| ApiError::internal(error.into()))?;
     let next_cursor = page.next.as_ref().map(cursor::encode_collection);
-    let covers = cover_images(&state, &page.collections).await?;
+    let covers = cover_images(
+        &state,
+        page.collections
+            .iter()
+            .filter_map(|collection| collection.cover),
+    )
+    .await?;
     Ok(Json(CollectionList {
         items: page
             .collections
@@ -504,7 +554,7 @@ pub async fn collection(
         .await
         .map_err(|error| ApiError::internal(error.into()))?
         .ok_or_else(ApiError::not_found)?;
-    let covers = cover_images(&state, std::slice::from_ref(&detail.collection)).await?;
+    let covers = cover_images(&state, detail.collection.cover).await?;
     Ok(Json(CollectionDetail::from_detail(
         detail,
         &covers,
@@ -633,24 +683,26 @@ fn rendition_item(rendition: CatalogueRendition, public_url: &str) -> ImageRendi
     }
 }
 
-fn designer_item(designer: runway_storage::Designer) -> DesignerItem {
-    DesignerItem {
-        id: designer.id,
-        name: designer.name,
+fn designer_with_cover(
+    designer: CatalogueDesigner,
+    covers: &HashMap<ImageId, CatalogueImage>,
+    public_url: &str,
+) -> DesignerWithCover {
+    DesignerWithCover {
+        id: designer.designer.id,
+        name: designer.designer.name,
+        cover: cover_item(designer.cover, covers, public_url),
     }
 }
 
-/// The Cover Images of `collections`, read by id in one batch and keyed by id.
+/// The Cover Images of `ids`, read by id in one batch and keyed by id.
 /// An id the batch no longer returns, because the Image was hidden between the
 /// reads, is simply absent, so its Cover is `null`.
 async fn cover_images(
     state: &CatalogueState,
-    collections: &[CatalogueCollection],
+    ids: impl IntoIterator<Item = ImageId>,
 ) -> Result<HashMap<ImageId, CatalogueImage>, ApiError> {
-    let ids: Vec<ImageId> = collections
-        .iter()
-        .filter_map(|collection| collection.cover)
-        .collect();
+    let ids: Vec<ImageId> = ids.into_iter().collect();
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
