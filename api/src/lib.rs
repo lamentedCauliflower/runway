@@ -29,6 +29,7 @@ mod find;
 mod openapi;
 mod request;
 mod routes;
+pub use request::StatementLayer;
 mod settings;
 mod shutdown;
 mod templates;
