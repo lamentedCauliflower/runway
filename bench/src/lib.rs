@@ -749,6 +749,7 @@ impl Catalogue<'_> {
             .bind(byte_size)
             .bind(width)
             .bind(height)
+            .bind("image/jpeg")
             .execute(&mut *conn)
             .await
             .context("recording the requested rendition's stored object")?;
@@ -2037,27 +2038,59 @@ async fn cleanup_resources(services: &Services, resources: &Resources) -> Result
         .await
         .context("closing the cleanup connection")?;
 
-    let credentials = Credentials::new(
-        &services.access_key,
-        services.secret_key.expose_secret(),
-        None,
-        None,
-        "runway-bench",
-    );
-    let config = aws_sdk_s3::Config::builder()
-        .behavior_version_latest()
-        .region(Region::new("us-east-1"))
-        .endpoint_url(&services.s3_endpoint)
-        .force_path_style(true)
-        .credentials_provider(credentials)
-        .build();
-    let s3 = aws_sdk_s3::Client::from_conf(config);
+    let s3 = services.s3_client();
+    empty_bucket(&s3, bucket).await?;
     if let Err(err) = s3.delete_bucket().bucket(bucket).send().await
         && err
             .raw_response()
             .is_none_or(|response| response.status().as_u16() != 404)
     {
         return Err(err).with_context(|| format!("deleting the bench bucket {bucket}"));
+    }
+    Ok(())
+}
+
+async fn empty_bucket(s3: &aws_sdk_s3::Client, bucket: &str) -> Result<()> {
+    let mut token: Option<String> = None;
+    loop {
+        let mut request = s3.list_objects_v2().bucket(bucket);
+        if let Some(token) = &token {
+            request = request.continuation_token(token);
+        }
+        let page = match request.send().await {
+            Ok(page) => page,
+            Err(err)
+                if err
+                    .raw_response()
+                    .is_some_and(|response| response.status().as_u16() == 404) =>
+            {
+                return Ok(());
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("listing the bench bucket {bucket}"));
+            }
+        };
+        let keys: Vec<String> = page
+            .contents()
+            .iter()
+            .filter_map(|object| object.key().map(str::to_string))
+            .collect();
+        for key in keys {
+            s3.delete_object()
+                .bucket(bucket)
+                .key(&key)
+                .send()
+                .await
+                .with_context(|| format!("deleting the bench object {key}"))?;
+        }
+        if page.is_truncated() == Some(true) {
+            token = page.next_continuation_token().map(str::to_string);
+            if token.is_none() {
+                break;
+            }
+        } else {
+            break;
+        }
     }
     Ok(())
 }
