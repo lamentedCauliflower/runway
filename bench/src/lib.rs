@@ -1101,6 +1101,7 @@ impl VariantResult {
     }
 }
 
+#[derive(Debug)]
 struct ConditionInput<'a> {
     repo: &'a Path,
     args: &'a Args,
