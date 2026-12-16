@@ -303,13 +303,13 @@ impl Bench {
 
         let seed_started = Instant::now();
         let s3 = self.services.s3_client();
-        seed_catalogue(
-            &pool,
-            self.args.seed,
-            self.counts,
-            &s3,
-            &self.resources.bucket,
-        )
+        seed_catalogue(SeedTarget {
+            pool: &pool,
+            seed: self.args.seed,
+            counts: self.counts,
+            s3: &s3,
+            bucket: &self.resources.bucket,
+        })
         .await?;
         let seeding_time = seed_started.elapsed();
         Ok(Seeded { pool, seeding_time })
@@ -855,13 +855,23 @@ impl Catalogue<'_> {
     }
 }
 
-async fn seed_catalogue(
-    pool: &PgPool,
+#[derive(Debug)]
+struct SeedTarget<'a> {
+    pool: &'a PgPool,
     seed: i64,
     counts: Counts,
-    s3: &aws_sdk_s3::Client,
-    bucket: &str,
-) -> Result<Counts> {
+    s3: &'a aws_sdk_s3::Client,
+    bucket: &'a str,
+}
+
+async fn seed_catalogue(target: SeedTarget<'_>) -> Result<Counts> {
+    let SeedTarget {
+        pool,
+        seed,
+        counts,
+        s3,
+        bucket,
+    } = target;
     let seed_text = seed.to_string();
     let source_id = seed_source(pool).await?;
     let catalogue = Catalogue {
@@ -1208,65 +1218,63 @@ impl Variant {
         let filters = context.filters;
         let base = self.deep_base().unwrap_or(self);
         let mut pairs: Vec<(&str, String)> = Vec::new();
-        match base {
-            Self::DesignersFirstPage => {
-                path_with_pairs("/v1/designers", &mut pairs, cursor, page_size)
-            }
+        let path = match base {
+            Self::DesignersFirstPage => "/v1/designers".to_string(),
             Self::DesignersSearchFirstPage => {
                 pairs.push(("q", filters.q.clone()));
-                path_with_pairs("/v1/designers", &mut pairs, cursor, page_size)
+                "/v1/designers".to_string()
             }
-            Self::CollectionsFirstPage => {
-                path_with_pairs("/v1/collections", &mut pairs, cursor, page_size)
+            Self::CollectionsFirstPage => "/v1/collections".to_string(),
+            Self::ImageCollectionImagesFirstPage => {
+                format!("/v1/image-collections/{}/images", filters.image_collection)
             }
-            Self::ImageCollectionImagesFirstPage => path_with_pairs(
-                &format!("/v1/image-collections/{}/images", filters.image_collection),
-                &mut pairs,
-                cursor,
-                page_size,
-            ),
             Self::ImagesNewestFirstPage => {
                 pairs.push(("order", "newest".to_string()));
-                path_with_pairs("/v1/images", &mut pairs, cursor, page_size)
+                "/v1/images".to_string()
             }
             Self::ImagesShuffledFirstPage => {
                 pairs.push(("order", "shuffle".to_string()));
                 pairs.push(("seed", context.seed.to_string()));
-                path_with_pairs("/v1/images", &mut pairs, cursor, page_size)
+                "/v1/images".to_string()
             }
             Self::ImagesFilterDesigner => {
                 pairs.push(("order", "newest".to_string()));
                 pairs.push(("designer", filters.designer.to_string()));
-                path_with_pairs("/v1/images", &mut pairs, cursor, page_size)
+                "/v1/images".to_string()
             }
             Self::ImagesFilterSeason => {
                 pairs.push(("order", "newest".to_string()));
                 pairs.push(("season_year", filters.season_year.to_string()));
                 pairs.push(("season_term", filters.season_term.clone()));
-                path_with_pairs("/v1/images", &mut pairs, cursor, page_size)
+                "/v1/images".to_string()
             }
             Self::ImagesFilterCategory => {
                 pairs.push(("order", "newest".to_string()));
                 pairs.push(("category", filters.category.clone()));
-                path_with_pairs("/v1/images", &mut pairs, cursor, page_size)
+                "/v1/images".to_string()
             }
             Self::ImagesFilterGender => {
                 pairs.push(("order", "newest".to_string()));
                 pairs.push(("gender", filters.gender.clone()));
-                path_with_pairs("/v1/images", &mut pairs, cursor, page_size)
+                "/v1/images".to_string()
             }
             Self::ImagesFilterCity => {
                 pairs.push(("order", "newest".to_string()));
                 pairs.push(("city", filters.city.to_string()));
-                path_with_pairs("/v1/images", &mut pairs, cursor, page_size)
+                "/v1/images".to_string()
             }
             Self::ImagesFilterKind => {
                 pairs.push(("order", "newest".to_string()));
                 pairs.push(("kind", filters.kind.clone()));
-                path_with_pairs("/v1/images", &mut pairs, cursor, page_size)
+                "/v1/images".to_string()
             }
             _ => unreachable!("only list variants have a list path"),
-        }
+        };
+        path_with_pairs(ListPath {
+            path: &path,
+            pairs,
+            page: PagePosition { cursor, page_size },
+        })
     }
 
     fn url(self, context: &MeasurementContext<'_>, request: u64) -> String {
@@ -1296,16 +1304,21 @@ impl Variant {
             ),
             Self::CollectionDetail => format!(
                 "{base}/v1/collections/{}",
-                pick_id(
-                    context.seed,
-                    "collection",
+                pick_id(PickId {
+                    seed: context.seed,
+                    label: "collection",
                     request,
-                    context.counts.collections
-                )
+                    count: context.counts.collections,
+                })
             ),
             Self::ImageDetail => format!(
                 "{base}/v1/images/{}",
-                pick_id(context.seed, "image", request, context.counts.images)
+                pick_id(PickId {
+                    seed: context.seed,
+                    label: "image",
+                    request,
+                    count: context.counts.images,
+                })
             ),
             Self::ImagesBatch => {
                 let ids = context
@@ -1330,23 +1343,33 @@ impl Variant {
     }
 }
 
-fn path_with_pairs(
-    path: &str,
-    pairs: &mut Vec<(&str, String)>,
-    cursor: Option<&str>,
+#[derive(Debug, Clone, Copy)]
+struct PagePosition<'a> {
+    cursor: Option<&'a str>,
     page_size: Option<i64>,
-) -> String {
-    if let Some(cursor) = cursor {
+}
+
+#[derive(Debug)]
+struct ListPath<'a> {
+    path: &'a str,
+    pairs: Vec<(&'a str, String)>,
+    page: PagePosition<'a>,
+}
+
+fn path_with_pairs(request: ListPath<'_>) -> String {
+    let ListPath { path, pairs, page } = request;
+    let mut pairs = pairs;
+    if let Some(cursor) = page.cursor {
         pairs.push(("cursor", cursor.to_string()));
     }
-    if let Some(page_size) = page_size {
+    if let Some(page_size) = page.page_size {
         pairs.push(("page_size", page_size.to_string()));
     }
     let mut url = reqwest::Url::parse(&format!("http://bench.invalid{path}"))
         .expect("the fixed path is a valid URL");
     {
         let mut query = url.query_pairs_mut();
-        for (key, value) in pairs.iter() {
+        for (key, value) in &pairs {
             query.append_pair(key, value);
         }
     }
@@ -1394,7 +1417,21 @@ fn seeded_index(seed: i64, label: &str, len: usize) -> usize {
     usize::try_from(u64::from_be_bytes(bytes) % len).expect("the index fits in usize")
 }
 
-fn pick_id(seed: i64, label: &str, request: u64, count: i64) -> i64 {
+#[derive(Debug, Clone, Copy)]
+struct PickId<'a> {
+    seed: i64,
+    label: &'a str,
+    request: u64,
+    count: i64,
+}
+
+fn pick_id(pick: PickId<'_>) -> i64 {
+    let PickId {
+        seed,
+        label,
+        request,
+        count,
+    } = pick;
     let digest = Sha256::digest(format!("{seed}:{label}:{request}").as_bytes());
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&digest[..8]);
@@ -1404,11 +1441,21 @@ fn pick_id(seed: i64, label: &str, request: u64, count: i64) -> i64 {
 }
 
 fn pick_designer(seed: i64, request: u64, designers: i64) -> i64 {
-    pick_id(seed, "designer", request, designers)
+    pick_id(PickId {
+        seed,
+        label: "designer",
+        request,
+        count: designers,
+    })
 }
 
 fn pick_rendition_image(seed: i64, images: i64) -> i64 {
-    pick_id(seed, "rendition-image", 0, images)
+    pick_id(PickId {
+        seed,
+        label: "rendition-image",
+        request: 0,
+        count: images,
+    })
 }
 
 fn seeded_batch_ids(seed: i64, images: i64) -> Vec<i64> {
@@ -1543,7 +1590,12 @@ async fn filter_values(pool: &PgPool, seed: i64, counts: Counts) -> Result<Filte
         .context("a Designer name has a searchable word")?
         .to_string();
 
-    let image_collection = pick_id(seed, "image-collection", 0, counts.image_collections);
+    let image_collection = pick_id(PickId {
+        seed,
+        label: "image-collection",
+        request: 0,
+        count: counts.image_collections,
+    });
     let rendition_image = pick_rendition_image(seed, counts.images);
     Ok(FilterValues {
         q,
