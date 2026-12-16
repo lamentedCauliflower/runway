@@ -1,0 +1,22 @@
+[package]
+name = "runway-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "bench"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+aws-sdk-s3.workspace = true
+chrono.workspace = true
+clap.workspace = true
+reqwest.workspace = true
+runway-storage = { path = "../storage" }
+sha2.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["process", "time"] }
+
+[dev-dependencies]

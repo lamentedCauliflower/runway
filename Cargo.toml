@@ -1,5 +1,6 @@
 [workspace]
-members = ["api", "storage", "worker"]
+members = ["api", "bench", "storage", "worker"]
+default-members = ["api", "storage", "worker"]
 resolver = "3"
 
 [workspace.package]

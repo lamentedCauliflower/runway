@@ -2588,6 +2588,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "runway-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aws-sdk-s3",
+ "chrono",
+ "clap",
+ "reqwest",
+ "runway-storage",
+ "sha2",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "runway-storage"
 version = "0.1.0"
 dependencies = [
