@@ -17,7 +17,7 @@ use axum::response::Response;
 use http_body::{Frame, SizeHint};
 
 /// The router's name, as the request log line reports it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct RouterName(pub &'static str);
 
 /// The measuring middleware, outermost on each router's shared layers.
@@ -37,11 +37,11 @@ pub(crate) async fn measure(
 
     let future = MeasuredFuture {
         inner: Box::pin(next.run(request)),
-        cpu_ns: cpu_ns.clone(),
+        cpu_ns: Arc::clone(&cpu_ns),
     };
     let mut response = future.await;
 
-    let head_cpu_ns = cpu_ns.load(Ordering::Relaxed);
+    let head_cpu_ns = cpu_ns.load(Ordering::SeqCst);
     let head_wall_ns = started.elapsed().as_nanos() as u64;
     // Database Time goes beside cpu when it is measured.
     let timing = format!(
@@ -55,7 +55,7 @@ pub(crate) async fn measure(
     );
 
     let (parts, body) = response.into_parts();
-    let cost = Arc::new(RequestCost {
+    let cost = RequestCost {
         router,
         method,
         route,
@@ -63,7 +63,7 @@ pub(crate) async fn measure(
         started,
         cpu_ns,
         logged: AtomicBool::new(false),
-    });
+    };
     let body = Body::new(MeasuredBody {
         inner: Box::pin(body),
         cost,
@@ -71,6 +71,7 @@ pub(crate) async fn measure(
     Response::from_parts(parts, body)
 }
 
+#[derive(Debug)]
 struct RequestCost {
     router: &'static str,
     method: Method,
@@ -83,11 +84,11 @@ struct RequestCost {
 
 impl RequestCost {
     fn log(&self) {
-        if self.logged.swap(true, Ordering::AcqRel) {
+        if self.logged.swap(true, Ordering::SeqCst) {
             return;
         }
         let wall_us = self.started.elapsed().as_micros() as u64;
-        let cpu_us = self.cpu_ns.load(Ordering::Relaxed) / 1000;
+        let cpu_us = self.cpu_ns.load(Ordering::SeqCst) / 1000;
         tracing::info!(
             target: "runway_api::request",
             step = "request",
@@ -104,6 +105,7 @@ impl RequestCost {
     }
 }
 
+#[derive(Debug)]
 struct MeasuredFuture<F> {
     inner: Pin<Box<F>>,
     cpu_ns: Arc<AtomicU64>,
@@ -117,14 +119,15 @@ impl<F: Future> Future for MeasuredFuture<F> {
         let before = thread_cpu_ns();
         let output = this.inner.as_mut().poll(cx);
         let after = thread_cpu_ns();
-        this.cpu_ns.fetch_add(after - before, Ordering::Relaxed);
+        this.cpu_ns.fetch_add(after - before, Ordering::SeqCst);
         output
     }
 }
 
+#[derive(Debug)]
 struct MeasuredBody {
     inner: Pin<Box<Body>>,
-    cost: Arc<RequestCost>,
+    cost: RequestCost,
 }
 
 impl http_body::Body for MeasuredBody {
@@ -139,9 +142,7 @@ impl http_body::Body for MeasuredBody {
         let before = thread_cpu_ns();
         let output = this.inner.as_mut().poll_frame(cx);
         let after = thread_cpu_ns();
-        this.cost
-            .cpu_ns
-            .fetch_add(after - before, Ordering::Relaxed);
+        this.cost.cpu_ns.fetch_add(after - before, Ordering::SeqCst);
         if matches!(&output, Poll::Ready(None | Some(Err(_)))) {
             this.cost.log();
         }
@@ -169,7 +170,8 @@ fn thread_cpu_ns() -> u64 {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    // CLOCK_THREAD_CPUTIME_ID is always present on Linux.
+    // SAFETY: `time` is a valid, uniquely borrowed write destination and
+    // `CLOCK_THREAD_CPUTIME_ID` is a supported clock on Linux.
     unsafe {
         libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time);
     }

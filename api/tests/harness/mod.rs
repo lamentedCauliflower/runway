@@ -230,7 +230,8 @@ impl Api {
         let mut child = command.spawn().expect("the runway-api binary starts");
         let stdout = child.stdout.take().expect("the runway-api stdout");
         let logs = Arc::new(Mutex::new(Vec::new()));
-        let reader_logs = logs.clone();
+        let reader_logs = Arc::clone(&logs);
+        // Detached: it drains stdout until the child closes it, which ends the task.
         tokio::spawn(async move {
             let mut lines = tokio::io::BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
