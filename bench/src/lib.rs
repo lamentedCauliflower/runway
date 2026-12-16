@@ -51,7 +51,7 @@ const DB_BUDGET_MS: f64 = 10.0;
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "bench",
-    about = "Seed a catalogue, measure the Designers and write a report"
+    about = "Seed a catalogue, measure every Catalogue API endpoint and write a report"
 )]
 pub struct Args {
     /// The catalogue seed; the same seed and scale produce the same catalogue.
@@ -60,7 +60,7 @@ pub struct Args {
     /// The fraction of firstVIEW's catalogue size to seed (1 is about 8M Images).
     #[arg(long, default_value_t = 0.25)]
     pub scale: f64,
-    /// Where to write the Markdown report (default: `docs/benchmark/<date>-designers.md`).
+    /// Where to write the Markdown report (default: `docs/benchmark/<date>-catalogue-api.md`).
     #[arg(long)]
     pub out: Option<PathBuf>,
     /// Write the report to a temporary path and omit the Request Budget verdict.
