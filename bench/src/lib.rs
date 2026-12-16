@@ -263,7 +263,9 @@ impl Bench {
         let key = seed_client(&seeded.pool, self.args.seed).await?;
         self.prepare_postgres().await?;
         let clk_tck = cpu::clock_ticks_per_second()?;
-        let clock_read = cpu::clock_read_cost(CLOCK_READ_LOOP)?;
+        let clock_read = tokio::task::spawn_blocking(|| cpu::clock_read_cost(CLOCK_READ_LOOP))
+            .await
+            .context("joining the clock read cost measurement")??;
         let conditions = conditions(&ConditionInput {
             repo: &self.repo,
             args: &self.args,
@@ -1199,10 +1201,18 @@ async fn cpu_snapshot(context: &MeasurementContext<'_>) -> Result<(u64, u64)> {
     Ok((api, postgres))
 }
 
-fn cpu_ms_per_request(ticks: u64, clk_tck: u64, requests: u64) -> f64 {
-    f64_from(ticks) * 1000.0 / (f64_from(clk_tck) * f64_from(requests))
+#[derive(Debug, Clone, Copy)]
+struct CpuTicks {
+    ticks: u64,
+    clk_tck: u64,
+    requests: u64,
 }
 
+fn cpu_ms_per_request(cpu: CpuTicks) -> f64 {
+    f64_from(cpu.ticks) * 1000.0 / (f64_from(cpu.clk_tck) * f64_from(cpu.requests))
+}
+
+#[derive(Debug)]
 struct TimedRequest {
     cpu_ms: f64,
     db_ms: f64,
@@ -1314,16 +1324,16 @@ async fn measure_variant(
         );
     }
     let mean_cpu_ms = cpu.iter().sum::<f64>() / f64_from(MEASURED_REQUESTS);
-    let process_cpu_ms = cpu_ms_per_request(
-        api_after.saturating_sub(api_before),
-        context.clk_tck,
-        MEASURED_REQUESTS,
-    );
-    let postgres_cpu_ms = cpu_ms_per_request(
-        postgres_after.saturating_sub(postgres_before),
-        context.clk_tck,
-        MEASURED_REQUESTS,
-    );
+    let process_cpu_ms = cpu_ms_per_request(CpuTicks {
+        ticks: api_after.saturating_sub(api_before),
+        clk_tck: context.clk_tck,
+        requests: MEASURED_REQUESTS,
+    });
+    let postgres_cpu_ms = cpu_ms_per_request(CpuTicks {
+        ticks: postgres_after.saturating_sub(postgres_before),
+        clk_tck: context.clk_tck,
+        requests: MEASURED_REQUESTS,
+    });
     let statements = u32::try_from(statements).context("the total statement count fits in u32")?;
     let measured_requests =
         u32::try_from(MEASURED_REQUESTS).expect("the fixed measured request count fits in u32");
