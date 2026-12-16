@@ -1077,13 +1077,12 @@ async fn cleanup_resources(services: &Services, database: &str, bucket: &str) ->
         .credentials_provider(credentials)
         .build();
     let s3 = aws_sdk_s3::Client::from_conf(config);
-    if let Err(err) = s3.delete_bucket().bucket(bucket).send().await {
-        if !err
+    if let Err(err) = s3.delete_bucket().bucket(bucket).send().await
+        && !err
             .raw_response()
             .is_some_and(|response| response.status().as_u16() == 404)
-        {
-            return Err(err).with_context(|| format!("deleting the bench bucket {bucket}"));
-        }
+    {
+        return Err(err).with_context(|| format!("deleting the bench bucket {bucket}"));
     }
     Ok(())
 }
@@ -1164,7 +1163,7 @@ mod tests {
             statements_per_request: 4.0,
         };
         let conditions = vec![("Commit".to_string(), "abc123".to_string())];
-        let normal = render_report(&conditions, &[result.clone()], true).unwrap();
+        let normal = render_report(&conditions, std::slice::from_ref(&result), true).unwrap();
         assert!(normal.contains("| GET /v1/designers |"));
         assert!(normal.contains("| within |"));
         let smoke = render_report(&conditions, &[result], false).unwrap();
