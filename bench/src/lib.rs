@@ -402,7 +402,11 @@ impl Bench {
             .execute(&mut admin)
             .await
             .with_context(|| format!("creating the bench database {database}"))?;
-        for setting in ["SET synchronous_commit = off", "SET work_mem = '64MB'"] {
+        for setting in [
+            "SET synchronous_commit = off",
+            "SET work_mem = '64MB'",
+            "SET jit = off",
+        ] {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "ALTER DATABASE {database} {setting}"
             )))
@@ -939,6 +943,44 @@ impl Catalogue<'_> {
         Ok(())
     }
 
+    // Renditions are inserted while every Collection is Hidden so the Cover
+    // triggers do not refresh a Collection's Cover once per Image. Unhiding
+    // afterwards refreshes each Collection's Cover once.
+    async fn hide_all_collections(&self) -> Result<()> {
+        sqlx::query(
+            r"
+        INSERT INTO collection_hidden (collection_id, hidden_by)
+        SELECT c.id, $1
+          FROM collection c
+         WHERE c.merged_into_id IS NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM collection_hidden h WHERE h.collection_id = c.id
+           )
+        ",
+        )
+        .bind(self.admin_id)
+        .execute(self.pool)
+        .await
+        .context("hiding all Collections while seeding Renditions")?;
+        Ok(())
+    }
+
+    async fn restore_hidden_collections(&self) -> Result<()> {
+        sqlx::query(
+            r"
+        DELETE FROM collection_hidden h
+         USING collection c
+         WHERE h.collection_id = c.id
+           AND (hashint8extended(c.id, $1 + 1006) & 1023) >= 31
+        ",
+        )
+        .bind(self.seed)
+        .execute(self.pool)
+        .await
+        .context("restoring the hidden Collections after seeding Renditions")?;
+        Ok(())
+    }
+
     async fn seed_images(&self) -> Result<()> {
         sqlx::query(
             r"
@@ -967,23 +1009,19 @@ impl Catalogue<'_> {
         OVERRIDING SYSTEM VALUE
         SELECT e.image_id,
                e.source_id,
-               'img-' || e.image_id::text || '-' || substr(encode(x.h, 'hex'), 1, 16),
-               'https://bench.example/images/' || e.image_id::text || '-'
-                   || substr(encode(x.h, 'hex'), 1, 16),
+               'img-' || lpad(e.image_id::text, 10, '0') || '-' || $3::text,
+               'https://bench.example/images/' || lpad(e.image_id::text, 10, '0')
+                   || '-' || $3::text,
                e.ref,
                e.pos,
-               get_byte(x.h, 16)::int % 100 >= 5,
+               (hashint8extended(e.image_id::bigint, $3 + 1009) & 1023) >= 52,
                '2026-01-01T00:00:00Z'::timestamptz
           FROM expanded e
-          CROSS JOIN LATERAL (
-              SELECT sha256(convert_to(
-                  $2::text || ':image:' || e.image_id::text, 'UTF8'
-              )) AS h
-          ) x
         ",
         )
         .bind(self.shape.image_collection_images.as_slice())
         .bind(self.seed_text)
+        .bind(self.seed)
         .execute(self.pool)
         .await
         .context("seeding Images")?;
@@ -1023,16 +1061,19 @@ impl Catalogue<'_> {
                END,
                'image/jpeg'
           FROM generate_series(1::bigint, $1::bigint) AS g(n)
-          CROSS JOIN (VALUES ('full'::text), ('thumbnail'::text)) AS k(kind)
+          CROSS JOIN (VALUES ('full'::text, 0::bigint), ('thumbnail'::text, 1::bigint)) AS k(kind, ord)
           CROSS JOIN LATERAL (
-              SELECT sha256(convert_to(
-                  $2::text || ':object:' || k.kind || ':' || g.n::text, 'UTF8'
-              )) AS h
+              SELECT int8send($3::bigint) || int8send(g.n * 2 + k.ord)
+                     || decode(md5(convert_to(
+                         $2::text || ':object:' || k.kind || ':' || g.n::text, 'UTF8'
+                     )), 'hex') AS h
           ) x
+          ORDER BY g.n, k.ord
         ",
         )
         .bind(self.counts.images)
         .bind(self.seed_text)
+        .bind(self.seed)
         .execute(self.pool)
         .await
         .context("seeding stored objects")?;
@@ -1052,20 +1093,20 @@ impl Catalogue<'_> {
     }
 
     async fn seed_renditions(&self) -> Result<()> {
-        // Full Renditions first, so no Image is servable while they fire the
-        // trigger. Then thumbnails in Image id order, which is position order
-        // within each Image Collection, so the first Image is the Cover before
-        // the rest fire the trigger.
         sqlx::query(
             r"
         INSERT INTO rendition (image_id, kind, sha256)
         SELECT g.n,
                'full'::rendition_kind,
-               sha256(convert_to($2::text || ':object:full:' || g.n::text, 'UTF8'))
+               int8send($2::bigint) || int8send(g.n * 2)
+                   || decode(md5(convert_to(
+                       $3::text || ':object:full:' || g.n::text, 'UTF8'
+                   )), 'hex')
           FROM generate_series(1::bigint, $1::bigint) AS g(n)
         ",
         )
         .bind(self.counts.images)
+        .bind(self.seed)
         .bind(self.seed_text)
         .execute(self.pool)
         .await
@@ -1076,12 +1117,16 @@ impl Catalogue<'_> {
         INSERT INTO rendition (image_id, kind, sha256)
         SELECT g.n,
                'thumbnail'::rendition_kind,
-               sha256(convert_to($2::text || ':object:thumbnail:' || g.n::text, 'UTF8'))
+               int8send($2::bigint) || int8send(g.n * 2 + 1)
+                   || decode(md5(convert_to(
+                       $3::text || ':object:thumbnail:' || g.n::text, 'UTF8'
+                   )), 'hex')
           FROM generate_series(1::bigint, $1::bigint) AS g(n)
          ORDER BY g.n
         ",
         )
         .bind(self.counts.images)
+        .bind(self.seed)
         .bind(self.seed_text)
         .execute(self.pool)
         .await
@@ -1473,7 +1518,9 @@ async fn seed_catalogue(pool: &PgPool, seed: i64, scale: f64, counts: Counts) ->
     catalogue.seed_images().await?;
     catalogue.seed_stored_objects().await?;
     catalogue.analyze_before_renditions().await?;
+    catalogue.hide_all_collections().await?;
     catalogue.seed_renditions().await?;
+    catalogue.restore_hidden_collections().await?;
     catalogue.advance_sequences().await?;
     catalogue.vacuum().await?;
     catalogue.verify_counts().await?;
