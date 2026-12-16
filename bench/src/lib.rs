@@ -87,6 +87,199 @@ fn scaled(base: i64, scale: f64) -> i64 {
     ((base as f64 * scale).round() as i64).max(1)
 }
 
+/// The per-Designer and per-Image-Collection row counts: derived from the seed
+/// and scale, summing to `Counts`, and shaped like firstVIEW's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Shape {
+    /// Image Collections of each Designer, indexed by `id - 1`.
+    designer_image_collections: Vec<i64>,
+    /// Collections of each Designer, indexed by `id - 1`.
+    designer_collections: Vec<i64>,
+    /// Images of each Image Collection, indexed by `id - 1`.
+    image_collection_images: Vec<i64>,
+}
+
+impl Shape {
+    fn new(seed: i64, args_scale: f64, counts: Counts) -> Result<Self> {
+        let designers = usize::try_from(counts.designers).context("designer count fits usize")?;
+        let image_collections = usize::try_from(counts.image_collections)
+            .context("Image Collection count fits usize")?;
+
+        let mut designer_image_collections = vec![1_i64; designers];
+        if designers > 0 {
+            let chanel = ((285.0 * args_scale).round() as i64).max(1);
+            let chanel = chanel.min(counts.image_collections - (counts.designers - 1));
+            designer_image_collections[0] = chanel;
+            if designers > 1 {
+                let weights: Vec<i64> = (1..designers)
+                    .map(|index| designer_weight(seed, index + 1))
+                    .collect();
+                let extra = counts.image_collections - counts.designers - (chanel - 1);
+                let allocated = allocate_proportional(seed, "designer-images", &weights, extra);
+                for (index, extra) in allocated.into_iter().enumerate() {
+                    designer_image_collections[index + 1] = 1 + extra;
+                }
+            }
+        }
+
+        let collection_extra = counts.collections - counts.designers;
+        let collection_weights: Vec<i64> = designer_image_collections
+            .iter()
+            .map(|&count| (count - 1).max(0))
+            .collect();
+        let allocated = allocate_proportional(
+            seed,
+            "designer-collections",
+            &collection_weights,
+            collection_extra,
+        );
+        let designer_collections: Vec<i64> = allocated.into_iter().map(|extra| 1 + extra).collect();
+
+        let image_collection_images = image_counts(seed, counts.images, image_collections)?;
+
+        debug_assert_eq!(
+            designer_image_collections.iter().sum::<i64>(),
+            counts.image_collections
+        );
+        debug_assert_eq!(designer_collections.iter().sum::<i64>(), counts.collections);
+        debug_assert_eq!(image_collection_images.iter().sum::<i64>(), counts.images);
+        for (ic, &collections) in designer_image_collections.iter().zip(&designer_collections) {
+            debug_assert!(collections >= 1 && collections <= *ic);
+        }
+        Ok(Self {
+            designer_image_collections,
+            designer_collections,
+            image_collection_images,
+        })
+    }
+}
+
+fn digest(seed: i64, domain: &str, row: i64) -> [u8; 32] {
+    let hash = Sha256::digest(format!("{seed}:{domain}:{row}").as_bytes());
+    let mut bytes = [0_u8; 32];
+    bytes.copy_from_slice(&hash);
+    bytes
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a 53-bit integer is represented exactly by f64"
+)]
+fn unit(seed: i64, domain: &str, row: i64) -> f64 {
+    let bytes = digest(seed, domain, row);
+    let mut head = [0_u8; 8];
+    head.copy_from_slice(&bytes[..8]);
+    let value = u64::from_be_bytes(head) >> 11;
+    value as f64 / (1_u64 << 53) as f64
+}
+
+fn digest_tie(seed: i64, domain: &str, index: usize) -> u64 {
+    let row = i64::try_from(index).expect("an index fits in i64");
+    let bytes = digest(seed, domain, row);
+    let mut head = [0_u8; 8];
+    head.copy_from_slice(&bytes[..8]);
+    u64::from_be_bytes(head)
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Designer ids and weights are small positive numbers"
+)]
+fn designer_weight(seed: i64, designer_id: usize) -> i64 {
+    let base = 1.0 + 284.0 / (designer_id as f64).powf(0.515);
+    let variation = 0.75 + 0.5 * unit(seed, "designer-weight", designer_id as i64);
+    ((base * variation * 1000.0).round() as i64).max(1)
+}
+
+/// Split `extra` whole rows over `weights` by proportional allocation, giving
+/// the remainders to the largest fractional parts (ties broken by hash).
+fn allocate_proportional(seed: i64, domain: &str, weights: &[i64], extra: i64) -> Vec<i64> {
+    let mut allocated = vec![0_i64; weights.len()];
+    if weights.is_empty() || extra <= 0 {
+        return allocated;
+    }
+    let total_weight: i128 = weights.iter().map(|&weight| i128::from(weight)).sum();
+    if total_weight <= 0 {
+        return allocated;
+    }
+    let extra = i128::from(extra);
+    let mut remainders = Vec::with_capacity(weights.len());
+    let mut used = 0_i128;
+    for (index, &weight) in weights.iter().enumerate() {
+        let numerator = extra * i128::from(weight);
+        let base = numerator / total_weight;
+        let remainder = numerator % total_weight;
+        allocated[index] = i64::try_from(base).expect("the share fits in i64");
+        used += base;
+        remainders.push((remainder, index));
+    }
+    let mut order: Vec<usize> = (0..weights.len()).collect();
+    order.sort_by(|&left, &right| {
+        remainders[right]
+            .0
+            .cmp(&remainders[left].0)
+            .then_with(|| digest_tie(seed, domain, left).cmp(&digest_tie(seed, domain, right)))
+    });
+    let leftover = usize::try_from(extra - used).expect("the leftover is non-negative");
+    for &index in order.iter().take(leftover) {
+        allocated[index] += 1;
+    }
+    allocated
+}
+
+/// 20 to about 400 Images per Image Collection, skewed low (mean about 143),
+/// adjusted to sum exactly to `total`.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Image and Image Collection counts are small positive numbers"
+)]
+fn image_counts(seed: i64, total: i64, image_collections: usize) -> Result<Vec<i64>> {
+    if image_collections == 0 {
+        bail!("the catalogue needs at least one Image Collection");
+    }
+    let n = i64::try_from(image_collections).context("Image Collection count fits i64")?;
+    let min = if total >= 20 * n {
+        20
+    } else {
+        (total / n).max(1)
+    };
+    let mean = total as f64 / n as f64;
+    let spread = ((mean - min as f64) * 3.0).max(0.0);
+    let mut counts = Vec::with_capacity(image_collections);
+    for index in 0..image_collections {
+        let row = i64::try_from(index + 1).context("Image Collection index fits i64")?;
+        let u = unit(seed, "image-count", row);
+        let count = min + (spread * u * u).floor() as i64;
+        counts.push(count.clamp(min, 400_i64.max(min)));
+    }
+    let mut difference = total - counts.iter().sum::<i64>();
+    let start = usize::try_from(
+        digest_tie(seed, "image-count-adjust", 0) % u64::try_from(n).expect("n is positive"),
+    )
+    .expect("the start index fits usize");
+    let mut offset = 0_usize;
+    let max = 400_i64.max(min);
+    while difference != 0 {
+        let index = (start + offset) % image_collections;
+        if difference > 0 && counts[index] < max {
+            counts[index] += 1;
+            difference -= 1;
+        } else if difference < 0 && counts[index] > min {
+            counts[index] -= 1;
+            difference += 1;
+        }
+        offset += 1;
+        if offset > image_collections.saturating_mul(1000) {
+            bail!("could not adjust Image counts to sum to {total}");
+        }
+    }
+    Ok(counts)
+}
+
 /// Postgres and `RustFS` as devenv exports them.
 struct Services {
     pg_host: String,
@@ -186,6 +379,7 @@ struct Seeded {
 struct ApiRun<'a> {
     db_url: &'a str,
     key: &'a str,
+    designer_ids: &'a [i64],
 }
 
 /// One benchmark run's inputs and resources.
@@ -215,6 +409,14 @@ impl Bench {
         let db_url = database_url(&self.services, &self.resources.database);
         let seeded = self.seed_database(&db_url).await?;
         let key = seed_client(&seeded.pool, self.args.seed).await?;
+        let designer_ids: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM designer WHERE designer_visible(id) ORDER BY id")
+                .fetch_all(&seeded.pool)
+                .await
+                .context("reading the visible Designers")?;
+        if designer_ids.is_empty() {
+            bail!("the seeded catalogue has no visible Designer");
+        }
         let conditions = conditions(&ConditionInput {
             repo: &self.repo,
             args: &self.args,
@@ -226,6 +428,7 @@ impl Bench {
             .measure_api(&ApiRun {
                 db_url: &db_url,
                 key: &key,
+                designer_ids: &designer_ids,
             })
             .await;
         seeded.pool.close().await;
@@ -264,7 +467,7 @@ impl Bench {
             .context("opening the bench database pool")?;
 
         let seed_started = Instant::now();
-        seed_catalogue(&pool, self.args.seed, self.counts).await?;
+        seed_catalogue(&pool, self.args.seed, self.args.scale, self.counts).await?;
         let seeding_time = seed_started.elapsed();
         Ok(Seeded { pool, seeding_time })
     }
@@ -287,7 +490,7 @@ impl Bench {
             base_url: &api.base_url,
             key: run.key,
             seed: self.args.seed,
-            designers: self.counts.designers,
+            designer_ids: run.designer_ids,
         })
         .await;
         let stopped = api.stop().await;
@@ -372,11 +575,72 @@ async fn seed_source(pool: &PgPool) -> Result<i16> {
         .context("seeding the Source")
 }
 
+/// The Cities the synthetic catalogue presents in, about firstVIEW's 54.
+const CITY_PAIRS: [(&str, &str); 54] = [
+    ("France", "Paris"),
+    ("France", "Lyon"),
+    ("Italy", "Milan"),
+    ("Italy", "Rome"),
+    ("Italy", "Florence"),
+    ("England", "London"),
+    ("USA", "New York"),
+    ("USA", "Los Angeles"),
+    ("USA", "Miami"),
+    ("Japan", "Tokyo"),
+    ("Japan", "Kyoto"),
+    ("Spain", "Madrid"),
+    ("Spain", "Barcelona"),
+    ("Germany", "Berlin"),
+    ("Germany", "Munich"),
+    ("Belgium", "Antwerp"),
+    ("Belgium", "Brussels"),
+    ("Netherlands", "Amsterdam"),
+    ("Denmark", "Copenhagen"),
+    ("Sweden", "Stockholm"),
+    ("Norway", "Oslo"),
+    ("Switzerland", "Zurich"),
+    ("Switzerland", "Geneva"),
+    ("Austria", "Vienna"),
+    ("Portugal", "Lisbon"),
+    ("Brazil", "Sao Paulo"),
+    ("Brazil", "Rio de Janeiro"),
+    ("Mexico", "Mexico City"),
+    ("Canada", "Toronto"),
+    ("Canada", "Montreal"),
+    ("Australia", "Sydney"),
+    ("Australia", "Melbourne"),
+    ("New Zealand", "Auckland"),
+    ("China", "Shanghai"),
+    ("China", "Beijing"),
+    ("South Korea", "Seoul"),
+    ("India", "Mumbai"),
+    ("India", "New Delhi"),
+    ("Singapore", "Singapore"),
+    ("Thailand", "Bangkok"),
+    ("Indonesia", "Jakarta"),
+    ("Malaysia", "Kuala Lumpur"),
+    ("Turkey", "Istanbul"),
+    ("Russia", "Moscow"),
+    ("Poland", "Warsaw"),
+    ("Czechia", "Prague"),
+    ("Greece", "Athens"),
+    ("Hungary", "Budapest"),
+    ("Romania", "Bucharest"),
+    ("Argentina", "Buenos Aires"),
+    ("Chile", "Santiago"),
+    ("South Africa", "Cape Town"),
+    ("South Africa", "Johannesburg"),
+    ("Peru", "Lima"),
+];
+
 #[derive(Debug)]
 struct Catalogue<'a> {
     pool: &'a PgPool,
+    seed: i64,
     seed_text: &'a str,
     source_id: i16,
+    admin_id: i64,
+    shape: &'a Shape,
     counts: Counts,
 }
 
@@ -391,7 +655,10 @@ impl Catalogue<'_> {
             r"
         INSERT INTO designer (id, name) OVERRIDING SYSTEM VALUE
         SELECT g.n,
-               'House ' || lpad(g.n::text, 6, '0') || ' ' || substr(encode(x.h, 'hex'), 1, 8)
+               CASE WHEN g.n = 1 THEN 'Chanel'
+                    ELSE 'House ' || lpad(g.n::text, 6, '0') || ' '
+                         || substr(encode(x.h, 'hex'), 1, 8)
+               END
           FROM generate_series(1::bigint, $1::bigint) AS g(n)
           CROSS JOIN LATERAL (
               SELECT sha256(convert_to($2::text || ':designer:' || g.n::text, 'UTF8')) AS h
@@ -416,6 +683,29 @@ impl Catalogue<'_> {
         tx.commit().await.context("committing the Designer seed")
     }
 
+    async fn merge_designers(&self) -> Result<()> {
+        sqlx::query(
+            r"
+        WITH losers AS (
+            SELECT d.id,
+                   (hashint8extended(d.id, $1 + 1001) & 2147483647) % (d.id - 1) + 1 AS target
+              FROM designer d
+             WHERE d.id > 1
+               AND (hashint8extended(d.id, $1 + 1001) & 1023) < 31
+        )
+        UPDATE designer d
+           SET merged_into_id = losers.target
+          FROM losers
+         WHERE d.id = losers.id
+        ",
+        )
+        .bind(self.seed)
+        .execute(self.pool)
+        .await
+        .context("merging some Designers")?;
+        Ok(())
+    }
+
     async fn seed_collections(&self) -> Result<()> {
         let mut tx = self
             .pool
@@ -424,26 +714,44 @@ impl Catalogue<'_> {
             .context("starting the Collection seed")?;
         sqlx::query(
             r"
+        WITH counts AS (
+            SELECT ord::bigint AS designer_id,
+                   cnt,
+                   coalesce(sum(cnt) OVER (
+                       ORDER BY ord ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                   ), 0) AS before
+              FROM unnest($1::bigint[]) WITH ORDINALITY AS u(cnt, ord)
+        ),
+        expanded AS (
+            SELECT c.designer_id,
+                   g.n AS seq,
+                   c.before + g.n + 1 AS id,
+                   ((get_byte(x.h, 0)::int * 256 + get_byte(x.h, 1)::int) % 1560
+                    + g.n * 97) % 1560 AS slot
+              FROM counts c
+              CROSS JOIN LATERAL generate_series(0, c.cnt - 1) AS g(n)
+              CROSS JOIN LATERAL (
+                  SELECT sha256(convert_to(
+                      $2::text || ':collection-offset:' || c.designer_id::text, 'UTF8'
+                  )) AS h
+              ) x
+        )
         INSERT INTO collection
             (id, designer_id, season_year, season_term, category, gender)
         OVERRIDING SYSTEM VALUE
-        SELECT g.n,
-               ((g.n - 1) % $1::bigint) + 1,
-               (2000 + (get_byte(x.h, 0)::int % 27))::smallint,
+        SELECT id,
+               designer_id,
+               1989 + (slot / 40),
                (ARRAY['year_only', 'cruise', 'spring_summer', 'prefall', 'fall_winter'])
-                   [1 + (get_byte(x.h, 1)::int % 5)]::season_term,
+                   [1 + ((slot / 8) % 5)]::season_term,
                (ARRAY['ready_to_wear', 'haute_couture', 'swim', 'bridal'])
-                   [1 + ((((g.n - 1) / $1::bigint) % 4)::int)]::category,
-               (ARRAY['women', 'men'])[1 + (get_byte(x.h, 2)::int % 2)]::gender
-          FROM generate_series(1::bigint, $2::bigint) AS g(n)
-          CROSS JOIN LATERAL (
-              SELECT sha256(convert_to($3::text || ':collection:' || g.n::text, 'UTF8')) AS h
-          ) x
-         ORDER BY g.n
+                   [1 + ((slot / 2) % 4)]::category,
+               (ARRAY['women', 'men'])[1 + (slot % 2)]::gender
+          FROM expanded
+         ORDER BY id
         ",
         )
-        .bind(self.counts.designers)
-        .bind(self.counts.collections)
+        .bind(self.shape.designer_collections.as_slice())
         .bind(self.seed_text)
         .execute(&mut *tx)
         .await
@@ -460,32 +768,115 @@ impl Catalogue<'_> {
         tx.commit().await.context("committing the Collection seed")
     }
 
+    async fn seed_cities(&self) -> Result<()> {
+        for &(country, name) in &CITY_PAIRS {
+            sqlx::query("INSERT INTO city (country, name) VALUES ($1, $2)")
+                .bind(country)
+                .bind(name)
+                .execute(self.pool)
+                .await
+                .with_context(|| format!("seeding city {name}"))?;
+        }
+        Ok(())
+    }
+
+    async fn seed_collection_cities(&self) -> Result<()> {
+        sqlx::query(
+            r"
+        INSERT INTO collection_city (collection_id, city_id)
+        SELECT c.id,
+               1 + (get_byte(x.h, 0)::int * 256 + get_byte(x.h, 1)::int) % 54
+          FROM collection c
+          CROSS JOIN LATERAL (
+              SELECT sha256(convert_to(
+                  $1::text || ':collection-city:' || c.id::text, 'UTF8'
+              )) AS h
+          ) x
+         WHERE get_byte(x.h, 2)::int % 100 >= 5
+        ",
+        )
+        .bind(self.seed_text)
+        .execute(self.pool)
+        .await
+        .context("seeding Collection Cities")?;
+        Ok(())
+    }
+
+    async fn merge_collections(&self) -> Result<()> {
+        sqlx::query(
+            r"
+        WITH losers AS (
+            SELECT c.id,
+                   (hashint8extended(c.id, $1 + 1004) & 2147483647) % (c.id - 1) + 1 AS target
+              FROM collection c
+             WHERE c.id > 1
+               AND (hashint8extended(c.id, $1 + 1004) & 1023) < 31
+        )
+        UPDATE collection c
+           SET merged_into_id = losers.target
+          FROM losers
+         WHERE c.id = losers.id
+        ",
+        )
+        .bind(self.seed)
+        .execute(self.pool)
+        .await
+        .context("merging some Collections")?;
+        Ok(())
+    }
+
     async fn seed_image_collections(&self) -> Result<()> {
         sqlx::query(
             r"
+        WITH d AS (
+            SELECT ord::bigint AS designer_id,
+                   ic_cnt,
+                   col_cnt,
+                   coalesce(sum(col_cnt) OVER (
+                       ORDER BY ord ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                   ), 0) AS col_before
+              FROM unnest($1::bigint[], $2::bigint[])
+                   WITH ORDINALITY AS u(ic_cnt, col_cnt, ord)
+        ),
+        expanded AS (
+            SELECT d.designer_id,
+                   g.n,
+                   d.col_before + 1 + ((g.n - 1) % d.col_cnt) AS collection_id,
+                   CASE
+                       WHEN g.n <= d.col_cnt THEN 'runway'::image_collection_kind
+                       ELSE (ARRAY['details', 'atmosphere', 'backstage', 'lookbook'])
+                           [1 + ((g.n - 1 - d.col_cnt) % 4)]::image_collection_kind
+                   END AS kind
+              FROM d
+              CROSS JOIN LATERAL generate_series(1, d.ic_cnt) AS g(n)
+        ),
+        numbered AS (
+            SELECT row_number() OVER (ORDER BY designer_id, n) AS id,
+                   collection_id,
+                   kind
+              FROM expanded
+        )
         INSERT INTO image_collection (id, source_id, ref, url, collection_id, kind)
         OVERRIDING SYSTEM VALUE
-        SELECT g.n,
-               $1::smallint,
-               'ic-' || g.n::text || '-' || substr(encode(x.h, 'hex'), 1, 16),
-               'https://bench.example/image-collections/' || g.n::text || '-'
+        SELECT n.id,
+               $3::smallint,
+               'ic-' || n.id::text || '-' || substr(encode(x.h, 'hex'), 1, 16),
+               'https://bench.example/image-collections/' || n.id::text || '-'
                    || substr(encode(x.h, 'hex'), 1, 16),
-               ((g.n - 1) % $2::bigint) + 1,
-               CASE
-                   WHEN g.n <= $2::bigint THEN 'runway'::image_collection_kind
-                   ELSE (ARRAY['details', 'atmosphere', 'backstage', 'lookbook'])
-                       [1 + (((g.n - 1 - $2::bigint) % 4)::int)]::image_collection_kind
-               END
-          FROM generate_series(1::bigint, $3::bigint) AS g(n)
+               n.collection_id,
+               n.kind
+          FROM numbered n
           CROSS JOIN LATERAL (
-              SELECT sha256(convert_to($4::text || ':image_collection:' || g.n::text, 'UTF8')) AS h
+              SELECT sha256(convert_to(
+                  $4::text || ':image_collection:' || n.id::text, 'UTF8'
+              )) AS h
           ) x
-         ORDER BY g.n
+         ORDER BY n.id
         ",
         )
+        .bind(self.shape.designer_image_collections.as_slice())
+        .bind(self.shape.designer_collections.as_slice())
         .bind(self.source_id)
-        .bind(self.counts.collections)
-        .bind(self.counts.image_collections)
         .bind(self.seed_text)
         .execute(self.pool)
         .await
@@ -493,86 +884,120 @@ impl Catalogue<'_> {
         Ok(())
     }
 
-    async fn seed_image_tree(&self) -> Result<()> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .context("starting the catalogue bulk seed")?;
-        self.bulk_load_image_tree(&mut tx).await?;
-        self.rebuild_covers(&mut tx).await?;
-        tx.commit()
-            .await
-            .context("committing the catalogue bulk seed")
-    }
+    async fn hide_records(&self) -> Result<()> {
+        sqlx::query(
+            r"
+        INSERT INTO designer_hidden (designer_id, hidden_by)
+        SELECT d.id, $2
+          FROM designer d
+         WHERE d.merged_into_id IS NULL
+           AND (hashint8extended(d.id, $1 + 1003) & 1023) < 31
+        ",
+        )
+        .bind(self.seed)
+        .bind(self.admin_id)
+        .execute(self.pool)
+        .await
+        .context("hiding some Designers")?;
 
-    async fn bulk_load_image_tree(&self, conn: &mut PgConnection) -> Result<()> {
-        // The per-row Cover triggers rescan Collections for every Image and
-        // Rendition and took over 15 minutes at scale 0.01; bulk-load with them
-        // off, then rebuild each surviving Collection's Cover once with the
-        // schema's own refresh function.
-        sqlx::query("ALTER TABLE image DISABLE TRIGGER collection_cover_image")
-            .execute(&mut *conn)
-            .await
-            .context("disabling the Image Cover trigger")?;
-        sqlx::query("ALTER TABLE rendition DISABLE TRIGGER collection_cover_rendition")
-            .execute(&mut *conn)
-            .await
-            .context("disabling the Rendition Cover trigger")?;
+        sqlx::query(
+            r"
+        INSERT INTO collection_hidden (collection_id, hidden_by)
+        SELECT c.id, $2
+          FROM collection c
+         WHERE c.merged_into_id IS NULL
+           AND (hashint8extended(c.id, $1 + 1006) & 1023) < 31
+        ",
+        )
+        .bind(self.seed)
+        .bind(self.admin_id)
+        .execute(self.pool)
+        .await
+        .context("hiding some Collections")?;
 
-        self.insert_images(conn).await?;
-        self.insert_stored_objects(conn).await?;
-        sqlx::query("ANALYZE collection, image_collection, image")
-            .execute(&mut *conn)
-            .await
-            .context("analysing before seeding Renditions")?;
-        self.insert_renditions(conn).await?;
-
-        sqlx::query("ALTER TABLE image ENABLE TRIGGER collection_cover_image")
-            .execute(&mut *conn)
-            .await
-            .context("enabling the Image Cover trigger")?;
-        sqlx::query("ALTER TABLE rendition ENABLE TRIGGER collection_cover_rendition")
-            .execute(&mut *conn)
-            .await
-            .context("enabling the Rendition Cover trigger")?;
+        sqlx::query(
+            r"
+        INSERT INTO image_collection_hidden (image_collection_id, hidden_by)
+        SELECT ic.id, $2
+          FROM image_collection ic
+         WHERE (hashint8extended(ic.id, $1 + 1007) & 1023) < 31
+        ",
+        )
+        .bind(self.seed)
+        .bind(self.admin_id)
+        .execute(self.pool)
+        .await
+        .context("hiding some Image Collections")?;
         Ok(())
     }
 
-    async fn insert_images(&self, conn: &mut PgConnection) -> Result<()> {
+    async fn seed_images(&self) -> Result<()> {
         sqlx::query(
             r"
+        WITH ic AS (
+            SELECT ic.id,
+                   ic.source_id,
+                   ic.ref,
+                   u.cnt,
+                   coalesce(sum(u.cnt) OVER (
+                       ORDER BY u.ord ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                   ), 0) AS start_before
+              FROM unnest($1::bigint[]) WITH ORDINALITY AS u(cnt, ord)
+              JOIN image_collection ic ON ic.id = u.ord
+        ),
+        expanded AS (
+            SELECT ic.id AS ic_id,
+                   ic.source_id,
+                   ic.ref,
+                   ic.start_before + 1 + g.pos AS image_id,
+                   g.pos
+              FROM ic
+              CROSS JOIN LATERAL generate_series(0, ic.cnt - 1) AS g(pos)
+        )
         INSERT INTO image
             (id, source_id, ref, url, image_collection_ref, position, listed, last_seen_at)
         OVERRIDING SYSTEM VALUE
-        SELECT g.n,
-               $1::smallint,
-               'img-' || g.n::text || '-' || substr(encode(x.h, 'hex'), 1, 16),
-               'https://bench.example/images/' || g.n::text || '-'
+        SELECT e.image_id,
+               e.source_id,
+               'img-' || e.image_id::text || '-' || substr(encode(x.h, 'hex'), 1, 16),
+               'https://bench.example/images/' || e.image_id::text || '-'
                    || substr(encode(x.h, 'hex'), 1, 16),
-               ic.ref,
-               ((g.n - 1) / $2::bigint)::int,
-               true,
+               e.ref,
+               e.pos,
+               get_byte(x.h, 16)::int % 100 >= 5,
                '2026-01-01T00:00:00Z'::timestamptz
-          FROM generate_series(1::bigint, $3::bigint) AS g(n)
-          JOIN image_collection ic ON ic.id = (((g.n - 1) % $2::bigint) + 1)
+          FROM expanded e
           CROSS JOIN LATERAL (
-              SELECT sha256(convert_to($4::text || ':image:' || g.n::text, 'UTF8')) AS h
+              SELECT sha256(convert_to(
+                  $2::text || ':image:' || e.image_id::text, 'UTF8'
+              )) AS h
           ) x
-         ORDER BY g.n
+         ORDER BY e.image_id
         ",
         )
-        .bind(self.source_id)
-        .bind(self.counts.image_collections)
-        .bind(self.counts.images)
+        .bind(self.shape.image_collection_images.as_slice())
         .bind(self.seed_text)
-        .execute(&mut *conn)
+        .execute(self.pool)
         .await
         .context("seeding Images")?;
+
+        sqlx::query(
+            r"
+        INSERT INTO image_hidden (image_id, hidden_by)
+        SELECT i.id, $2
+          FROM image i
+         WHERE (hashint8extended(i.id, $1 + 1008) & 1023) < 31
+        ",
+        )
+        .bind(self.seed)
+        .bind(self.admin_id)
+        .execute(self.pool)
+        .await
+        .context("hiding some Images")?;
         Ok(())
     }
 
-    async fn insert_stored_objects(&self, conn: &mut PgConnection) -> Result<()> {
+    async fn seed_stored_objects(&self) -> Result<()> {
         sqlx::query(
             r"
         INSERT INTO stored_object (sha256, byte_size, width, height, content_type)
@@ -593,48 +1018,68 @@ impl Catalogue<'_> {
           FROM generate_series(1::bigint, $1::bigint) AS g(n)
           CROSS JOIN (VALUES ('full'::text), ('thumbnail'::text)) AS k(kind)
           CROSS JOIN LATERAL (
-              SELECT sha256(convert_to($2::text || ':object:' || k.kind || ':' || g.n::text, 'UTF8')) AS h
+              SELECT sha256(convert_to(
+                  $2::text || ':object:' || k.kind || ':' || g.n::text, 'UTF8'
+              )) AS h
           ) x
         ",
         )
         .bind(self.counts.images)
         .bind(self.seed_text)
-        .execute(&mut *conn)
+        .execute(self.pool)
         .await
         .context("seeding stored objects")?;
         Ok(())
     }
 
-    async fn insert_renditions(&self, conn: &mut PgConnection) -> Result<()> {
+    async fn analyze_before_renditions(&self) -> Result<()> {
+        sqlx::query(
+            "ANALYZE designer, collection, collection_city, image_collection, image, \
+             rendition, collection_cover, designer_hidden, collection_hidden, \
+             image_collection_hidden, image_hidden",
+        )
+        .execute(self.pool)
+        .await
+        .context("analysing before seeding Renditions")?;
+        Ok(())
+    }
+
+    async fn seed_renditions(&self) -> Result<()> {
+        // Full Renditions first, so no Image is servable while they fire the
+        // trigger. Then thumbnails in Image id order, which is position order
+        // within each Image Collection, so the first Image is the Cover before
+        // the rest fire the trigger.
         sqlx::query(
             r"
         INSERT INTO rendition (image_id, kind, sha256)
         SELECT g.n,
-               k.kind::rendition_kind,
-               sha256(convert_to($2::text || ':object:' || k.kind || ':' || g.n::text, 'UTF8'))
+               'full'::rendition_kind,
+               sha256(convert_to($2::text || ':object:full:' || g.n::text, 'UTF8'))
           FROM generate_series(1::bigint, $1::bigint) AS g(n)
-          CROSS JOIN (VALUES ('full'::text), ('thumbnail'::text)) AS k(kind)
-         ORDER BY g.n, k.kind
+         ORDER BY g.n
         ",
         )
         .bind(self.counts.images)
         .bind(self.seed_text)
-        .execute(&mut *conn)
+        .execute(self.pool)
         .await
-        .context("seeding Renditions")?;
-        Ok(())
-    }
+        .context("seeding full Renditions")?;
 
-    async fn rebuild_covers(&self, conn: &mut PgConnection) -> Result<()> {
         sqlx::query(
-            "SELECT refresh_collection_cover(id)
-           FROM collection
-          WHERE merged_into_id IS NULL
-          ORDER BY id",
+            r"
+        INSERT INTO rendition (image_id, kind, sha256)
+        SELECT g.n,
+               'thumbnail'::rendition_kind,
+               sha256(convert_to($2::text || ':object:thumbnail:' || g.n::text, 'UTF8'))
+          FROM generate_series(1::bigint, $1::bigint) AS g(n)
+         ORDER BY g.n
+        ",
         )
-        .execute(&mut *conn)
+        .bind(self.counts.images)
+        .bind(self.seed_text)
+        .execute(self.pool)
         .await
-        .context("rebuilding the Collections' Covers")?;
+        .context("seeding thumbnail Renditions")?;
         Ok(())
     }
 
@@ -701,24 +1146,312 @@ impl Catalogue<'_> {
         }
         Ok(())
     }
+
+    async fn verify_covers(&self) -> Result<()> {
+        let collection_mismatches: Vec<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
+            r"
+        WITH sampled AS (
+            (SELECT id FROM collection ORDER BY id LIMIT 20)
+            UNION
+            (SELECT id FROM collection ORDER BY id DESC LIMIT 20)
+            UNION
+            (SELECT collection_id FROM collection_hidden LIMIT 20)
+            UNION
+            (SELECT id FROM collection WHERE merged_into_id IS NOT NULL LIMIT 20)
+            UNION
+            (SELECT id FROM collection
+              ORDER BY md5(id::text || ':cover:' || $1::text) LIMIT 160)
+        )
+        SELECT c.id, collection_cover(c.id), collection_cover_rule(c.id)
+          FROM collection c
+         WHERE c.id IN (SELECT id FROM sampled)
+           AND collection_cover(c.id) IS DISTINCT FROM collection_cover_rule(c.id)
+         LIMIT 10
+        ",
+        )
+        .bind(self.seed)
+        .fetch_all(self.pool)
+        .await
+        .context("comparing stored Collection Covers with the rule")?;
+        if !collection_mismatches.is_empty() {
+            bail!(
+                "some stored Collection Covers disagree with the Cover rule: {:?}",
+                collection_mismatches
+            );
+        }
+
+        let designer_mismatches: Vec<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
+            r"
+        WITH RECURSIVE sampled AS (
+            (SELECT id FROM designer ORDER BY id LIMIT 10)
+            UNION
+            (SELECT id FROM designer ORDER BY id DESC LIMIT 10)
+            UNION
+            (SELECT designer_id FROM designer_hidden LIMIT 10)
+            UNION
+            (SELECT id FROM designer WHERE merged_into_id IS NOT NULL LIMIT 10)
+            UNION
+            (SELECT id FROM designer
+              ORDER BY md5(id::text || ':designer-cover:' || $1::text) LIMIT 40)
+        ),
+        chain (origin, id, merged_into_id) AS (
+            SELECT s.id, d.id, d.merged_into_id
+              FROM sampled s
+              JOIN designer d ON d.id = s.id
+            UNION
+            SELECT ch.origin, d.id, d.merged_into_id
+              FROM chain ch
+              JOIN designer d ON d.id = ch.merged_into_id
+        ),
+        designers (origin, id) AS (
+            SELECT ch.origin, ch.id
+              FROM chain ch
+             WHERE ch.merged_into_id IS NULL
+               AND designer_visible(ch.origin)
+            UNION ALL
+            SELECT ds.origin, d.id
+              FROM designer d
+              JOIN designers ds ON d.merged_into_id = ds.id
+        ),
+        collections (origin, id, merged_into_id, season_year, season_term) AS (
+            SELECT ds.origin, c.id, c.merged_into_id, c.season_year, c.season_term
+              FROM designers ds
+              JOIN collection c ON c.designer_id = ds.id
+            UNION
+            SELECT col.origin, c.id, c.merged_into_id, c.season_year, c.season_term
+              FROM collections col
+              JOIN collection c ON c.id = col.merged_into_id
+        ),
+        ranked AS (
+            SELECT origin, id,
+                   row_number() OVER (
+                       PARTITION BY origin
+                       ORDER BY season_year DESC, season_term DESC, id DESC
+                   ) AS rn
+              FROM collections
+             WHERE merged_into_id IS NULL
+        ),
+        covers AS (
+            SELECT origin, rn, collection_cover_rule(id) AS image_id
+              FROM ranked
+        ),
+        expected AS (
+            SELECT DISTINCT ON (origin) origin, image_id
+              FROM covers
+             WHERE image_id IS NOT NULL
+             ORDER BY origin, rn
+        )
+        SELECT s.id, designer_cover(s.id), e.image_id
+          FROM sampled s
+          LEFT JOIN expected e ON e.origin = s.id
+         WHERE designer_cover(s.id) IS DISTINCT FROM e.image_id
+         LIMIT 10
+        ",
+        )
+        .bind(self.seed)
+        .fetch_all(self.pool)
+        .await
+        .context("comparing Designer Covers with the rule")?;
+        if !designer_mismatches.is_empty() {
+            bail!(
+                "some Designer Covers disagree with the Cover rule: {:?}",
+                designer_mismatches
+            );
+        }
+        Ok(())
+    }
+
+    async fn verify_distribution(&self) -> Result<()> {
+        #[derive(Debug, sqlx::FromRow)]
+        struct Distribution {
+            ic_per_designer_max: i64,
+            ic_per_designer_median: f64,
+            images_per_ic_min: i64,
+            images_per_ic_median: f64,
+            images_per_ic_max: i64,
+            season_min: i32,
+            season_max: i32,
+            cities: i64,
+            hidden_designer_share: f64,
+            hidden_collection_share: f64,
+            hidden_image_collection_share: f64,
+            hidden_image_share: f64,
+            merged_designer_share: f64,
+            merged_collection_share: f64,
+            unlisted_image_share: f64,
+        }
+
+        let stats: Distribution = sqlx::query_as(
+            r"
+        WITH ic_per_designer AS (
+            SELECT d.id, count(ic.id)::bigint AS n
+              FROM designer d
+              LEFT JOIN collection c ON c.designer_id = d.id
+              LEFT JOIN image_collection ic ON ic.collection_id = c.id
+             GROUP BY d.id
+        ),
+        images_per_ic AS (
+            SELECT ic.id, count(i.id)::bigint AS n
+              FROM image_collection ic
+              LEFT JOIN image i
+                ON i.source_id = ic.source_id
+               AND i.image_collection_ref = ic.ref
+             GROUP BY ic.id
+        )
+        SELECT
+            (SELECT max(n) FROM ic_per_designer) AS ic_per_designer_max,
+            (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY n)
+               FROM ic_per_designer) AS ic_per_designer_median,
+            (SELECT min(n) FROM images_per_ic) AS images_per_ic_min,
+            (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY n)
+               FROM images_per_ic) AS images_per_ic_median,
+            (SELECT max(n) FROM images_per_ic) AS images_per_ic_max,
+            (SELECT min(season_year)::int FROM collection) AS season_min,
+            (SELECT max(season_year)::int FROM collection) AS season_max,
+            (SELECT count(*) FROM city) AS cities,
+            (SELECT count(*) FROM designer_hidden)::float8
+                / greatest(1, (SELECT count(*) FROM designer)) AS hidden_designer_share,
+            (SELECT count(*) FROM collection_hidden)::float8
+                / greatest(1, (SELECT count(*) FROM collection)) AS hidden_collection_share,
+            (SELECT count(*) FROM image_collection_hidden)::float8
+                / greatest(1, (SELECT count(*) FROM image_collection))
+                AS hidden_image_collection_share,
+            (SELECT count(*) FROM image_hidden)::float8
+                / greatest(1, (SELECT count(*) FROM image)) AS hidden_image_share,
+            (SELECT count(*) FROM designer WHERE merged_into_id IS NOT NULL)::float8
+                / greatest(1, (SELECT count(*) FROM designer)) AS merged_designer_share,
+            (SELECT count(*) FROM collection WHERE merged_into_id IS NOT NULL)::float8
+                / greatest(1, (SELECT count(*) FROM collection)) AS merged_collection_share,
+            (SELECT count(*) FROM image WHERE NOT listed)::float8
+                / greatest(1, (SELECT count(*) FROM image)) AS unlisted_image_share
+        ",
+        )
+        .fetch_one(self.pool)
+        .await
+        .context("reading the catalogue distribution")?;
+
+        let expected_min = if self.counts.images >= 20 * self.counts.image_collections {
+            20
+        } else {
+            (self.counts.images / self.counts.image_collections).max(1)
+        };
+        if stats.images_per_ic_min < expected_min || stats.images_per_ic_max > 400 {
+            bail!(
+                "Images per Image Collection range {}/{}, expected {expected_min} to 400",
+                stats.images_per_ic_min,
+                stats.images_per_ic_max
+            );
+        }
+        if stats.cities != i64::try_from(CITY_PAIRS.len()).expect("the City list fits i64") {
+            bail!("the catalogue has {} Cities, expected 54", stats.cities);
+        }
+        if stats.season_min < 1989 || stats.season_max > 2027 {
+            bail!(
+                "Season range {}..{} is outside 1989..2027",
+                stats.season_min,
+                stats.season_max
+            );
+        }
+        if self.counts.collections >= 1000 && (stats.season_min != 1989 || stats.season_max != 2027)
+        {
+            bail!(
+                "Season range {}..{} misses 1989 or 2027",
+                stats.season_min,
+                stats.season_max
+            );
+        }
+        if self.counts.designers >= 100 {
+            for (name, share) in [
+                ("hidden Designers", stats.hidden_designer_share),
+                ("hidden Collections", stats.hidden_collection_share),
+                (
+                    "hidden Image Collections",
+                    stats.hidden_image_collection_share,
+                ),
+                ("hidden Images", stats.hidden_image_share),
+                ("merged Designers", stats.merged_designer_share),
+                ("merged Collections", stats.merged_collection_share),
+                ("unlisted Images", stats.unlisted_image_share),
+            ] {
+                if !(0.005..=0.1).contains(&share) {
+                    bail!("{name} share is {:.3}, expected a few percent", share);
+                }
+            }
+        }
+
+        println!(
+            "seeded catalogue: Image Collections per Designer max {}, median {:.0}; \
+             Images per Image Collection min {}, median {:.0}, max {}; \
+             Seasons {}..{}; {} Cities; \
+             hidden Designers {:.1}%, Collections {:.1}%, Image Collections {:.1}%, Images {:.1}%; \
+             merged Designers {:.1}%, Collections {:.1}%; unlisted Images {:.1}%",
+            stats.ic_per_designer_max,
+            stats.ic_per_designer_median,
+            stats.images_per_ic_min,
+            stats.images_per_ic_median,
+            stats.images_per_ic_max,
+            stats.season_min,
+            stats.season_max,
+            stats.cities,
+            stats.hidden_designer_share * 100.0,
+            stats.hidden_collection_share * 100.0,
+            stats.hidden_image_collection_share * 100.0,
+            stats.hidden_image_share * 100.0,
+            stats.merged_designer_share * 100.0,
+            stats.merged_collection_share * 100.0,
+            stats.unlisted_image_share * 100.0,
+        );
+        Ok(())
+    }
 }
 
-async fn seed_catalogue(pool: &PgPool, seed: i64, counts: Counts) -> Result<Counts> {
+async fn seed_admin(pool: &PgPool) -> Result<i64> {
+    sqlx::query_scalar(
+        r"
+        INSERT INTO admin (login, password_hash)
+        VALUES (
+            'bench',
+            '$argon2id$v=19$m=65536,t=3,p=4$' || md5('bench-salt') || '$' || md5('bench-hash')
+        )
+        RETURNING id
+        ",
+    )
+    .fetch_one(pool)
+    .await
+    .context("seeding the bench Admin")
+}
+
+async fn seed_catalogue(pool: &PgPool, seed: i64, scale: f64, counts: Counts) -> Result<Counts> {
     let seed_text = seed.to_string();
     let source_id = seed_source(pool).await?;
+    let admin_id = seed_admin(pool).await?;
+    let shape = Shape::new(seed, scale, counts)?;
     let catalogue = Catalogue {
         pool,
+        seed,
         seed_text: &seed_text,
         source_id,
+        admin_id,
+        shape: &shape,
         counts,
     };
     catalogue.seed_designers().await?;
+    catalogue.merge_designers().await?;
     catalogue.seed_collections().await?;
+    catalogue.seed_cities().await?;
+    catalogue.seed_collection_cities().await?;
+    catalogue.merge_collections().await?;
     catalogue.seed_image_collections().await?;
-    catalogue.seed_image_tree().await?;
+    catalogue.hide_records().await?;
+    catalogue.seed_images().await?;
+    catalogue.seed_stored_objects().await?;
+    catalogue.analyze_before_renditions().await?;
+    catalogue.seed_renditions().await?;
     catalogue.advance_sequences().await?;
     catalogue.vacuum().await?;
     catalogue.verify_counts().await?;
+    catalogue.verify_covers().await?;
+    catalogue.verify_distribution().await?;
     Ok(counts)
 }
 
@@ -895,19 +1628,20 @@ impl Variant {
             Self::DesignerDetail => format!(
                 "{}/v1/designers/{}",
                 context.base_url,
-                pick_designer(context.seed, request, context.designers)
+                pick_designer(context.seed, request, context.designer_ids)
             ),
         }
     }
 }
 
-fn pick_designer(seed: i64, request: u64, designers: i64) -> i64 {
+fn pick_designer(seed: i64, request: u64, designer_ids: &[i64]) -> i64 {
     let digest = Sha256::digest(format!("{seed}:designer:{request}").as_bytes());
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&digest[..8]);
-    let designers = u64::try_from(designers).expect("the seeded Designer count is positive");
-    let picked = (u64::from_be_bytes(bytes) % designers) + 1;
-    i64::try_from(picked).expect("the picked Designer id fits in i64")
+    let count = u64::try_from(designer_ids.len()).expect("the Designer list fits in u64");
+    let index =
+        usize::try_from(u64::from_be_bytes(bytes) % count).expect("the index fits in usize");
+    designer_ids[index]
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -963,7 +1697,7 @@ struct MeasurementContext<'a> {
     base_url: &'a str,
     key: &'a str,
     seed: i64,
-    designers: i64,
+    designer_ids: &'a [i64],
 }
 
 async fn measure_variants(context: &MeasurementContext<'_>) -> Result<Vec<VariantResult>> {
@@ -1375,6 +2109,86 @@ mod tests {
     }
 
     #[test]
+    fn shape_at_full_scale_is_firstview_shaped() {
+        let counts = Counts::for_scale(1.0).unwrap();
+        let shape = Shape::new(2026, 1.0, counts).unwrap();
+        assert_eq!(
+            shape.designer_image_collections.iter().sum::<i64>(),
+            counts.image_collections
+        );
+        assert_eq!(
+            shape.designer_collections.iter().sum::<i64>(),
+            counts.collections
+        );
+        assert_eq!(
+            shape.image_collection_images.iter().sum::<i64>(),
+            counts.images
+        );
+        assert_eq!(shape.designer_image_collections[0], 285);
+        assert_eq!(shape.designer_image_collections.iter().max(), Some(&285));
+        assert!(
+            shape
+                .image_collection_images
+                .iter()
+                .all(|&n| (20..=400).contains(&n))
+        );
+        let mut sorted = shape.designer_image_collections.clone();
+        sorted.sort_unstable();
+        let median = sorted[sorted.len() / 2];
+        assert!((1..=20).contains(&median), "median was {median}");
+    }
+
+    #[test]
+    fn shape_at_default_scale_sums_to_the_scaled_counts() {
+        let counts = Counts::for_scale(0.25).unwrap();
+        let shape = Shape::new(2026, 0.25, counts).unwrap();
+        assert_eq!(shape.designer_image_collections.len(), 2175);
+        assert_eq!(
+            shape.designer_image_collections.iter().sum::<i64>(),
+            counts.image_collections
+        );
+        assert_eq!(
+            shape.designer_collections.iter().sum::<i64>(),
+            counts.collections
+        );
+        assert_eq!(shape.image_collection_images.len(), 14_000);
+        assert_eq!(
+            shape.image_collection_images.iter().sum::<i64>(),
+            counts.images
+        );
+        assert!(
+            shape
+                .image_collection_images
+                .iter()
+                .all(|&n| (20..=400).contains(&n))
+        );
+    }
+
+    #[test]
+    fn shape_is_deterministic_and_depends_on_the_seed() {
+        let counts = Counts::for_scale(0.01).unwrap();
+        let first = Shape::new(2026, 0.01, counts).unwrap();
+        assert_eq!(first, Shape::new(2026, 0.01, counts).unwrap());
+        assert_ne!(first, Shape::new(2027, 0.01, counts).unwrap());
+    }
+
+    #[test]
+    fn image_counts_fit_a_tiny_scale_too() {
+        let counts = Counts::for_scale(0.001).unwrap();
+        let shape = Shape::new(2026, 0.001, counts).unwrap();
+        assert_eq!(
+            shape.image_collection_images.iter().sum::<i64>(),
+            counts.images
+        );
+        assert!(
+            shape
+                .image_collection_images
+                .iter()
+                .all(|&n| (20..=400).contains(&n))
+        );
+    }
+
+    #[test]
     fn percentiles_use_the_nearest_rank() {
         let mut values: Vec<f64> = (1..=100).map(f64::from).collect();
         let p = Percentiles::from_values(&mut values);
@@ -1482,8 +2296,9 @@ mod tests {
 
     #[test]
     fn designer_ids_are_drawn_deterministically_from_the_seed() {
-        let first = pick_designer(2026, 7, 100);
-        assert_eq!(first, pick_designer(2026, 7, 100));
-        assert!((1..=100).contains(&first));
+        let ids: Vec<i64> = (1..=100).collect();
+        let first = pick_designer(2026, 7, &ids);
+        assert_eq!(first, pick_designer(2026, 7, &ids));
+        assert!(ids.contains(&first));
     }
 }
