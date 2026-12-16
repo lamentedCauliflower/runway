@@ -1444,12 +1444,6 @@ async fn seed_catalogue(pool: &PgPool, seed: i64, scale: f64, counts: Counts) ->
         "image_hidden",
     ] {
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "ALTER TABLE {table} SET UNLOGGED"
-        )))
-        .execute(pool)
-        .await
-        .with_context(|| format!("making {table} unlogged for the seed"))?;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
             "ALTER TABLE {table} SET (autovacuum_enabled = false)"
         )))
         .execute(pool)
