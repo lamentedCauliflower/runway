@@ -8,8 +8,8 @@
 #![allow(dead_code)]
 
 use std::process::{ExitStatus, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::StatusCode;
@@ -19,6 +19,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgPool, PgPoolOptions};
+use tokio::io::AsyncBufReadExt as _;
 use tokio::process::{Child, Command};
 
 /// The role devenv's Postgres creates, which owns the database and may create
@@ -204,6 +205,7 @@ pub struct Api {
     child: Child,
     pub base_url: String,
     pub admin_base_url: String,
+    logs: Arc<Mutex<Vec<String>>>,
 }
 
 impl Api {
@@ -220,12 +222,21 @@ impl Api {
             .env("RUNWAY_ADMIN_LISTEN", format!("127.0.0.1:{admin_port}"))
             .env("RUNWAY_API_PUBLIC_URL", &base_url)
             .env("RUNWAY_API_CORS_ORIGINS", "")
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
         for (name, value) in envs {
             command.env(name, value);
         }
         let mut child = command.spawn().expect("the runway-api binary starts");
+        let stdout = child.stdout.take().expect("the runway-api stdout");
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let reader_logs = logs.clone();
+        tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                reader_logs.lock().expect("the log buffer").push(line);
+            }
+        });
 
         let client = reqwest::Client::new();
         let deadline = Instant::now() + Duration::from_secs(120);
@@ -248,6 +259,7 @@ impl Api {
                     child,
                     base_url,
                     admin_base_url,
+                    logs,
                 };
             }
             assert!(
@@ -264,6 +276,11 @@ impl Api {
 
     pub fn admin_url(&self, path: &str) -> String {
         format!("{}{path}", self.admin_base_url)
+    }
+
+    /// The JSON log lines `runway-api` has written to stdout so far.
+    pub fn log_lines(&self) -> Vec<String> {
+        self.logs.lock().expect("the log buffer").clone()
     }
 
     /// Stop with SIGTERM, which must exit 0.
