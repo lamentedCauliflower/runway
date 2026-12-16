@@ -2597,6 +2597,7 @@ dependencies = [
  "clap",
  "reqwest",
  "runway-storage",
+ "secrecy",
  "sha2",
  "sqlx",
  "tokio",

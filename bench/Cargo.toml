@@ -15,8 +15,18 @@ chrono.workspace = true
 clap.workspace = true
 reqwest.workspace = true
 runway-storage = { path = "../storage" }
+secrecy.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
-tokio = { workspace = true, features = ["process", "time"] }
+tokio = { workspace = true, features = ["fs", "net", "process", "time"] }
 
 [dev-dependencies]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
