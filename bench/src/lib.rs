@@ -1207,7 +1207,7 @@ impl Variant {
         let filters = context.filters;
         let base = self.deep_base().unwrap_or(self);
         let mut pairs: Vec<(&str, String)> = Vec::new();
-        let path = match base {
+        match base {
             Self::DesignersFirstPage => {
                 path_with_pairs("/v1/designers", &mut pairs, cursor, page_size)
             }
@@ -1265,8 +1265,7 @@ impl Variant {
                 path_with_pairs("/v1/images", &mut pairs, cursor, page_size)
             }
             _ => unreachable!("only list variants have a list path"),
-        };
-        path
+        }
     }
 
     fn url(self, context: &MeasurementContext<'_>, request: u64) -> String {
@@ -1417,7 +1416,7 @@ fn seeded_batch_ids(seed: i64, images: i64) -> Vec<i64> {
         .unwrap_or(BATCH_SIZE)
         .min(BATCH_SIZE);
     let mut ids = Vec::with_capacity(target);
-    let mut seen = HashSet::with_capacity(target);
+    let mut chosen = HashSet::with_capacity(target);
     let mut attempt = 0u64;
     while ids.len() < target {
         let digest = Sha256::digest(format!("{seed}:batch:{attempt}").as_bytes());
@@ -1425,7 +1424,7 @@ fn seeded_batch_ids(seed: i64, images: i64) -> Vec<i64> {
         bytes.copy_from_slice(&digest[..8]);
         let picked = (u64::from_be_bytes(bytes) % available) + 1;
         let picked = i64::try_from(picked).expect("the picked Image id fits in i64");
-        if seen.insert(picked) {
+        if chosen.insert(picked) {
             ids.push(picked);
         }
         attempt += 1;
@@ -2279,7 +2278,7 @@ mod tests {
                 );
             }
         }
-        assert!(DEEP_PAGE_DEPTH >= 10);
+        const { assert!(DEEP_PAGE_DEPTH >= 10) };
     }
 
     #[test]
