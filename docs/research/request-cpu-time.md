@@ -1,0 +1,29 @@
+# Measuring the CPU time of each `runway-api` request
+
+Question (Operator, 2026-12): what is the most appropriate measurement of the CPU time each request to `runway-api` costs, so the Catalogue API can be optimised against it? Researched 2026-12 against the code on `main` (7d305e8), the crates in `Cargo.lock` and their sources, and measurements in a Ferro Workspace.
+
+## Where a request's CPU goes
+
+- **`runway-api`'s own threads.** `axum::serve` spawns one tokio task per connection and polls the request's service future (middleware, handler) inside it ([axum 0.8 `serve/mod.rs`](https://github.com/tokio-rs/axum/blob/main/axum/src/serve/mod.rs): `tokio::spawn(async move { … serve_connection_with_upgrades(io, hyper_service) … })`). sqlx 0.9.1's Postgres connection runs its protocol, encoding and row decoding inline in the task that awaits the query: `sqlx-postgres-0.9.1/src/connection/` spawns nothing. So the API key check, the handler, sqlx and the JSON serialisation of a `/v1` request all run in polls of that one future.
+- **Outside that future, still in `runway-api`:** hyper's own parsing of the request head and writing of the response (in the connection task, between polls of the service future), the S3 client's connection tasks that carry Rendition bytes (aws-smithy's hyper client drives each connection in a task of its own), the pool's `return_to_pool` task when a connection is released (`sqlx-core-0.9.1/src/pool/connection.rs`), and `spawn_blocking` work (Argon2 at the Console's sign-in, `api/src/admin.rs`).
+- **Postgres.** Each statement runs in a Postgres backend process, a different process on the same host by default (the NixOS module's `database.createLocally`). Most of a `/v1` request's work is likely there: keyset pages over Images, Covers, filters.
+
+## Candidate measurements
+
+| Measurement | What it counts | Per request? | Cost per read | Verdict |
+| --- | --- | --- | --- | --- |
+| Wall time (`tower_http::trace::TraceLayer`, already in `app.rs`) | Everything, including waiting on Postgres and S3 and queueing behind other tasks | yes | ~33 ns (`CLOCK_MONOTONIC`, vDSO) | Needed beside CPU time, but it is not CPU time |
+| Poll wall time (`tokio-metrics` `TaskMonitor`, `tracing` span "busy" time) | Wall time while the future is polled, so preemption by the OS and blocking calls count as CPU | `TaskMonitor` aggregates per monitor, not per request ([`TaskMetrics::total_poll_duration`](https://docs.rs/tokio-metrics/latest/tokio_metrics/struct.TaskMetrics.html): "The total duration elapsed during polls", measured with tokio's clock) | ~33 ns | Cheap approximation; overstates under load |
+| **Thread CPU clock around each poll** (`clock_gettime(CLOCK_THREAD_CPUTIME_ID)` before and after every poll of the request future and of its response body, summed) | User and system CPU of the thread while it works on this request ([clock_gettime(2)](https://man7.org/linux/man-pages/man2/clock_gettime.2.html): "This clock measures CPU time consumed by this thread") | yes | ~860 ns in a Ferro Workspace VM (a system call; measured with a C loop of 2,000,000 reads), less on bare metal | **The CPU time of the request in `runway-api`** |
+| Process CPU ÷ requests (`CLOCK_PROCESS_CPUTIME_ID`, `/proc/<pid>/stat` of `runway-api` and of Postgres before and after a run) | Everything the process did, hyper and S3 tasks included | no: a mean over a run of one endpoint | one read per run | The benchmark's cross-check, and the only CPU figure for Postgres |
+| Hardware counters (`perf_event_open`, `instructions:u`) | Instructions retired; insensitive to frequency and to other load | yes, with a counter per thread | `rdpmc` is cheap, but setup is per thread | Counters work in the Workspace VM (`perf stat -e instructions:u` counted), but instructions are not time, and a production host's paranoia level may forbid them. Not chosen |
+| Postgres statement statistics ([pg_stat_statements](https://www.postgresql.org/docs/current/pgstatstatements.html)) | `total_exec_time` and `mean_exec_time` per normalised statement, wall time; shared blocks hit and read | no: per statement shape | n/a | No CPU column. Use it in the benchmark to rank statements |
+| `pg_stat_kcache` | User and system CPU per normalised statement (getrusage in the backend) | no | n/a | Not packaged in nixpkgs (`postgresql_18.pkgs` has `hypopg` and `system_stats`, not `pg_stat_kcache`) |
+
+## Findings
+
+1. The CPU time of a request in `runway-api` is best measured as the **thread CPU clock summed over every poll** of the request's future and of its response body. It counts only the CPU spent on this request, user and system, whatever else the thread or the host is doing, so it does not grow when the host is busy the way poll wall time does.
+2. It misses hyper's parsing and writing, the S3 client's connection tasks and `spawn_blocking`. The benchmark measures them by comparing the process's CPU per request with the summed per-request figure.
+3. Each read is a system call: about 0.86 µs in a Ferro VM. With two reads per poll and roughly 5–20 polls per request, that is about 10–35 µs per request there, which a benchmark should report rather than hide.
+4. Postgres's CPU cannot be read per request. Per request, the closest figure is the summed time of the request's statements, which sqlx already measures: each statement's `sqlx::query` tracing event carries `elapsed_secs` (`sqlx-core-0.9.1/src/logger.rs`), and it is emitted inside the request's task, so inside its span. On a warm cache with no contention, that time is nearly all Postgres CPU. Postgres's true CPU per request is a benchmark figure: the CPU of the Postgres processes over a run of one endpoint, divided by its requests.
+5. Timings in a Ferro Workspace are shared with up to two other Runs. CPU time is far less affected by that than wall time, so the benchmark's verdicts rest on CPU time.
