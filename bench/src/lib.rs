@@ -144,7 +144,7 @@ impl Shape {
         debug_assert_eq!(designer_collections.iter().sum::<i64>(), counts.collections);
         debug_assert_eq!(image_collection_images.iter().sum::<i64>(), counts.images);
         for (ic, &collections) in designer_image_collections.iter().zip(&designer_collections) {
-            debug_assert!(collections >= 1 && collections <= *ic);
+            debug_assert!((1..=*ic).contains(&collections));
         }
         Ok(Self {
             designer_image_collections,
