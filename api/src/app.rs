@@ -22,6 +22,7 @@ use crate::admin_routes;
 use crate::auth;
 use crate::failed_work;
 use crate::openapi;
+use crate::request::{self, RouterName};
 use crate::routes;
 use crate::workers;
 
@@ -71,8 +72,23 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// JSON requests are far smaller; the Catalogue API sends none.
 const BODY_LIMIT: usize = 64 * 1024;
 
-/// The layers every request passes through, in both routers.
-fn http_layers(router: Router, timeout: Duration, body_limit: usize) -> Router {
+/// The shared layer settings for one router.
+#[derive(Clone, Copy, Debug)]
+struct HttpConfig {
+    timeout: Duration,
+    body_limit: usize,
+    router: RouterName,
+}
+
+/// The layers every request passes through, in both routers. The measuring
+/// layer is last, so it wraps CORS, the API key check, the timeout and the
+/// handler.
+fn http_layers(router: Router, config: HttpConfig) -> Router {
+    let HttpConfig {
+        timeout,
+        body_limit,
+        router: router_name,
+    } = config;
     router
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(TimeoutLayer::with_status_code(
@@ -80,10 +96,21 @@ fn http_layers(router: Router, timeout: Duration, body_limit: usize) -> Router {
             timeout,
         ))
         .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn_with_state(
+            router_name,
+            request::measure,
+        ))
 }
 
-fn standard_layers(router: Router) -> Router {
-    http_layers(router, REQUEST_TIMEOUT, BODY_LIMIT)
+fn standard_layers(router: Router, router_name: RouterName) -> Router {
+    http_layers(
+        router,
+        HttpConfig {
+            timeout: REQUEST_TIMEOUT,
+            body_limit: BODY_LIMIT,
+            router: router_name,
+        },
+    )
 }
 
 /// The whole Catalogue API. `/v1` endpoints other than the document, its docs
@@ -117,7 +144,10 @@ pub fn router(storage: Storage, openapi: OpenApi, cors: CorsLayer, public_url: S
         .route("/v1/renditions/{sha256}", get(routes::rendition))
         .route("/v1/openapi.json", get(document))
         .route("/v1/docs", get(docs));
-    standard_layers(protected.merge(public).layer(cors).with_state(state))
+    standard_layers(
+        protected.merge(public).layer(cors).with_state(state),
+        RouterName("api"),
+    )
 }
 
 /// The Admin Console. Sign-in, its document and the vendored htmx are public;
@@ -363,7 +393,10 @@ pub fn admin_router(
         .route("/api/sessions", post(admin_routes::post_session))
         .route("/api/openapi.json", get(admin_document))
         .route("/static/htmx.min.js", get(admin_routes::htmx));
-    standard_layers(protected.merge(public).with_state(state))
+    standard_layers(
+        protected.merge(public).with_state(state),
+        RouterName("admin"),
+    )
 }
 
 async fn document(State(state): State<CatalogueState>) -> Json<OpenApi> {
@@ -409,8 +442,11 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }),
             ),
-            Duration::from_millis(50),
-            BODY_LIMIT,
+            HttpConfig {
+                timeout: Duration::from_millis(50),
+                body_limit: BODY_LIMIT,
+                router: RouterName("api"),
+            },
         ))
         .await;
 
@@ -418,14 +454,21 @@ mod tests {
             .await
             .expect("GET /slow");
         assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        assert!(
+            response.headers().contains_key("server-timing"),
+            "a timed-out request is measured too"
+        );
     }
 
     #[tokio::test]
     async fn a_body_over_the_limit_answers_413() {
         let base = serve(http_layers(
             Router::new().route("/echo", post(echo)),
-            REQUEST_TIMEOUT,
-            1024,
+            HttpConfig {
+                timeout: REQUEST_TIMEOUT,
+                body_limit: 1024,
+                router: RouterName("api"),
+            },
         ))
         .await;
 

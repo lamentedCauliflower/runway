@@ -27,6 +27,7 @@ mod error;
 mod failed_work;
 mod find;
 mod openapi;
+mod request;
 mod routes;
 mod settings;
 mod shutdown;

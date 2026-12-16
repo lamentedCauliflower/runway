@@ -18,6 +18,8 @@ clap.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
 humantime.workspace = true
+http-body.workspace = true
+libc.workspace = true
 runway-storage = { path = "../storage" }
 secrecy.workspace = true
 serde.workspace = true

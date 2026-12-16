@@ -19,6 +19,8 @@ fastrand = "2"
 getrandom = "0.4"
 hmac = "0.13"
 humantime = "2"
+http-body = "1"
+libc = "0.2"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 oas3 = "0.22"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
