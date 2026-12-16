@@ -342,6 +342,21 @@ async fn seed_catalogue(pool: &PgPool, seed: i64, counts: Counts) -> Result<Coun
     .await
     .context("seeding Image Collections")?;
 
+    let mut tx = pool
+        .begin()
+        .await
+        .context("starting the catalogue bulk seed")?;
+    // Bulk-load the Image tree with the Cover triggers off, then rebuild each
+    // tree's stored Cover once with the schema's own refresh function.
+    sqlx::query("ALTER TABLE image DISABLE TRIGGER collection_cover_image")
+        .execute(&mut *tx)
+        .await
+        .context("disabling the Image Cover trigger")?;
+    sqlx::query("ALTER TABLE rendition DISABLE TRIGGER collection_cover_rendition")
+        .execute(&mut *tx)
+        .await
+        .context("disabling the Rendition Cover trigger")?;
+
     sqlx::query(
         r#"
         INSERT INTO image
@@ -368,7 +383,7 @@ async fn seed_catalogue(pool: &PgPool, seed: i64, counts: Counts) -> Result<Coun
     .bind(counts.image_collections)
     .bind(counts.images)
     .bind(&seed_text)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .context("seeding Images")?;
 
@@ -398,13 +413,13 @@ async fn seed_catalogue(pool: &PgPool, seed: i64, counts: Counts) -> Result<Coun
     )
     .bind(counts.images)
     .bind(&seed_text)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .context("seeding stored objects")?;
 
-    // Fresh statistics keep the Cover trigger on the Image index, not a scan.
+    // Fresh statistics keep the Cover rebuild on the Image index, not a scan.
     sqlx::query("ANALYZE collection, image_collection, image")
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .context("analysing before seeding Renditions")?;
 
@@ -421,9 +436,30 @@ async fn seed_catalogue(pool: &PgPool, seed: i64, counts: Counts) -> Result<Coun
     )
     .bind(counts.images)
     .bind(&seed_text)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .context("seeding Renditions")?;
+
+    sqlx::query("ALTER TABLE image ENABLE TRIGGER collection_cover_image")
+        .execute(&mut *tx)
+        .await
+        .context("enabling the Image Cover trigger")?;
+    sqlx::query("ALTER TABLE rendition ENABLE TRIGGER collection_cover_rendition")
+        .execute(&mut *tx)
+        .await
+        .context("enabling the Rendition Cover trigger")?;
+    sqlx::query(
+        "SELECT refresh_collection_cover(id)
+           FROM collection
+          WHERE merged_into_id IS NULL
+          ORDER BY id",
+    )
+    .execute(&mut *tx)
+    .await
+    .context("rebuilding the Collections' Covers")?;
+    tx.commit()
+        .await
+        .context("committing the catalogue bulk seed")?;
 
     for (table, max) in [
         ("designer", counts.designers),
