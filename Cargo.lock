@@ -2598,6 +2598,7 @@ dependencies = [
  "reqwest",
  "runway-storage",
  "secrecy",
+ "serde_json",
  "sha2",
  "sqlx",
  "tokio",
