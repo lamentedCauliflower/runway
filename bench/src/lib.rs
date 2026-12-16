@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -17,7 +18,10 @@ use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection, PgPool};
+use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::{Child, Command};
+
+mod cpu;
 
 /// The canonical catalogue size at `--scale 1`.
 const FULL_DESIGNERS: i64 = 8700;
@@ -29,6 +33,10 @@ const FULL_IMAGES: i64 = 8_000_000;
 const WARMUP_REQUESTS: u64 = 10;
 /// How many timed requests each variant gets.
 const MEASURED_REQUESTS: u64 = 200;
+/// How many clock reads the clock-read cost loop times.
+const CLOCK_READ_LOOP: u64 = 1_000_000;
+/// How many Postgres statements the report ranks by total execution time.
+const TOP_STATEMENTS_LIMIT: i64 = 10;
 
 /// The Request Budget: p95 CPU Time and p95 Database Time per variant.
 const CPU_BUDGET_MS: f64 = 1.0;
@@ -91,6 +99,7 @@ fn scaled(base: i64, scale: f64) -> i64 {
 struct Services {
     pg_host: String,
     pg_port: u16,
+    pgdata: String,
     s3_endpoint: String,
     access_key: String,
     secret_key: SecretString,
@@ -101,6 +110,7 @@ impl fmt::Debug for Services {
         f.debug_struct("Services")
             .field("pg_host", &self.pg_host)
             .field("pg_port", &self.pg_port)
+            .field("pgdata", &self.pgdata)
             .field("s3_endpoint", &self.s3_endpoint)
             .field("access_key", &self.access_key)
             .field("secret_key", &"[REDACTED]")
@@ -115,6 +125,7 @@ impl Services {
             pg_port: env("PGPORT")?
                 .parse()
                 .context("PGPORT is not a port number")?,
+            pgdata: env("PGDATA")?,
             s3_endpoint: format!("http://{}", env("RUSTFS_ADDRESS")?),
             access_key: env("RUSTFS_ACCESS_KEY")?,
             secret_key: env("RUSTFS_SECRET_KEY")?.into(),
@@ -131,6 +142,14 @@ fn env(name: &str) -> Result<String> {
 fn database_url(services: &Services, database: &str) -> String {
     format!(
         "postgres:///{database}?host={}&port={}&user=runway",
+        services.pg_host, services.pg_port
+    )
+}
+
+/// A URL that connects as the shell's OS user, which `initdb` made superuser.
+fn superuser_url(services: &Services, database: &str) -> String {
+    format!(
+        "postgres:///{database}?host={}&port={}",
         services.pg_host, services.pg_port
     )
 }
@@ -172,6 +191,33 @@ impl Resources {
 struct Measurement {
     conditions: Vec<(String, String)>,
     results: Vec<VariantResult>,
+    top_statements: Vec<StatementStat>,
+    clock_cost: ClockCost,
+}
+
+/// One row of `pg_stat_statements` for the Benchmark's own database.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+struct StatementStat {
+    query: String,
+    calls: i64,
+    total_exec_time: f64,
+    mean_exec_time: f64,
+    shared_blks_hit: i64,
+    shared_blks_read: i64,
+}
+
+/// The measured CPU clock read cost and how many reads a request makes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ClockCost {
+    per_read: Duration,
+    reads_per_request: f64,
+}
+
+/// The variant results and request log figures one API run produced.
+#[derive(Debug)]
+struct MeasuredApi {
+    results: Vec<VariantResult>,
+    clock_reads_per_request: f64,
 }
 
 /// The migrated, seeded bench database pool.
@@ -215,25 +261,91 @@ impl Bench {
         let db_url = database_url(&self.services, &self.resources.database);
         let seeded = self.seed_database(&db_url).await?;
         let key = seed_client(&seeded.pool, self.args.seed).await?;
+        self.prepare_postgres().await?;
+        let clk_tck = cpu::clock_ticks_per_second()?;
+        let clock_read = cpu::clock_read_cost(CLOCK_READ_LOOP)?;
         let conditions = conditions(&ConditionInput {
             repo: &self.repo,
             args: &self.args,
             counts: self.counts,
             seeding_time: seeded.seeding_time,
+            clk_tck,
         })
         .await;
-        let results = self
+        let measured = self
             .measure_api(&ApiRun {
                 db_url: &db_url,
                 key: &key,
             })
             .await;
         seeded.pool.close().await;
-        let results = results?;
+        let measured = measured?;
+        let top_statements = self.top_statements().await?;
         Ok(Measurement {
             conditions,
-            results,
+            results: measured.results,
+            top_statements,
+            clock_cost: ClockCost {
+                per_read: clock_read,
+                reads_per_request: measured.clock_reads_per_request,
+            },
         })
+    }
+
+    async fn prepare_postgres(&self) -> Result<()> {
+        let mut conn =
+            PgConnection::connect(&superuser_url(&self.services, &self.resources.database))
+                .await
+                .context("connecting to the bench database as the shell's superuser")?;
+        sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+            .execute(&mut conn)
+            .await
+            .context("creating pg_stat_statements in the bench database")?;
+        sqlx::query("CHECKPOINT")
+            .execute(&mut conn)
+            .await
+            .context("checkpointing Postgres after the seed")?;
+        conn.close()
+            .await
+            .context("closing the superuser connection")
+    }
+
+    async fn reset_statements(&self) -> Result<()> {
+        let mut conn =
+            PgConnection::connect(&superuser_url(&self.services, &self.resources.database))
+                .await
+                .context("connecting to the bench database as the shell's superuser")?;
+        sqlx::query("SELECT pg_stat_statements_reset()")
+            .execute(&mut conn)
+            .await
+            .context("resetting pg_stat_statements before the measured runs")?;
+        conn.close()
+            .await
+            .context("closing the superuser connection")
+    }
+
+    async fn top_statements(&self) -> Result<Vec<StatementStat>> {
+        let mut conn =
+            PgConnection::connect(&superuser_url(&self.services, &self.resources.database))
+                .await
+                .context("connecting to the bench database as the shell's superuser")?;
+        let statements = sqlx::query_as::<_, StatementStat>(
+            "SELECT query, calls, total_exec_time, mean_exec_time,
+                    shared_blks_hit, shared_blks_read
+               FROM pg_stat_statements
+              WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+                AND query NOT ILIKE '%pg_stat_statements%'
+              ORDER BY total_exec_time DESC
+              LIMIT $1",
+        )
+        .bind(TOP_STATEMENTS_LIMIT)
+        .fetch_all(&mut conn)
+        .await
+        .context("reading pg_stat_statements for the bench database")?;
+        conn.close()
+            .await
+            .context("closing the superuser connection")?;
+        Ok(statements)
     }
 
     async fn seed_database(&self, db_url: &str) -> Result<Seeded> {
@@ -269,7 +381,7 @@ impl Bench {
         Ok(Seeded { pool, seeding_time })
     }
 
-    async fn measure_api(&self, run: &ApiRun<'_>) -> Result<Vec<VariantResult>> {
+    async fn measure_api(&self, run: &ApiRun<'_>) -> Result<MeasuredApi> {
         let binary = build_api(&self.repo).await?;
         let api = Api::start(&ApiStart {
             binary: &binary,
@@ -278,6 +390,10 @@ impl Bench {
             bucket: &self.resources.bucket,
         })
         .await?;
+        let api_pid = api.pid()?;
+        let postmaster_pid = cpu::postmaster_pid(Path::new(&self.services.pgdata)).await?;
+        let clk_tck = cpu::clock_ticks_per_second()?;
+        self.reset_statements().await?;
         let client = Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
@@ -288,12 +404,16 @@ impl Bench {
             key: run.key,
             seed: self.args.seed,
             designers: self.counts.designers,
+            api_pid,
+            postmaster_pid,
+            clk_tck,
+            log: &api.log,
         })
         .await;
         let stopped = api.stop().await;
-        let results = measured?;
+        let measured = measured?;
         stopped?;
-        Ok(results)
+        Ok(measured)
     }
 
     async fn write_report(&self, measurement: &Measurement) -> Result<()> {
@@ -302,7 +422,7 @@ impl Bench {
         } else {
             Verdict::Include
         };
-        let markdown = render_report(&measurement.conditions, &measurement.results, verdict)?;
+        let markdown = render_report(measurement, verdict)?;
         let path = self.report_path();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -796,10 +916,55 @@ struct ApiStart<'a> {
     bucket: &'a str,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct RequestLogTotals {
+    requests: u64,
+    clock_reads: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RequestLog {
+    totals: Arc<Mutex<RequestLogTotals>>,
+}
+
+impl RequestLog {
+    fn record(&self, clock_reads: u64) {
+        let mut totals = self
+            .totals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        totals.requests += 1;
+        totals.clock_reads = totals.clock_reads.saturating_add(clock_reads);
+    }
+
+    fn totals(&self) -> RequestLogTotals {
+        *self
+            .totals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn wait_for_requests(&self, expected: u64) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let seen = self.totals().requests;
+            if seen >= expected {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!("runway-api logged {seen} requests, expected {expected}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Api {
     child: Child,
     base_url: String,
+    log: RequestLog,
+    log_reader: tokio::task::JoinHandle<()>,
 }
 
 impl Api {
@@ -823,12 +988,28 @@ impl Api {
             .env("RUNWAY_ADMIN_LISTEN", format!("127.0.0.1:{admin_port}"))
             .env("RUNWAY_API_PUBLIC_URL", &base_url)
             .env("RUNWAY_API_CORS_ORIGINS", "")
-            .env("RUST_LOG", "warn")
+            .env("RUST_LOG", "warn,runway_api::request=info")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
         let mut child = command.spawn().context("starting runway-api")?;
+        let stdout = child.stdout.take().context("capturing runway-api stdout")?;
+        let log = RequestLog::default();
+        let reader_log = log.clone();
+        let log_reader = tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                let fields = &value["fields"];
+                if fields["step"] == "request" {
+                    let clock_reads = fields["clock_reads"].as_u64().unwrap_or(0);
+                    reader_log.record(clock_reads);
+                }
+            }
+        });
         let client = Client::builder()
             .timeout(Duration::from_secs(2))
             .build()
@@ -836,26 +1017,43 @@ impl Api {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if let Some(status) = child.try_wait().context("reading runway-api status")? {
+                log_reader.abort();
                 bail!("runway-api exited before it was ready: {status}");
             }
-            let ready = client
+            let ready = match client
                 .get(format!("{base_url}/v1/openapi.json"))
                 .send()
                 .await
-                .is_ok_and(|response| response.status().is_success());
+            {
+                Ok(response) if response.status().is_success() => response.bytes().await.is_ok(),
+                _ => false,
+            };
             if ready {
-                return Ok(Self { child, base_url });
+                log.wait_for_requests(1).await?;
+                return Ok(Self {
+                    child,
+                    base_url,
+                    log,
+                    log_reader,
+                });
             }
             if Instant::now() >= deadline {
                 let _ = child.kill().await;
+                log_reader.abort();
                 bail!("runway-api did not become ready at {base_url}");
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
+    fn pid(&self) -> Result<u32> {
+        self.child.id().context("runway-api has no process id")
+    }
+
     async fn stop(mut self) -> Result<()> {
-        self.child.kill().await.context("stopping runway-api")
+        let stopped = self.child.kill().await.context("stopping runway-api");
+        let _ = self.log_reader.await;
+        stopped
     }
 }
 
@@ -964,20 +1162,52 @@ struct MeasurementContext<'a> {
     key: &'a str,
     seed: i64,
     designers: i64,
+    api_pid: u32,
+    postmaster_pid: u32,
+    clk_tck: u64,
+    log: &'a RequestLog,
 }
 
-async fn measure_variants(context: &MeasurementContext<'_>) -> Result<Vec<VariantResult>> {
+async fn measure_variants(context: &MeasurementContext<'_>) -> Result<MeasuredApi> {
     let mut results = Vec::with_capacity(Variant::list().len());
+    let mut logged = context.log.totals().requests;
+    let mut clock_reads = 0u64;
     for variant in Variant::list() {
-        results.push(measure_variant(context, variant).await?);
+        let (result, reads) = measure_variant(context, variant, &mut logged).await?;
+        results.push(result);
+        clock_reads = clock_reads.saturating_add(reads);
     }
-    Ok(results)
+    let measured_requests =
+        MEASURED_REQUESTS.saturating_mul(u64::try_from(Variant::list().len()).unwrap_or(0));
+    Ok(MeasuredApi {
+        results,
+        clock_reads_per_request: f64_from(clock_reads) / f64_from(measured_requests),
+    })
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "request and tick counts are far below f64's exact integer range"
+)]
+fn f64_from(value: u64) -> f64 {
+    value as f64
+}
+
+async fn cpu_snapshot(context: &MeasurementContext<'_>) -> Result<(u64, u64)> {
+    let api = cpu::process_cpu_ticks(context.api_pid).await?;
+    let postgres = cpu::postgres_cpu_ticks(context.postmaster_pid).await?;
+    Ok((api, postgres))
+}
+
+fn cpu_ms_per_request(ticks: u64, clk_tck: u64, requests: u64) -> f64 {
+    f64_from(ticks) * 1000.0 / (f64_from(clk_tck) * f64_from(requests))
 }
 
 async fn measure_variant(
     context: &MeasurementContext<'_>,
     variant: Variant,
-) -> Result<VariantResult> {
+    logged: &mut u64,
+) -> Result<(VariantResult, u64)> {
     for request in 0..WARMUP_REQUESTS {
         let url = variant.url(context, request);
         let response = context
@@ -997,6 +1227,10 @@ async fn measure_variant(
             .await
             .with_context(|| format!("reading the warm-up response from {url}"))?;
     }
+    *logged = logged.saturating_add(WARMUP_REQUESTS);
+    context.log.wait_for_requests(*logged).await?;
+    let log_before = context.log.totals();
+    let (api_before, postgres_before) = cpu_snapshot(context).await?;
 
     let capacity =
         usize::try_from(MEASURED_REQUESTS).expect("the fixed measured request count fits in usize");
@@ -1042,16 +1276,43 @@ async fn measure_variant(
         wall.push(wall_ms);
         statements += timing.statements;
     }
+    *logged = logged.saturating_add(MEASURED_REQUESTS);
+    context.log.wait_for_requests(*logged).await?;
+    let log_after = context.log.totals();
+    let (api_after, postgres_after) = cpu_snapshot(context).await?;
+    let clock_reads = log_after.clock_reads.saturating_sub(log_before.clock_reads);
+    if clock_reads == 0 {
+        bail!(
+            "{} logged no CPU clock reads across {MEASURED_REQUESTS} requests",
+            variant.name()
+        );
+    }
+    let mean_cpu_ms = cpu.iter().sum::<f64>() / f64_from(MEASURED_REQUESTS);
+    let process_cpu_ms = cpu_ms_per_request(
+        api_after.saturating_sub(api_before),
+        context.clk_tck,
+        MEASURED_REQUESTS,
+    );
+    let postgres_cpu_ms = cpu_ms_per_request(
+        postgres_after.saturating_sub(postgres_before),
+        context.clk_tck,
+        MEASURED_REQUESTS,
+    );
     let statements = u32::try_from(statements).context("the total statement count fits in u32")?;
     let measured_requests =
         u32::try_from(MEASURED_REQUESTS).expect("the fixed measured request count fits in u32");
-    Ok(VariantResult {
+    let result = VariantResult {
         name: variant.name().to_string(),
         cpu: Percentiles::from_values(&mut cpu),
+        cpu_mean_ms: mean_cpu_ms,
+        process_cpu_per_request_ms: process_cpu_ms,
+        unattributed_cpu_per_request_ms: process_cpu_ms - mean_cpu_ms,
+        postgres_cpu_per_request_ms: postgres_cpu_ms,
         db: Percentiles::from_values(&mut db),
         wall: Percentiles::from_values(&mut wall),
         statements_per_request: f64::from(statements) / f64::from(measured_requests),
-    })
+    };
+    Ok((result, clock_reads))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1090,6 +1351,10 @@ fn percentile(sorted: &[f64], fraction: f64) -> f64 {
 struct VariantResult {
     name: String,
     cpu: Percentiles,
+    cpu_mean_ms: f64,
+    process_cpu_per_request_ms: f64,
+    unattributed_cpu_per_request_ms: f64,
+    postgres_cpu_per_request_ms: f64,
     db: Percentiles,
     wall: Percentiles,
     statements_per_request: f64,
@@ -1107,6 +1372,7 @@ struct ConditionInput<'a> {
     args: &'a Args,
     counts: Counts,
     seeding_time: Duration,
+    clk_tck: u64,
 }
 
 async fn conditions(input: &ConditionInput<'_>) -> Vec<(String, String)> {
@@ -1138,6 +1404,14 @@ async fn conditions(input: &ConditionInput<'_>) -> Vec<(String, String)> {
         ),
         ("CPU model".to_string(), model),
         ("CPU count".to_string(), count.to_string()),
+        (
+            "CPU tick resolution".to_string(),
+            format!(
+                "{:.3} ms (CLK_TCK = {})",
+                1000.0 / f64_from(input.clk_tck),
+                input.clk_tck
+            ),
+        ),
         (
             "Note".to_string(),
             "A Ferro VM is shared with other Runs; wall time and CPU time can be affected by them."
@@ -1195,19 +1469,22 @@ enum Verdict {
     Omit,
 }
 
-fn render_report(
-    conditions: &[(String, String)],
-    results: &[VariantResult],
-    verdict: Verdict,
-) -> Result<String> {
-    if results.is_empty() {
+fn render_report(measurement: &Measurement, verdict: Verdict) -> Result<String> {
+    if measurement.results.is_empty() {
         bail!("the report has no measured variants");
+    }
+    if measurement.top_statements.is_empty() {
+        bail!("the report has no top Postgres statements");
     }
     let mut header = vec![
         "Variant".to_string(),
         "CPU p50 (ms)".to_string(),
         "CPU p95 (ms)".to_string(),
         "CPU p99 (ms)".to_string(),
+        "CPU mean (ms)".to_string(),
+        "Process CPU/request (ms)".to_string(),
+        "Unattributed CPU/request (ms)".to_string(),
+        "Postgres CPU/request (ms)".to_string(),
         "DB p50 (ms)".to_string(),
         "DB p95 (ms)".to_string(),
         "DB p99 (ms)".to_string(),
@@ -1219,7 +1496,8 @@ fn render_report(
     if matches!(verdict, Verdict::Include) {
         header.push("Verdict".to_string());
     }
-    let rows: Vec<Vec<String>> = results
+    let rows: Vec<Vec<String>> = measurement
+        .results
         .iter()
         .map(|result| {
             let mut row = vec![
@@ -1227,6 +1505,10 @@ fn render_report(
                 format!("{:.3}", result.cpu.p50),
                 format!("{:.3}", result.cpu.p95),
                 format!("{:.3}", result.cpu.p99),
+                format!("{:.3}", result.cpu_mean_ms),
+                format!("{:.3}", result.process_cpu_per_request_ms),
+                format!("{:.3}", result.unattributed_cpu_per_request_ms),
+                format!("{:.3}", result.postgres_cpu_per_request_ms),
                 format!("{:.3}", result.db.p50),
                 format!("{:.3}", result.db.p95),
                 format!("{:.3}", result.db.p99),
@@ -1249,19 +1531,76 @@ fn render_report(
         })
         .collect();
     validate_table(&header, &rows)?;
-    for (name, value) in conditions {
+    for (name, value) in &measurement.conditions {
         if name.trim().is_empty() || value.trim().is_empty() {
             bail!("condition {name:?} has an empty name or value");
         }
     }
+    let statements_header = vec![
+        "Query".to_string(),
+        "Calls".to_string(),
+        "Total (ms)".to_string(),
+        "Mean (ms)".to_string(),
+        "Shared blocks hit".to_string(),
+        "Shared blocks read".to_string(),
+    ];
+    let statements_rows: Vec<Vec<String>> = measurement
+        .top_statements
+        .iter()
+        .map(|statement| {
+            vec![
+                collapse_sql(&statement.query),
+                statement.calls.to_string(),
+                format!("{:.3}", statement.total_exec_time),
+                format!("{:.3}", statement.mean_exec_time),
+                statement.shared_blks_hit.to_string(),
+                statement.shared_blks_read.to_string(),
+            ]
+        })
+        .collect();
+    validate_table(&statements_header, &statements_rows)?;
+    let clock_per_read_us = measurement.clock_cost.per_read.as_secs_f64() * 1_000_000.0;
+    let clock_added_ms = measurement.clock_cost.per_read.as_secs_f64()
+        * measurement.clock_cost.reads_per_request
+        * 1000.0;
+    let clock_header = vec!["Measure".to_string(), "Value".to_string()];
+    let clock_rows = vec![
+        vec![
+            "One `CLOCK_THREAD_CPUTIME_ID` read".to_string(),
+            format!("{clock_per_read_us:.3} µs"),
+        ],
+        vec![
+            "Clock reads per request".to_string(),
+            format!("{:.2}", measurement.clock_cost.reads_per_request),
+        ],
+        vec![
+            "CPU Time added per request".to_string(),
+            format!("{clock_added_ms:.4} ms"),
+        ],
+    ];
+    validate_table(&clock_header, &clock_rows)?;
 
     let mut report = String::new();
     report.push_str("# Runway Benchmark: Designers\n\n## Conditions\n\n");
     report.push_str("| Condition | Value |\n| --- | --- |\n");
-    for (name, value) in conditions {
+    for (name, value) in &measurement.conditions {
         writeln!(report, "| {name} | {value} |").expect("writing to a String cannot fail");
     }
     report.push_str("\n## Results\n\n");
+    write_table(&mut report, &header, &rows);
+    report.push_str("\n## Top Postgres statements\n\n");
+    write_table(&mut report, &statements_header, &statements_rows);
+    report.push_str("\n## Clock read cost\n\n");
+    writeln!(
+        report,
+        "Measured with a loop of {CLOCK_READ_LOOP} `CLOCK_THREAD_CPUTIME_ID` reads.\n"
+    )
+    .expect("writing to a String cannot fail");
+    write_table(&mut report, &clock_header, &clock_rows);
+    Ok(report)
+}
+
+fn write_table(report: &mut String, header: &[String], rows: &[Vec<String>]) {
     writeln!(report, "| {} |", header.join(" | ")).expect("writing to a String cannot fail");
     writeln!(
         report,
@@ -1274,7 +1613,14 @@ fn render_report(
     for row in rows {
         writeln!(report, "| {} |", row.join(" | ")).expect("writing to a String cannot fail");
     }
-    Ok(report)
+}
+
+fn collapse_sql(query: &str) -> String {
+    query
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('|', "\\|")
 }
 
 fn validate_table(header: &[String], rows: &[Vec<String>]) -> Result<()> {
@@ -1399,15 +1745,18 @@ mod tests {
         assert!(parse_server_timing("cpu;dur=0.412, total;dur=0.5").is_err());
     }
 
-    #[test]
-    fn the_report_uses_within_or_over_per_variant() {
-        let result = VariantResult {
+    fn sample_result() -> VariantResult {
+        VariantResult {
             name: "GET /v1/designers".to_string(),
             cpu: Percentiles {
                 p50: 0.2,
                 p95: 0.9,
                 p99: 0.95,
             },
+            cpu_mean_ms: 0.3,
+            process_cpu_per_request_ms: 0.5,
+            unattributed_cpu_per_request_ms: 0.2,
+            postgres_cpu_per_request_ms: 22.0,
             db: Percentiles {
                 p50: 1.0,
                 p95: 9.0,
@@ -1419,15 +1768,61 @@ mod tests {
                 p99: 3.0,
             },
             statements_per_request: 4.0,
-        };
-        let conditions = vec![("Commit".to_string(), "abc123".to_string())];
-        let normal =
-            render_report(&conditions, std::slice::from_ref(&result), Verdict::Include).unwrap();
+        }
+    }
+
+    fn sample_measurement(result: VariantResult) -> Measurement {
+        Measurement {
+            conditions: vec![
+                ("Commit".to_string(), "abc123".to_string()),
+                (
+                    "CPU tick resolution".to_string(),
+                    "10.000 ms (CLK_TCK = 100)".to_string(),
+                ),
+            ],
+            results: vec![result],
+            top_statements: vec![StatementStat {
+                query: "SELECT\n  id | name FROM designer".to_string(),
+                calls: 400,
+                total_exec_time: 123.456,
+                mean_exec_time: 0.309,
+                shared_blks_hit: 1000,
+                shared_blks_read: 12,
+            }],
+            clock_cost: ClockCost {
+                per_read: Duration::from_nanos(800),
+                reads_per_request: 12.5,
+            },
+        }
+    }
+
+    #[test]
+    fn the_report_uses_within_or_over_per_variant() {
+        let measurement = sample_measurement(sample_result());
+        let normal = render_report(&measurement, Verdict::Include).unwrap();
         assert!(normal.contains("| GET /v1/designers |"));
         assert!(normal.contains("| within |"));
-        let smoke = render_report(&conditions, &[result], Verdict::Omit).unwrap();
+        let smoke = render_report(&measurement, Verdict::Omit).unwrap();
         assert!(!smoke.contains("Verdict"));
         assert!(!smoke.contains("within"));
+    }
+
+    #[test]
+    fn the_report_has_process_postgres_top_statement_and_clock_sections() {
+        let report = render_report(&sample_measurement(sample_result()), Verdict::Omit).unwrap();
+        assert!(report.contains("CPU mean (ms)"));
+        assert!(report.contains("Process CPU/request (ms)"));
+        assert!(report.contains("Unattributed CPU/request (ms)"));
+        assert!(report.contains("Postgres CPU/request (ms)"));
+        assert!(report.contains("| 0.300 | 0.500 | 0.200 | 22.000 |"));
+        assert!(report.contains("CPU tick resolution | 10.000 ms (CLK_TCK = 100)"));
+        assert!(report.contains("## Top Postgres statements"));
+        assert!(report.contains("SELECT id \\| name FROM designer"));
+        assert!(report.contains("| 400 | 123.456 | 0.309 | 1000 | 12 |"));
+        assert!(report.contains("## Clock read cost"));
+        assert!(report.contains("0.800 µs"));
+        assert!(report.contains("| Clock reads per request | 12.50 |"));
+        assert!(report.contains("0.0100 ms"));
     }
 
     #[test]
@@ -1446,6 +1841,10 @@ mod tests {
                 p95: 1.0,
                 p99: 1.0,
             },
+            cpu_mean_ms: 0.1,
+            process_cpu_per_request_ms: 0.2,
+            unattributed_cpu_per_request_ms: 0.1,
+            postgres_cpu_per_request_ms: 3.0,
             db: Percentiles {
                 p50: 1.0,
                 p95: 10.0,
@@ -1471,6 +1870,7 @@ mod tests {
         let services = Services {
             pg_host: "localhost".to_string(),
             pg_port: 5432,
+            pgdata: "/tmp/postgres".to_string(),
             s3_endpoint: "http://localhost:9000".to_string(),
             access_key: "runway".to_string(),
             secret_key: "super-secret".into(),

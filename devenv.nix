@@ -54,6 +54,7 @@ in
   services.postgres = {
     enable = true;
     package = pkgs.postgresql_18;
+    settings.shared_preload_libraries = "pg_stat_statements";
     # A plain `runway` role owns the database, so the URL names it instead of
     # whatever user the shell runs as; it creates each test's own database.
     initialDatabases = [
