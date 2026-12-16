@@ -46,6 +46,11 @@ in
     statix
   ];
 
+  scripts.bench = {
+    description = "Seed a synthetic catalogue, measure the Catalogue API and write a report";
+    exec = "cargo run -p runway-bench --bin bench -- \"$@\"";
+  };
+
   services.postgres = {
     enable = true;
     package = pkgs.postgresql_18;
@@ -132,6 +137,7 @@ in
     cargo clippy --workspace --all-targets
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
     cargo test --workspace
+    bench --scale 0.001 --smoke
     nix run .#schema-test
     nix fmt -- --ci
     statix check .

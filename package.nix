@@ -31,6 +31,8 @@ rustPlatform.buildRustPackage {
       ./api/src
       ./api/templates
       ./api/static
+      ./bench/Cargo.toml
+      ./bench/src
     ];
   };
 
