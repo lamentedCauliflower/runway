@@ -100,6 +100,24 @@ _Avoid_: app, consumer, tenant
 Kept in the catalogue but withheld from the Catalogue API, together with everything under it. Only an Admin hides or unhides a record.
 _Avoid_: deleted, takedown, unpublished, unlisted (an Image its Source no longer lists)
 
+### Request cost
+
+**CPU Time**:
+The CPU time `runway-api`'s threads spend on one request while they work on it, user and system together. It excludes Postgres, which runs in its own processes.
+_Avoid_: latency, response time, busy time, duration
+
+**Database Time**:
+The summed time of one request's statements to Postgres, as `runway-api` waits for them.
+_Avoid_: query time, DB latency
+
+**Benchmark**:
+The repeatable run that sends a fixed set of requests to each Catalogue API endpoint over a synthetic catalogue and reports their CPU Time and Database Time.
+_Avoid_: load test, perf test, profile
+
+**Request Budget**:
+The most CPU Time and Database Time a Catalogue API request may take in the Benchmark, at the 95th percentile.
+_Avoid_: SLO, target, limit, ceiling
+
 ### Administration
 
 **Admin**:
