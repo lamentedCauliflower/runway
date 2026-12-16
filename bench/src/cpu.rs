@@ -19,9 +19,9 @@ fn thread_cpu_ns() -> u64 {
     // SAFETY: `time` is a valid, uniquely borrowed write destination and
     // `CLOCK_THREAD_CPUTIME_ID` is a supported clock on Linux.
     unsafe {
-        libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time);
+        libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut time);
     }
-    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
+    time.tv_sec.cast_unsigned() * 1_000_000_000 + time.tv_nsec.cast_unsigned()
 }
 
 /// The CPU time one `CLOCK_THREAD_CPUTIME_ID` read costs, from a loop of `reads`.

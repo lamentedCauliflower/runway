@@ -1203,11 +1203,14 @@ fn cpu_ms_per_request(ticks: u64, clk_tck: u64, requests: u64) -> f64 {
     f64_from(ticks) * 1000.0 / (f64_from(clk_tck) * f64_from(requests))
 }
 
-async fn measure_variant(
-    context: &MeasurementContext<'_>,
-    variant: Variant,
-    logged: &mut u64,
-) -> Result<(VariantResult, u64)> {
+struct TimedRequest {
+    cpu_ms: f64,
+    db_ms: f64,
+    wall_ms: f64,
+    statements: u64,
+}
+
+async fn warm_up(context: &MeasurementContext<'_>, variant: Variant) -> Result<()> {
     for request in 0..WARMUP_REQUESTS {
         let url = variant.url(context, request);
         let response = context
@@ -1227,6 +1230,60 @@ async fn measure_variant(
             .await
             .with_context(|| format!("reading the warm-up response from {url}"))?;
     }
+    Ok(())
+}
+
+async fn timed_request(
+    context: &MeasurementContext<'_>,
+    variant: Variant,
+    request: u64,
+) -> Result<TimedRequest> {
+    let url = variant.url(context, request);
+    let started = Instant::now();
+    let response = context
+        .client
+        .get(&url)
+        .bearer_auth(context.key)
+        .send()
+        .await
+        .with_context(|| format!("requesting {url}"))?;
+    let status = response.status();
+    let server_timing = response
+        .headers()
+        .get("server-timing")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let body = response
+        .bytes()
+        .await
+        .with_context(|| format!("reading the response from {url}"))?;
+    let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if !status.is_success() {
+        bail!(
+            "{} answered {status}: {}",
+            variant.name(),
+            String::from_utf8_lossy(&body)
+        );
+    }
+    let header = server_timing
+        .as_deref()
+        .with_context(|| format!("{} has no Server-Timing header", variant.name()))?;
+    let timing =
+        parse_server_timing(header).with_context(|| format!("parsing Server-Timing {header:?}"))?;
+    Ok(TimedRequest {
+        cpu_ms: timing.cpu_ms,
+        db_ms: timing.db_ms,
+        wall_ms,
+        statements: timing.statements,
+    })
+}
+
+async fn measure_variant(
+    context: &MeasurementContext<'_>,
+    variant: Variant,
+    logged: &mut u64,
+) -> Result<(VariantResult, u64)> {
+    warm_up(context, variant).await?;
     *logged = logged.saturating_add(WARMUP_REQUESTS);
     context.log.wait_for_requests(*logged).await?;
     let log_before = context.log.totals();
@@ -1239,41 +1296,10 @@ async fn measure_variant(
     let mut wall = Vec::with_capacity(capacity);
     let mut statements = 0u64;
     for request in 0..MEASURED_REQUESTS {
-        let url = variant.url(context, WARMUP_REQUESTS + request);
-        let started = Instant::now();
-        let response = context
-            .client
-            .get(&url)
-            .bearer_auth(context.key)
-            .send()
-            .await
-            .with_context(|| format!("requesting {url}"))?;
-        let status = response.status();
-        let server_timing = response
-            .headers()
-            .get("server-timing")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let body = response
-            .bytes()
-            .await
-            .with_context(|| format!("reading the response from {url}"))?;
-        let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
-        if !status.is_success() {
-            bail!(
-                "{} answered {status}: {}",
-                variant.name(),
-                String::from_utf8_lossy(&body)
-            );
-        }
-        let header = server_timing
-            .as_deref()
-            .with_context(|| format!("{} has no Server-Timing header", variant.name()))?;
-        let timing = parse_server_timing(header)
-            .with_context(|| format!("parsing Server-Timing {header:?}"))?;
+        let timing = timed_request(context, variant, WARMUP_REQUESTS + request).await?;
         cpu.push(timing.cpu_ms);
         db.push(timing.db_ms);
-        wall.push(wall_ms);
+        wall.push(timing.wall_ms);
         statements += timing.statements;
     }
     *logged = logged.saturating_add(MEASURED_REQUESTS);
@@ -1536,49 +1562,8 @@ fn render_report(measurement: &Measurement, verdict: Verdict) -> Result<String> 
             bail!("condition {name:?} has an empty name or value");
         }
     }
-    let statements_header = vec![
-        "Query".to_string(),
-        "Calls".to_string(),
-        "Total (ms)".to_string(),
-        "Mean (ms)".to_string(),
-        "Shared blocks hit".to_string(),
-        "Shared blocks read".to_string(),
-    ];
-    let statements_rows: Vec<Vec<String>> = measurement
-        .top_statements
-        .iter()
-        .map(|statement| {
-            vec![
-                collapse_sql(&statement.query),
-                statement.calls.to_string(),
-                format!("{:.3}", statement.total_exec_time),
-                format!("{:.3}", statement.mean_exec_time),
-                statement.shared_blks_hit.to_string(),
-                statement.shared_blks_read.to_string(),
-            ]
-        })
-        .collect();
-    validate_table(&statements_header, &statements_rows)?;
-    let clock_per_read_us = measurement.clock_cost.per_read.as_secs_f64() * 1_000_000.0;
-    let clock_added_ms = measurement.clock_cost.per_read.as_secs_f64()
-        * measurement.clock_cost.reads_per_request
-        * 1000.0;
-    let clock_header = vec!["Measure".to_string(), "Value".to_string()];
-    let clock_rows = vec![
-        vec![
-            "One `CLOCK_THREAD_CPUTIME_ID` read".to_string(),
-            format!("{clock_per_read_us:.3} µs"),
-        ],
-        vec![
-            "Clock reads per request".to_string(),
-            format!("{:.2}", measurement.clock_cost.reads_per_request),
-        ],
-        vec![
-            "CPU Time added per request".to_string(),
-            format!("{clock_added_ms:.4} ms"),
-        ],
-    ];
-    validate_table(&clock_header, &clock_rows)?;
+    let (statements_header, statements_rows) = statement_table(&measurement.top_statements)?;
+    let (clock_header, clock_rows) = clock_table(measurement.clock_cost)?;
 
     let mut report = String::new();
     report.push_str("# Runway Benchmark: Designers\n\n## Conditions\n\n");
@@ -1598,6 +1583,54 @@ fn render_report(measurement: &Measurement, verdict: Verdict) -> Result<String> 
     .expect("writing to a String cannot fail");
     write_table(&mut report, &clock_header, &clock_rows);
     Ok(report)
+}
+
+fn statement_table(statements: &[StatementStat]) -> Result<(Vec<String>, Vec<Vec<String>>)> {
+    let header = vec![
+        "Query".to_string(),
+        "Calls".to_string(),
+        "Total (ms)".to_string(),
+        "Mean (ms)".to_string(),
+        "Shared blocks hit".to_string(),
+        "Shared blocks read".to_string(),
+    ];
+    let rows: Vec<Vec<String>> = statements
+        .iter()
+        .map(|statement| {
+            vec![
+                collapse_sql(&statement.query),
+                statement.calls.to_string(),
+                format!("{:.3}", statement.total_exec_time),
+                format!("{:.3}", statement.mean_exec_time),
+                statement.shared_blks_hit.to_string(),
+                statement.shared_blks_read.to_string(),
+            ]
+        })
+        .collect();
+    validate_table(&header, &rows)?;
+    Ok((header, rows))
+}
+
+fn clock_table(clock_cost: ClockCost) -> Result<(Vec<String>, Vec<Vec<String>>)> {
+    let per_read_us = clock_cost.per_read.as_secs_f64() * 1_000_000.0;
+    let added_ms = clock_cost.per_read.as_secs_f64() * clock_cost.reads_per_request * 1000.0;
+    let header = vec!["Measure".to_string(), "Value".to_string()];
+    let rows = vec![
+        vec![
+            "One `CLOCK_THREAD_CPUTIME_ID` read".to_string(),
+            format!("{per_read_us:.3} µs"),
+        ],
+        vec![
+            "Clock reads per request".to_string(),
+            format!("{:.2}", clock_cost.reads_per_request),
+        ],
+        vec![
+            "CPU Time added per request".to_string(),
+            format!("{added_ms:.4} ms"),
+        ],
+    ];
+    validate_table(&header, &rows)?;
+    Ok((header, rows))
 }
 
 fn write_table(report: &mut String, header: &[String], rows: &[Vec<String>]) {
