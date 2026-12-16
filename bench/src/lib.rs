@@ -402,6 +402,14 @@ impl Bench {
             .execute(&mut admin)
             .await
             .with_context(|| format!("creating the bench database {database}"))?;
+        for setting in ["SET synchronous_commit = off", "SET work_mem = '64MB'"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER DATABASE {database} {setting}"
+            )))
+            .execute(&mut admin)
+            .await
+            .with_context(|| format!("configuring the bench database: {setting}"))?;
+        }
         admin.close().await.context("closing the admin connection")
     }
 
@@ -972,7 +980,6 @@ impl Catalogue<'_> {
                   $2::text || ':image:' || e.image_id::text, 'UTF8'
               )) AS h
           ) x
-         ORDER BY e.image_id
         ",
         )
         .bind(self.shape.image_collection_images.as_slice())
@@ -1056,7 +1063,6 @@ impl Catalogue<'_> {
                'full'::rendition_kind,
                sha256(convert_to($2::text || ':object:full:' || g.n::text, 'UTF8'))
           FROM generate_series(1::bigint, $1::bigint) AS g(n)
-         ORDER BY g.n
         ",
         )
         .bind(self.counts.images)
@@ -1423,6 +1429,33 @@ async fn seed_admin(pool: &PgPool) -> Result<i64> {
 
 async fn seed_catalogue(pool: &PgPool, seed: i64, scale: f64, counts: Counts) -> Result<Counts> {
     let seed_text = seed.to_string();
+    for table in [
+        "designer",
+        "collection",
+        "collection_city",
+        "image_collection",
+        "image",
+        "stored_object",
+        "rendition",
+        "collection_cover",
+        "designer_hidden",
+        "collection_hidden",
+        "image_collection_hidden",
+        "image_hidden",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {table} SET UNLOGGED"
+        )))
+        .execute(pool)
+        .await
+        .with_context(|| format!("making {table} unlogged for the seed"))?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {table} SET (autovacuum_enabled = false)"
+        )))
+        .execute(pool)
+        .await
+        .with_context(|| format!("disabling autovacuum on {table} during the seed"))?;
+    }
     let source_id = seed_source(pool).await?;
     let admin_id = seed_admin(pool).await?;
     let shape = Shape::new(seed, scale, counts)?;
