@@ -966,6 +966,44 @@ impl Catalogue<'_> {
         Ok(())
     }
 
+    // Image Collections stay Hidden while Renditions are seeded so the Cover
+    // trigger's image_visible check stops at image_collection_hidden instead
+    // of walking the Collection and Designer Merge chains for every Image.
+    async fn hide_all_image_collections(&self) -> Result<()> {
+        sqlx::query(
+            r"
+        INSERT INTO image_collection_hidden (image_collection_id, hidden_by)
+        SELECT ic.id, $1
+          FROM image_collection ic
+         WHERE NOT EXISTS (
+             SELECT 1 FROM image_collection_hidden h
+              WHERE h.image_collection_id = ic.id
+           )
+        ",
+        )
+        .bind(self.admin_id)
+        .execute(self.pool)
+        .await
+        .context("hiding all Image Collections while seeding Renditions")?;
+        Ok(())
+    }
+
+    async fn restore_hidden_image_collections(&self) -> Result<()> {
+        sqlx::query(
+            r"
+        DELETE FROM image_collection_hidden h
+         USING image_collection ic
+         WHERE h.image_collection_id = ic.id
+           AND (hashint8extended(ic.id, $1 + 1007) & 1023) >= 31
+        ",
+        )
+        .bind(self.seed)
+        .execute(self.pool)
+        .await
+        .context("restoring the hidden Image Collections after seeding Renditions")?;
+        Ok(())
+    }
+
     async fn restore_hidden_collections(&self) -> Result<()> {
         sqlx::query(
             r"
@@ -1524,7 +1562,9 @@ async fn seed_catalogue(pool: &PgPool, seed: i64, scale: f64, counts: Counts) ->
     catalogue.seed_stored_objects().await?;
     catalogue.analyze_before_renditions().await?;
     catalogue.hide_all_collections().await?;
+    catalogue.hide_all_image_collections().await?;
     catalogue.seed_renditions().await?;
+    catalogue.restore_hidden_image_collections().await?;
     catalogue.restore_hidden_collections().await?;
     catalogue.advance_sequences().await?;
     catalogue.analyze().await?;
