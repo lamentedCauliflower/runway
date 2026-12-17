@@ -493,6 +493,9 @@ $$;
 -- check fires for every pending designer. Deleting both the links and the
 -- designers in single statements leaves no link or merge pointer behind.
 DELETE FROM designer_source_link;
+-- The stored visibility relation holds a RESTRICT reference to every visible
+-- Designer (0031), so clearing the catalogue clears it first.
+DELETE FROM visible_designer;
 DELETE FROM designer;
 
 -- Moving a Designer's only Source Link to another Designer is refused by the
