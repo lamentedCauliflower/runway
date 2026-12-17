@@ -872,8 +872,9 @@ impl Catalogue<'_> {
         OVERRIDING SYSTEM VALUE
         SELECT n.id,
                $3::smallint,
-               'ic-' || n.id::text || '-' || substr(encode(x.h, 'hex'), 1, 16),
-               'https://bench.example/image-collections/' || n.id::text || '-'
+               'ic-' || lpad(n.id::text, 10, '0') || '-' || substr(encode(x.h, 'hex'), 1, 16),
+               'https://bench.example/image-collections/'
+                   || lpad(n.id::text, 10, '0') || '-'
                    || substr(encode(x.h, 'hex'), 1, 16),
                n.collection_id,
                n.kind
@@ -1017,6 +1018,7 @@ impl Catalogue<'_> {
                (hashint8extended(e.image_id::bigint, $3 + 1009) & 1023) >= 52,
                '2026-01-01T00:00:00Z'::timestamptz
           FROM expanded e
+         ORDER BY e.image_id
         ",
         )
         .bind(self.shape.image_collection_images.as_slice())
@@ -1097,25 +1099,6 @@ impl Catalogue<'_> {
             r"
         INSERT INTO rendition (image_id, kind, sha256)
         SELECT g.n,
-               'full'::rendition_kind,
-               int8send($2::bigint) || int8send(g.n * 2)
-                   || decode(md5(convert_to(
-                       $3::text || ':object:full:' || g.n::text, 'UTF8'
-                   )), 'hex')
-          FROM generate_series(1::bigint, $1::bigint) AS g(n)
-        ",
-        )
-        .bind(self.counts.images)
-        .bind(self.seed)
-        .bind(self.seed_text)
-        .execute(self.pool)
-        .await
-        .context("seeding full Renditions")?;
-
-        sqlx::query(
-            r"
-        INSERT INTO rendition (image_id, kind, sha256)
-        SELECT g.n,
                'thumbnail'::rendition_kind,
                int8send($2::bigint) || int8send(g.n * 2 + 1)
                    || decode(md5(convert_to(
@@ -1131,6 +1114,26 @@ impl Catalogue<'_> {
         .execute(self.pool)
         .await
         .context("seeding thumbnail Renditions")?;
+
+        sqlx::query(
+            r"
+        INSERT INTO rendition (image_id, kind, sha256)
+        SELECT g.n,
+               'full'::rendition_kind,
+               int8send($2::bigint) || int8send(g.n * 2)
+                   || decode(md5(convert_to(
+                       $3::text || ':object:full:' || g.n::text, 'UTF8'
+                   )), 'hex')
+          FROM generate_series(1::bigint, $1::bigint) AS g(n)
+         ORDER BY g.n
+        ",
+        )
+        .bind(self.counts.images)
+        .bind(self.seed)
+        .bind(self.seed_text)
+        .execute(self.pool)
+        .await
+        .context("seeding full Renditions")?;
         Ok(())
     }
 
@@ -1151,11 +1154,13 @@ impl Catalogue<'_> {
         Ok(())
     }
 
-    async fn vacuum(&self) -> Result<()> {
-        sqlx::query("VACUUM (ANALYZE)")
+    // Only statistics are needed: the seed leaves no dead tuples to reclaim,
+    // and VACUUM's full scan of every table and index dominates at scale.
+    async fn analyze(&self) -> Result<()> {
+        sqlx::query("ANALYZE")
             .execute(self.pool)
             .await
-            .context("vacuuming and analysing the seeded catalogue")?;
+            .context("analysing the seeded catalogue")?;
         Ok(())
     }
 
@@ -1522,7 +1527,7 @@ async fn seed_catalogue(pool: &PgPool, seed: i64, scale: f64, counts: Counts) ->
     catalogue.seed_renditions().await?;
     catalogue.restore_hidden_collections().await?;
     catalogue.advance_sequences().await?;
-    catalogue.vacuum().await?;
+    catalogue.analyze().await?;
     catalogue.verify_counts().await?;
     catalogue.verify_covers().await?;
     catalogue.verify_distribution().await?;
