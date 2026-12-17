@@ -117,11 +117,13 @@ pub(crate) async fn measure(
         .map(|path| path.as_str().to_string())
         .unwrap_or_else(|| request.uri().path().to_string());
     let cpu_ns = Arc::new(AtomicU64::new(0));
+    let clock_reads = Arc::new(AtomicU64::new(0));
     let db = Arc::new(DbCost::default());
 
     let future = MeasuredFuture {
         inner: Box::pin(next.run(request)),
         cpu_ns: Arc::clone(&cpu_ns),
+        clock_reads: Arc::clone(&clock_reads),
         db: Arc::clone(&db),
     };
     let mut response = future.await;
@@ -154,6 +156,7 @@ pub(crate) async fn measure(
         status: parts.status,
         started,
         cpu_ns,
+        clock_reads,
         db,
         logged: AtomicBool::new(false),
     };
@@ -172,6 +175,7 @@ struct RequestCost {
     status: StatusCode,
     started: Instant,
     cpu_ns: Arc<AtomicU64>,
+    clock_reads: Arc<AtomicU64>,
     db: Arc<DbCost>,
     logged: AtomicBool,
 }
@@ -183,6 +187,7 @@ impl RequestCost {
         }
         let wall_us = self.started.elapsed().as_micros() as u64;
         let cpu_us = self.cpu_ns.load(Ordering::SeqCst) / 1000;
+        let clock_reads = self.clock_reads.load(Ordering::SeqCst);
         let db_us = self.db.ns.load(Ordering::SeqCst) / 1000;
         let statements = self.db.statements.load(Ordering::SeqCst);
         tracing::info!(
@@ -194,6 +199,7 @@ impl RequestCost {
             status = self.status.as_u16(),
             wall_us,
             cpu_us,
+            clock_reads,
             db_us,
             statements,
             "request"
@@ -205,6 +211,7 @@ impl RequestCost {
 struct MeasuredFuture<F> {
     inner: Pin<Box<F>>,
     cpu_ns: Arc<AtomicU64>,
+    clock_reads: Arc<AtomicU64>,
     db: Arc<DbCost>,
 }
 
@@ -212,11 +219,17 @@ impl<F: Future> Future for MeasuredFuture<F> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let MeasuredFuture { inner, cpu_ns, db } = self.get_mut();
+        let MeasuredFuture {
+            inner,
+            cpu_ns,
+            clock_reads,
+            db,
+        } = self.get_mut();
         let before = thread_cpu_ns();
         let output = poll_as_current(db, || inner.as_mut().poll(cx));
         let after = thread_cpu_ns();
         cpu_ns.fetch_add(after - before, Ordering::SeqCst);
+        clock_reads.fetch_add(2, Ordering::SeqCst);
         output
     }
 }
@@ -240,6 +253,7 @@ impl http_body::Body for MeasuredBody {
         let output = poll_as_current(&this.cost.db, || this.inner.as_mut().poll_frame(cx));
         let after = thread_cpu_ns();
         this.cost.cpu_ns.fetch_add(after - before, Ordering::SeqCst);
+        this.cost.clock_reads.fetch_add(2, Ordering::SeqCst);
         if matches!(&output, Poll::Ready(None | Some(Err(_)))) {
             this.cost.log();
         }
