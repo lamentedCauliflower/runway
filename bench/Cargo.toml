@@ -13,13 +13,14 @@ anyhow.workspace = true
 aws-sdk-s3.workspace = true
 chrono.workspace = true
 clap.workspace = true
+libc.workspace = true
 reqwest.workspace = true
 runway-storage = { path = "../storage" }
 secrecy.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
-tokio = { workspace = true, features = ["fs", "net", "process", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "time"] }
 
 [dev-dependencies]
 

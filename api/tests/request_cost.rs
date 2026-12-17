@@ -176,6 +176,13 @@ async fn check_response(
     let db_us = fields["db_us"]
         .as_u64()
         .expect("db_us is whole microseconds");
+    let clock_reads = fields["clock_reads"]
+        .as_u64()
+        .expect("clock_reads is a whole count");
+    assert!(
+        clock_reads >= 2 && clock_reads % 2 == 0,
+        "clock_reads {clock_reads} counts two reads per poll"
+    );
     let statements = fields["statements"]
         .as_u64()
         .expect("statements is a whole count");
