@@ -55,6 +55,10 @@ const MIN_DESIGNERS: i64 = 12;
 const CPU_BUDGET_MS: f64 = 1.0;
 const DB_BUDGET_MS: f64 = 10.0;
 
+/// The catalogue size and seed a fresh run uses without flags.
+const DEFAULT_SEED: i64 = 2026;
+const DEFAULT_SCALE: f64 = 0.25;
+
 /// What `bench` does, from the command line.
 #[derive(Debug, Clone, Parser)]
 #[command(
@@ -63,17 +67,23 @@ const DB_BUDGET_MS: f64 = 10.0;
 )]
 pub struct Args {
     /// The catalogue seed; the same seed and scale produce the same catalogue.
-    #[arg(long, default_value_t = 2026)]
-    pub seed: i64,
+    #[arg(long)]
+    pub seed: Option<i64>,
     /// The fraction of firstVIEW's catalogue size to seed (1 is about 8M Images).
-    #[arg(long, default_value_t = 0.25)]
-    pub scale: f64,
+    #[arg(long)]
+    pub scale: Option<f64>,
     /// Where to write the Markdown report (default: `docs/benchmark/<date>-catalogue-api.md`).
     #[arg(long)]
     pub out: Option<PathBuf>,
     /// Write the report to a temporary path and omit the Request Budget verdict.
     #[arg(long)]
     pub smoke: bool,
+    /// Keep the seeded database and bucket instead of dropping them.
+    #[arg(long, conflicts_with = "reuse")]
+    pub keep: bool,
+    /// Measure a database kept by `--keep`, applying this commit's migrations.
+    #[arg(long, value_name = "DATABASE")]
+    pub reuse: Option<String>,
 }
 
 /// The row counts the seed creates, derived from the scale alone.
@@ -409,6 +419,26 @@ impl Resources {
     }
 }
 
+/// What a kept database remembers about the seed that created it.
+#[derive(Debug, Clone)]
+struct CatalogueMetadata {
+    seed: i64,
+    scale: f64,
+    seeded_commit: String,
+    bucket: String,
+}
+
+/// The row counts read from the measured database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RowCounts {
+    designers: i64,
+    collections: i64,
+    image_collections: i64,
+    images: i64,
+    renditions: i64,
+    stored_objects: i64,
+}
+
 /// What a successful benchmark run produced.
 #[derive(Debug)]
 struct Measurement {
@@ -465,7 +495,10 @@ struct Bench {
     services: Services,
     repo: PathBuf,
     resources: Resources,
+    seed: i64,
+    scale: f64,
     counts: Counts,
+    existing: Option<CatalogueMetadata>,
 }
 
 impl Bench {
@@ -495,11 +528,28 @@ impl Bench {
 
     async fn measure(&self) -> Result<Measurement> {
         let db_url = database_url(&self.services, &self.resources.database);
-        let seeded = self.seed_database(&db_url).await?;
-        let key = seed_client(&seeded.pool, self.args.seed).await?;
+        let (pool, key, seeding_time, metadata) = if let Some(metadata) = &self.existing {
+            let pool = self.reuse_database(&db_url, metadata).await?;
+            (pool, bench_key(self.seed), Duration::ZERO, metadata.clone())
+        } else {
+            let seeded = self.seed_database(&db_url).await?;
+            let key = seed_client(&seeded.pool, self.seed).await?;
+            let seeded_commit = git_commit(&self.repo)
+                .await
+                .unwrap_or_else(|_| "unknown".to_string());
+            let metadata = CatalogueMetadata {
+                seed: self.seed,
+                scale: self.scale,
+                seeded_commit,
+                bucket: self.resources.bucket.clone(),
+            };
+            write_metadata(&seeded.pool, &metadata).await?;
+            (seeded.pool, key, seeded.seeding_time, metadata)
+        };
+        let row_counts = read_row_counts(&pool).await?;
         let designer_ids: Vec<i64> =
             sqlx::query_scalar("SELECT id FROM designer WHERE designer_visible(id) ORDER BY id")
-                .fetch_all(&seeded.pool)
+                .fetch_all(&pool)
                 .await
                 .context("reading the visible Designers")?;
         if designer_ids.is_empty() {
@@ -512,28 +562,36 @@ impl Bench {
             .context("joining the clock read cost measurement")??;
         let conditions = conditions(&ConditionInput {
             repo: &self.repo,
-            args: &self.args,
-            counts: self.counts,
-            seeding_time: seeded.seeding_time,
+            seed: self.seed,
+            scale: self.scale,
+            counts: row_counts,
+            catalogue: if self.existing.is_some() {
+                "reused"
+            } else {
+                "seeded"
+            },
+            seeded_commit: &metadata.seeded_commit,
+            database: (self.args.keep || self.args.reuse.is_some())
+                .then_some(self.resources.database.as_str()),
+            seeding_time,
             clk_tck,
         })
         .await;
-        let measured =
-            match filter_values(&seeded.pool, self.args.seed, self.counts, &designer_ids).await {
-                Ok(filters) => {
-                    self.measure_api(
-                        &ApiRun {
-                            db_url: &db_url,
-                            key: &key,
-                            designer_ids: &designer_ids,
-                        },
-                        &filters,
-                    )
-                    .await
-                }
-                Err(err) => Err(err),
-            };
-        seeded.pool.close().await;
+        let measured = match filter_values(&pool, self.seed, self.counts, &designer_ids).await {
+            Ok(filters) => {
+                self.measure_api(
+                    &ApiRun {
+                        db_url: &db_url,
+                        key: &key,
+                        designer_ids: &designer_ids,
+                    },
+                    &filters,
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        };
+        pool.close().await;
         let measured = measured?;
         let top_statements = self.top_statements().await?;
         Ok(Measurement {
@@ -545,6 +603,38 @@ impl Bench {
                 reads_per_request: measured.clock_reads_per_request,
             },
         })
+    }
+
+    async fn reuse_database(&self, db_url: &str, metadata: &CatalogueMetadata) -> Result<PgPool> {
+        let storage_settings = Settings {
+            database_url: db_url.to_string(),
+            s3_endpoint: self.services.s3_endpoint.clone(),
+            s3_region: "us-east-1".to_string(),
+            s3_bucket: metadata.bucket.clone(),
+            s3_access_key_id: self.services.access_key.clone(),
+            s3_secret_access_key: self.services.secret_key.clone(),
+        };
+        let storage = Storage::connect(&storage_settings)
+            .await
+            .context("connecting to the reused bench database and bucket")?;
+        storage
+            .migrate()
+            .await
+            .context("applying the current commit's migrations to the reused bench database")?;
+        storage
+            .ensure_bucket()
+            .await
+            .context("ensuring the reused bench bucket")?;
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(db_url)
+            .await
+            .context("opening the reused bench database pool")?;
+        sqlx::query("ANALYZE")
+            .execute(&pool)
+            .await
+            .context("analysing the reused catalogue")?;
+        Ok(pool)
     }
 
     async fn prepare_postgres(&self) -> Result<()> {
@@ -634,8 +724,8 @@ impl Bench {
         let s3 = self.services.s3_client();
         seed_catalogue(SeedTarget {
             pool: &pool,
-            seed: self.args.seed,
-            scale: self.args.scale,
+            seed: self.seed,
+            scale: self.scale,
             counts: self.counts,
             s3: &s3,
             bucket: &self.resources.bucket,
@@ -666,7 +756,7 @@ impl Bench {
             client: &client,
             base_url: &api.base_url,
             key: run.key,
-            seed: self.args.seed,
+            seed: self.seed,
             designer_ids: run.designer_ids,
             filters,
             deep: HashMap::new(),
@@ -731,17 +821,58 @@ impl Bench {
 /// cannot be built, started, stopped or measured, cleanup fails, or the report
 /// cannot be rendered or written.
 pub async fn run(args: Args) -> Result<()> {
-    let counts = Counts::for_scale(args.scale)?;
-    let bench = Bench {
-        args,
-        services: Services::from_env()?,
-        repo: repo_root()?,
-        resources: Resources::new(),
-        counts,
+    let services = Services::from_env()?;
+    let repo = repo_root()?;
+    let (bench, reused) = if let Some(database) = args.reuse.clone() {
+        let metadata = read_metadata(&services, &database).await?;
+        check_reuse_request(&database, &metadata, args.seed, args.scale)?;
+        let seed = metadata.seed;
+        let scale = metadata.scale;
+        let counts = Counts::for_scale(scale)?;
+        let resources = Resources {
+            database,
+            bucket: metadata.bucket.clone(),
+        };
+        let bench = Bench {
+            args,
+            services,
+            repo,
+            resources,
+            seed,
+            scale,
+            counts,
+            existing: Some(metadata),
+        };
+        (bench, true)
+    } else {
+        let seed = args.seed.unwrap_or(DEFAULT_SEED);
+        let scale = args.scale.unwrap_or(DEFAULT_SCALE);
+        let counts = Counts::for_scale(scale)?;
+        let bench = Bench {
+            args,
+            services,
+            repo,
+            resources: Resources::new(),
+            seed,
+            scale,
+            counts,
+            existing: None,
+        };
+        (bench, false)
     };
-    bench.create_database().await?;
+    if !reused {
+        bench.create_database().await?;
+    }
     let work = bench.measure().await;
-    let cleaned = cleanup_resources(&bench.services, &bench.resources).await;
+    let cleaned = if reused || bench.args.keep {
+        Ok(())
+    } else {
+        cleanup_resources(&bench.services, &bench.resources).await
+    };
+    if bench.args.keep {
+        println!("kept database {}", bench.resources.database);
+        println!("kept bucket {}", bench.resources.bucket);
+    }
     let measurement = match (work, cleaned) {
         (Ok(measurement), Ok(())) => measurement,
         (Ok(_), Err(cleanup)) => return Err(cleanup),
@@ -753,6 +884,150 @@ pub async fn run(args: Args) -> Result<()> {
         }
     };
     bench.write_report(&measurement).await
+}
+
+fn check_reuse_request(
+    database: &str,
+    metadata: &CatalogueMetadata,
+    seed: Option<i64>,
+    scale: Option<f64>,
+) -> Result<()> {
+    if let Some(seed) = seed
+        && seed != metadata.seed
+    {
+        bail!(
+            "bench database {database} was seeded with --seed {} but --seed {seed} was requested",
+            metadata.seed
+        );
+    }
+    if let Some(scale) = scale
+        && scale.to_bits() != metadata.scale.to_bits()
+    {
+        bail!(
+            "bench database {database} was seeded at --scale {} but --scale {scale} was requested",
+            metadata.scale
+        );
+    }
+    Ok(())
+}
+
+async fn read_metadata(services: &Services, database: &str) -> Result<CatalogueMetadata> {
+    let mut admin = PgConnection::connect(&database_url(services, "runway"))
+        .await
+        .context("connecting to Postgres (run bench under devenv)")?;
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)")
+            .bind(database)
+            .fetch_one(&mut admin)
+            .await
+            .context("looking for the reused bench database")?;
+    admin
+        .close()
+        .await
+        .context("closing the admin connection")?;
+    if !exists {
+        bail!(
+            "bench database {database} does not exist; --reuse needs a database kept by bench --keep"
+        );
+    }
+
+    let mut conn = PgConnection::connect(&database_url(services, database))
+        .await
+        .with_context(|| format!("connecting to bench database {database}"))?;
+    let has_metadata: bool =
+        sqlx::query_scalar("SELECT to_regclass('bench_catalogue') IS NOT NULL")
+            .fetch_one(&mut conn)
+            .await
+            .context("looking for the bench catalogue metadata")?;
+    if !has_metadata {
+        conn.close()
+            .await
+            .context("closing the metadata connection")?;
+        bail!(
+            "bench database {database} is not a kept Benchmark catalogue (no bench_catalogue metadata)"
+        );
+    }
+    let row: Option<(i64, f64, String, String)> = sqlx::query_as(
+        "SELECT seed, scale, seeded_commit, bucket
+           FROM bench_catalogue
+          WHERE singleton",
+    )
+    .fetch_optional(&mut conn)
+    .await
+    .with_context(|| format!("reading the metadata of bench database {database}"))?;
+    conn.close()
+        .await
+        .context("closing the metadata connection")?;
+    let Some((seed, scale, seeded_commit, bucket)) = row else {
+        bail!("bench database {database} has no bench_catalogue metadata row");
+    };
+    Ok(CatalogueMetadata {
+        seed,
+        scale,
+        seeded_commit,
+        bucket,
+    })
+}
+
+async fn write_metadata(pool: &PgPool, metadata: &CatalogueMetadata) -> Result<()> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS bench_catalogue (
+             singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+             seed bigint NOT NULL,
+             scale double precision NOT NULL,
+             seeded_commit text NOT NULL,
+             bucket text NOT NULL
+         )",
+    )
+    .execute(pool)
+    .await
+    .context("creating the bench catalogue metadata table")?;
+    sqlx::query(
+        "INSERT INTO bench_catalogue (singleton, seed, scale, seeded_commit, bucket)
+         VALUES (true, $1, $2, $3, $4)
+         ON CONFLICT (singleton) DO UPDATE SET
+             seed = EXCLUDED.seed,
+             scale = EXCLUDED.scale,
+             seeded_commit = EXCLUDED.seeded_commit,
+             bucket = EXCLUDED.bucket",
+    )
+    .bind(metadata.seed)
+    .bind(metadata.scale)
+    .bind(&metadata.seeded_commit)
+    .bind(&metadata.bucket)
+    .execute(pool)
+    .await
+    .context("writing the bench catalogue metadata")?;
+    Ok(())
+}
+
+async fn read_row_counts(pool: &PgPool) -> Result<RowCounts> {
+    let (designers, collections, image_collections, images, renditions, stored_objects): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM designer),
+                (SELECT count(*) FROM collection),
+                (SELECT count(*) FROM image_collection),
+                (SELECT count(*) FROM image),
+                (SELECT count(*) FROM rendition),
+                (SELECT count(*) FROM stored_object)",
+    )
+    .fetch_one(pool)
+    .await
+    .context("counting the rows of the measured catalogue")?;
+    Ok(RowCounts {
+        designers,
+        collections,
+        image_collections,
+        images,
+        renditions,
+        stored_objects,
+    })
 }
 
 async fn seed_source(pool: &PgPool) -> Result<i16> {
@@ -1852,8 +2127,12 @@ async fn seed_catalogue(target: SeedTarget<'_>) -> Result<Counts> {
     Ok(counts)
 }
 
+fn bench_key(seed: i64) -> String {
+    hex(&Sha256::digest(format!("{seed}:bench-key").as_bytes()))
+}
+
 async fn seed_client(pool: &PgPool, seed: i64) -> Result<String> {
-    let key = hex(&Sha256::digest(format!("{seed}:bench-key").as_bytes()));
+    let key = bench_key(seed);
     let hash = Sha256::digest(key.as_bytes());
     let client_id: i64 =
         sqlx::query_scalar("INSERT INTO client (name) VALUES ('bench') RETURNING id")
@@ -3112,23 +3391,36 @@ impl VariantResult {
 #[derive(Debug)]
 struct ConditionInput<'a> {
     repo: &'a Path,
-    args: &'a Args,
-    counts: Counts,
+    seed: i64,
+    scale: f64,
+    counts: RowCounts,
+    catalogue: &'a str,
+    seeded_commit: &'a str,
+    database: Option<&'a str>,
     seeding_time: Duration,
     clk_tck: u64,
 }
 
 async fn conditions(input: &ConditionInput<'_>) -> Vec<(String, String)> {
-    let commit = git_commit(input.repo)
+    let current_commit = git_commit(input.repo)
         .await
         .unwrap_or_else(|_| "unknown".to_string());
     let (model, count) = cpu_info().await;
-    let args = input.args;
     let counts = input.counts;
-    vec![
-        ("Commit".to_string(), commit),
-        ("Scale".to_string(), args.scale.to_string()),
-        ("Seed".to_string(), args.seed.to_string()),
+    let mut rows = vec![
+        ("Commit".to_string(), current_commit),
+        (
+            "Seeded at commit".to_string(),
+            input.seeded_commit.to_string(),
+        ),
+        ("Catalogue".to_string(), input.catalogue.to_string()),
+    ];
+    if let Some(database) = input.database {
+        rows.push(("Database".to_string(), database.to_string()));
+    }
+    rows.extend([
+        ("Scale".to_string(), input.scale.to_string()),
+        ("Seed".to_string(), input.seed.to_string()),
         ("Designers".to_string(), counts.designers.to_string()),
         ("Collections".to_string(), counts.collections.to_string()),
         (
@@ -3136,10 +3428,10 @@ async fn conditions(input: &ConditionInput<'_>) -> Vec<(String, String)> {
             counts.image_collections.to_string(),
         ),
         ("Images".to_string(), counts.images.to_string()),
-        ("Renditions".to_string(), (counts.images * 2).to_string()),
+        ("Renditions".to_string(), counts.renditions.to_string()),
         (
             "Stored objects".to_string(),
-            (counts.images * 2).to_string(),
+            counts.stored_objects.to_string(),
         ),
         (
             "Seeding time".to_string(),
@@ -3160,7 +3452,8 @@ async fn conditions(input: &ConditionInput<'_>) -> Vec<(String, String)> {
             "A Ferro VM is shared with other Runs; wall time and CPU time can be affected by them."
                 .to_string(),
         ),
-    ]
+    ]);
+    rows
 }
 
 async fn git_commit(repo: &Path) -> Result<String> {
@@ -3476,6 +3769,48 @@ async fn empty_bucket(s3: &aws_sdk_s3::Client, bucket: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn args_default_to_seed_and_scale_and_accept_keep_and_reuse() {
+        let args = Args::try_parse_from(["bench"]).unwrap();
+        assert_eq!(args.seed, None);
+        assert_eq!(args.scale, None);
+        assert!(!args.keep);
+        assert_eq!(args.reuse, None);
+
+        let keep = Args::try_parse_from(["bench", "--keep"]).unwrap();
+        assert!(keep.keep);
+
+        let reuse = Args::try_parse_from(["bench", "--reuse", "runway_bench_1"]).unwrap();
+        assert_eq!(reuse.reuse.as_deref(), Some("runway_bench_1"));
+        assert!(Args::try_parse_from(["bench", "--keep", "--reuse", "runway_bench_1"]).is_err());
+    }
+
+    #[test]
+    fn reuse_checks_the_seeded_seed_and_scale() {
+        let meta = CatalogueMetadata {
+            seed: 2026,
+            scale: 0.001,
+            seeded_commit: "abc123".to_string(),
+            bucket: "runway-bench-1".to_string(),
+        };
+        assert!(check_reuse_request("runway_bench_1", &meta, None, None).is_ok());
+        assert!(check_reuse_request("runway_bench_1", &meta, Some(2026), Some(0.001)).is_ok());
+
+        let err = check_reuse_request("runway_bench_1", &meta, Some(2025), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("runway_bench_1"));
+        assert!(err.contains("seed"));
+        assert!(err.contains("2025"));
+
+        let err = check_reuse_request("runway_bench_1", &meta, None, Some(0.01))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("runway_bench_1"));
+        assert!(err.contains("scale"));
+        assert!(err.contains("0.01"));
+    }
 
     #[test]
     fn counts_at_full_scale_match_firstview() {
