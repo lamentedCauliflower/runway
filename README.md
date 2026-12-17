@@ -98,20 +98,40 @@ devenv up -d                 # Postgres and RustFS must be running
 devenv shell -- bench        # the default scale, writes a report under docs/benchmark/
 ```
 
-`bench` seeds its own database and bucket on the stack's Postgres and RustFS, builds `runway-api` in release mode, starts it, sends 10 warm-up and 200 timed requests to each of the 27 request shapes (the report's Variant column), writes the report on success and removes its database and bucket even when it fails. It needs the devenv shell: it reads `PGHOST`, `PGPORT`, `PGDATA` and the `RUSTFS_*` variables from it.
+`bench` seeds its own database and bucket on the stack's Postgres and RustFS, builds `runway-api` in release mode, starts it, sends 10 warm-up and 200 timed requests to each of the 27 request shapes (the report's Variant column), writes the report on success and removes its database and bucket even when it fails, unless `--keep` or `--reuse` says otherwise. It needs the devenv shell: it reads `PGHOST`, `PGPORT`, `PGDATA` and the `RUSTFS_*` variables from it.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--seed <n>` | `2026` | The catalogue's seed. The same seed and scale give the same catalogue and the same requests, so two reports compare. |
-| `--scale <x>` | `0.25` | The fraction of firstVIEW's catalogue to seed. `1` is about 8,700 Designers, 56,000 Image Collections and 8 million Images; the default is a quarter of that. |
+| `--seed <n>` | `2026` | The catalogue's seed. The same seed and scale give the same catalogue and the same requests, so two reports compare. With `--reuse`, it must match the kept database's seed. |
+| `--scale <x>` | `0.25` | The fraction of firstVIEW's catalogue to seed. `1` is about 8,700 Designers, 56,000 Image Collections and 8 million Images; the default is a quarter of that. With `--reuse`, it must match the kept database's scale. |
 | `--out <path>` | `docs/benchmark/<date>-catalogue-api.md` | Where to write the Markdown report. |
 | `--smoke` | off | A check that `bench` still works, not a measurement: it writes the report to a temporary file (`runway-bench-smoke-<pid>.md` in the temp directory, or `--out`) and leaves out the Verdict column. |
+| `--keep` | off | Leave the seeded database and bucket in place instead of dropping them, and print their names. The report's Conditions name the kept database. |
+| `--reuse <database>` | off | Measure a database kept by `--keep` instead of seeding: it applies the current commit's migrations, analyses the database again and sends the same requests its seed and scale would send. It never drops the database. |
+
+**Before and after a change.** Seed once on the base commit, then measure the change against the same catalogue:
+
+```sh
+devenv shell -- bench --keep                          # on the base commit; prints the database and bucket
+git switch <change-branch>
+devenv shell -- bench --reuse <database> --out <path> # seeds nothing; applies the change's migrations
+```
+
+`--reuse` takes the seed and scale the database was seeded with; passing `--seed` or `--scale` is only a check that they match. It refuses a database that does not exist, was not kept by `bench --keep`, or was seeded with a different seed or scale, and it drops nothing. The report's Conditions say whether the catalogue was seeded or reused, the commit it was seeded at, the database name when kept or reused, and row counts read from the measured database.
+
+**Dropping a kept catalogue.** Neither `--reuse` nor a later run removes a kept database or bucket. Drop them by hand when done, using the names `--keep` printed (also in the report's Conditions):
+
+```sh
+devenv shell -- bash -c 'psql "$DATABASE_URL" -c "DROP DATABASE <database> WITH (FORCE)"'
+```
+
+Then delete the bucket named by `--keep` from the RustFS console on `127.0.0.1:9001`, or with any S3 client.
 
 `devenv test` runs `bench --scale 0.001 --smoke` as one of its checks, so the Benchmark does not go stale as the schema and the API change.
 
-**How long it takes.** Seeding is almost all of it: the timed requests are 210 for each of the 27 request shapes. A default-scale run (`--scale 0.25`, seed 2026) completed in a Ferro Workspace on commit d8369b5 (PR #257) with a seeding time of 1224.19 s (20.4 min) and a complete run, API build and measurements included, of 26 min 49 s wall time. Plan for about half an hour and start it where a run that long is allowed. The committed [Designers report](docs/benchmark/2026-12-16-designers.md) is the `--scale 0.01` run, where seeding took about 27 s. It predates the CPU cross-check columns, the top Postgres statements and the clock read cost, so it has fewer columns and parts than "Reading the report" describes; a report from the current `bench` has them all. Read the "Seeding time" row of a report's Conditions for the figure of that run: the Request Budget is judged at the default scale, and `--scale 0.01` gives a quicker, indicative run.
+**How long it takes.** Seeding is almost all of it: the timed requests are 210 for each of the 27 request shapes. A default-scale run (`--scale 0.25`, seed 2026) completed in a Ferro Workspace on commit d8369b5 (PR #257) with a seeding time of 1224.19 s (20.4 min) and a complete run, API build and measurements included, of 26 min 49 s wall time. Plan for about half an hour and start it where a run that long is allowed; `--reuse` skips the seed, so a default-scale before/after comparison only seeds once. The committed [Designers report](docs/benchmark/2026-12-16-designers.md) is the `--scale 0.01` run, where seeding took about 27 s. It predates the CPU cross-check columns, the top Postgres statements and the clock read cost, so it has fewer columns and parts than "Reading the report" describes; a report from the current `bench` has them all. Read the "Seeding time" row of a report's Conditions for the figure of that run: the Request Budget is judged at the default scale, and `--scale 0.01` gives a quicker, indicative run.
 
-**Reading the report.** It has four parts: the Conditions (commit, scale, seed, row counts, seeding time, CPU model and count), the Results table, the top Postgres statements by total execution time, and the cost of one clock read.
+**Reading the report.** It has four parts: the Conditions (commit, seeded-at commit, whether the catalogue was seeded or reused, scale, seed, row counts, seeding time, CPU model and count, and the database when kept or reused), the Results table, the top Postgres statements by total execution time, and the cost of one clock read.
 
 - The Results table has one row per request shape, with p50, p95 and p99 of CPU Time, Database Time and wall time, in milliseconds, and the statements per request. It also has four CPU figures of the run, each per request: the mean CPU Time, `runway-api`'s process CPU, its unattributed CPU (process CPU minus mean CPU Time: what hyper, the S3 client and the connection pool spend outside the measured polls) and Postgres's CPU.
 - The **Request Budget** is the most CPU Time and Database Time a Catalogue API request may take in the Benchmark, at the 95th percentile: **CPU Time p95 at most 1 ms and Database Time p95 at most 10 ms**, each request shape judged on its own. The Verdict column reads `within` when both **CPU p95 (ms)** and **DB p95 (ms)** are within the budget, and `over` when either is not. A `--smoke` report has no Verdict column, and a report at a scale other than the default is indicative only. An `over` row is the work to do: the top-statements table names the statements that cost the most, and the **CPU p95 (ms)** and **DB p95 (ms)** columns say whether the cost is in `runway-api` or in Postgres, and **Statements/request** counts the queries a request makes. An endpoint that cannot meet its Request Budget without changing `/v1` is a decision for the Operator (ADR 0014).
