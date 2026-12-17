@@ -2,7 +2,7 @@
 
 Runway photography catalogue for fashion designers: the Workers that fill it from Sources such as firstVIEW, and `runway-api`, which serves it to Clients and to Admins. See [GLOSSARY.md](GLOSSARY.md) for the terms.
 
-Contents: [what the Worker does](#what-the-worker-does), [what `runway-api` is](#what-runway-api-is), [configuration](#configuration) and [`runway-api`'s settings](#runway-api-settings), [developing with devenv](#developing-with-devenv), [testing](#testing), [deploying with the NixOS module](#deploying-with-the-nixos-module), [declaring Admins and Clients](#declaring-admins-and-clients), [the first Admin](#first-admin-first-client-key), [the schema](#schema) and its [test harness](#testing-the-schema).
+Contents: [what the Worker does](#what-the-worker-does), [what `runway-api` is](#what-runway-api-is), [request cost](#request-cost) and [the Benchmark](#the-benchmark-agent), [configuration](#configuration) and [`runway-api`'s settings](#runway-api-settings), [developing with devenv](#developing-with-devenv), [testing](#testing), [deploying with the NixOS module](#deploying-with-the-nixos-module), [declaring Admins and Clients](#declaring-admins-and-clients), [the first Admin](#first-admin-first-client-key), [the schema](#schema) and its [test harness](#testing-the-schema).
 
 ## What the Worker does
 
@@ -47,6 +47,76 @@ A setting the Worker cannot parse makes it exit non-zero, naming the setting. A 
 - **The Admin Console** on `RUNWAY_ADMIN_LISTEN` (`127.0.0.1:8081`): the server-rendered pages where an Admin signs in ([ADR 0008](docs/adr/0008-admin-console-is-server-rendered.md)), watches the Workers, browses the catalogue, registers Clients, issues and revokes API keys, creates and disables Admins and reads the audit log. It also answers the same actions as JSON under `/api`, documented at `/api/openapi.json` on the Console's port.
 
 It connects to Postgres and S3 as the Worker does, waiting for them if they do not answer yet, applies the migrations and creates the bucket, then serves until SIGTERM or SIGINT, when it stops cleanly and exits 0. Logs are one JSON line per event on stdout, with a `step` (`connect`, `migrate`, `bucket`, `ready`, `stop`, ...). `runway-api create-admin <login>` creates an Admin from the command line ([first Admin](#first-admin-first-client-key)), and `runway-api generate-key` prints a fresh API key in the Console's format without needing the settings or the stack. Both binaries come from the flake's `runway` package: `result/bin/runway-worker` and `result/bin/runway-api`.
+
+## Request cost
+
+`runway-api` measures what each request costs, in two figures ([ADR 0014](docs/adr/0014-requests-measured-by-cpu-time-and-database-time.md), findings in [docs/research/request-cpu-time.md](docs/research/request-cpu-time.md)): its **CPU Time**, the CPU its threads spend on the request (user and system together, Postgres excluded), and its **Database Time**, the summed time of the request's statements to Postgres. Both routers measure every request, the Catalogue API's and the Admin Console's. The three sections below are for the Operator, a Client developer and an Agent.
+
+### The request log line (Operator)
+
+Every request writes one JSON line on stdout, with `step: "request"` and these fields under `fields`, once the response body has ended:
+
+| Field | Meaning |
+| --- | --- |
+| `router` | `api` for the Catalogue API, `admin` for the Admin Console. |
+| `method`, `route` | The HTTP method, and the route that handled it, such as `/v1/designers/{id}`; a path with no route is logged as it came. |
+| `status` | The HTTP status code. |
+| `wall_us` | Microseconds from the request's arrival to the end of its body, waiting included. |
+| `cpu_us` | The request's CPU Time, in microseconds. |
+| `clock_reads` | How many times `runway-api` read the CPU clock for this request; each read costs CPU Time itself, and the [Benchmark](#the-benchmark-agent) reports that cost. |
+| `db_us` | The request's Database Time, in microseconds. |
+| `statements` | The number of statements it sent to Postgres. |
+
+The lines come from the module `runway_api::request`, so `RUST_LOG` can silence them alone and keep every other line:
+
+```sh
+RUST_LOG=info,runway_api::request=off
+```
+
+With the NixOS module, set `services.runway.api.logLevel = "info,runway_api::request=off";`. Silencing the lines does not stop the measuring: the `Server-Timing` header and the Benchmark do not depend on `RUST_LOG`.
+
+### The `Server-Timing` header (Client developer)
+
+Every response carries a `Server-Timing` header with three metrics, in milliseconds:
+
+```
+Server-Timing: cpu;dur=0.412, db;dur=2.031;desc="3 statements", total;dur=3.870
+```
+
+- `cpu`: the request's CPU Time in `runway-api`.
+- `db`: its Database Time, with the number of statements in `desc`.
+- `total`: wall time, from the request's arrival to the response head.
+
+The header goes out with the response head, before the body is sent, so `cpu` and `db` cover the request up to that point; a long body, such as a Rendition's bytes, adds to the log line's figures but not to the header's. Browser devtools list the three metrics in the request's Timing tab. JavaScript on another origin cannot read the header from `fetch` or `PerformanceResourceTiming`: the API sends no `Access-Control-Expose-Headers` and no `Timing-Allow-Origin`, whatever `RUNWAY_API_CORS_ORIGINS` allows. A client outside a browser, such as `curl -i`, reads it.
+
+### The Benchmark (Agent)
+
+The Benchmark is the repeatable run that sends a fixed number of requests to every Catalogue API endpoint, in each request shape (first page and deep page, each filter, search, batch, detail, Rendition bytes and a conditional Rendition request), over a synthetic catalogue, and reports their CPU Time and Database Time. It is the `bench` script of devenv, which runs `cargo run -p runway-bench --bin bench` (the crate is `bench/`):
+
+```sh
+devenv up -d                 # Postgres and RustFS must be running
+devenv shell -- bench        # the default scale, writes a report under docs/benchmark/
+```
+
+`bench` seeds its own database and bucket on the stack's Postgres and RustFS, builds `runway-api` in release mode, starts it, sends 10 warm-up and 200 timed requests to each of the 27 request shapes (the report's Variant column), writes the report on success and removes its database and bucket even when it fails. It needs the devenv shell: it reads `PGHOST`, `PGPORT`, `PGDATA` and the `RUSTFS_*` variables from it.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--seed <n>` | `2026` | The catalogue's seed. The same seed and scale give the same catalogue and the same requests, so two reports compare. |
+| `--scale <x>` | `0.25` | The fraction of firstVIEW's catalogue to seed. `1` is about 8,700 Designers, 56,000 Image Collections and 8 million Images; the default is a quarter of that. |
+| `--out <path>` | `docs/benchmark/<date>-catalogue-api.md` | Where to write the Markdown report. |
+| `--smoke` | off | A check that `bench` still works, not a measurement: it writes the report to a temporary file (`runway-bench-smoke-<pid>.md` in the temp directory, or `--out`) and leaves out the Verdict column. |
+
+`devenv test` runs `bench --scale 0.001 --smoke` as one of its checks, so the Benchmark does not go stale as the schema and the API change.
+
+**How long it takes.** Seeding is almost all of it: the timed requests are 210 for each of the 27 request shapes. A default-scale run (`--scale 0.25`, seed 2026) completed in a Ferro Workspace on commit d8369b5 (PR #257) with a seeding time of 1224.19 s (20.4 min) and a complete run, API build and measurements included, of 26 min 49 s wall time. Plan for about half an hour and start it where a run that long is allowed. The committed [Designers report](docs/benchmark/2026-12-16-designers.md) is the `--scale 0.01` run, where seeding took about 27 s. It predates the CPU cross-check columns, the top Postgres statements and the clock read cost, so it has fewer columns and parts than "Reading the report" describes; a report from the current `bench` has them all. Read the "Seeding time" row of a report's Conditions for the figure of that run: the Request Budget is judged at the default scale, and `--scale 0.01` gives a quicker, indicative run.
+
+**Reading the report.** It has four parts: the Conditions (commit, scale, seed, row counts, seeding time, CPU model and count), the Results table, the top Postgres statements by total execution time, and the cost of one clock read.
+
+- The Results table has one row per request shape, with p50, p95 and p99 of CPU Time, Database Time and wall time, in milliseconds, and the statements per request. It also has four CPU figures of the run, each per request: the mean CPU Time, `runway-api`'s process CPU, its unattributed CPU (process CPU minus mean CPU Time: what hyper, the S3 client and the connection pool spend outside the measured polls) and Postgres's CPU.
+- The **Request Budget** is the most CPU Time and Database Time a Catalogue API request may take in the Benchmark, at the 95th percentile: **CPU Time p95 at most 1 ms and Database Time p95 at most 10 ms**, each request shape judged on its own. The Verdict column reads `within` when both **CPU p95 (ms)** and **DB p95 (ms)** are within the budget, and `over` when either is not. A `--smoke` report has no Verdict column, and a report at a scale other than the default is indicative only. An `over` row is the work to do: the top-statements table names the statements that cost the most, and the **CPU p95 (ms)** and **DB p95 (ms)** columns say whether the cost is in `runway-api` or in Postgres, and **Statements/request** counts the queries a request makes. An endpoint that cannot meet its Request Budget without changing `/v1` is a decision for the Operator (ADR 0014).
+- The last table is the clock read cost: each read of the CPU clock is a system call, and the table gives the price of one read and the CPU Time the reads add to a request, so you can see how much of a small CPU Time is the measuring itself.
+- A Ferro VM is shared with other Runs, so wall time and CPU Time can be affected by them; wall time most. Judge by CPU Time.
 
 ## Configuration
 
