@@ -2,14 +2,14 @@
 //! endpoint through `runway-api`, and write a report.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use aws_sdk_s3::config::{Credentials, Region};
 use aws_sdk_s3::primitives::ByteStream;
 use chrono::Utc;
@@ -74,6 +74,9 @@ pub struct Args {
     /// Write the report to a temporary path and omit the Request Budget verdict.
     #[arg(long)]
     pub smoke: bool,
+    /// A git revision to build and measure beside the working tree on the same seeded catalogue.
+    #[arg(long, value_name = "REV")]
+    pub baseline: Option<String>,
 }
 
 /// The row counts the seed creates, derived from the scale alone.
@@ -416,6 +419,202 @@ struct Measurement {
     results: Vec<VariantResult>,
     top_statements: Vec<StatementStat>,
     clock_cost: ClockCost,
+    baseline: Option<BaselineReport>,
+}
+
+/// The baseline build's measurement beside the working tree's.
+#[derive(Debug)]
+struct BaselineReport {
+    results: Vec<VariantResult>,
+}
+
+/// The baseline checkout and its own build directory, removed after the run.
+#[derive(Debug)]
+struct Baseline {
+    rev: String,
+    repo: PathBuf,
+    root: PathBuf,
+    checkout: PathBuf,
+    target_dir: PathBuf,
+    commit: String,
+}
+
+impl Baseline {
+    async fn prepare(repo: &Path, rev: &str) -> Result<Self> {
+        let commit = resolve_revision(repo, rev).await?;
+        let root = std::env::temp_dir().join(format!(
+            "runway-bench-baseline-{}-{}",
+            std::process::id(),
+            unique_token()
+        ));
+        let checkout = root.join("checkout");
+        let target_dir = root.join("target");
+        tokio::fs::create_dir_all(&root)
+            .await
+            .with_context(|| format!("creating the baseline workspace {}", root.display()))?;
+        let output = Command::new("git")
+            .current_dir(repo)
+            .args(["worktree", "add", "--detach", "--quiet"])
+            .arg(&checkout)
+            .arg(&commit)
+            .output()
+            .await
+            .context("checking out the baseline revision with git worktree")?;
+        if !output.status.success() {
+            let _ = tokio::fs::remove_dir_all(&root).await;
+            bail!(
+                "checking out baseline revision {rev:?} ({commit}) failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        let baseline = Self {
+            rev: rev.to_string(),
+            repo: repo.to_path_buf(),
+            root,
+            checkout,
+            target_dir,
+            commit,
+        };
+        if let Err(err) = baseline.check_migrations() {
+            let _ = baseline.cleanup().await;
+            return Err(err);
+        }
+        Ok(baseline)
+    }
+
+    fn check_migrations(&self) -> Result<()> {
+        let differing = migrations_differ(
+            &self.repo.join("migrations"),
+            &self.checkout.join("migrations"),
+        )
+        .with_context(|| format!("comparing migrations with baseline revision {:?}", self.rev))?;
+        if !differing.is_empty() {
+            bail!(
+                "baseline revision {:?} ({}) has different migrations/ from the working tree: {}",
+                self.rev,
+                self.commit,
+                differing.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    async fn cleanup(&self) -> Result<()> {
+        let output = Command::new("git")
+            .current_dir(&self.repo)
+            .args(["worktree", "remove", "--force"])
+            .arg(&self.checkout)
+            .output()
+            .await;
+        let mut error = match output {
+            Ok(output) if output.status.success() => None,
+            Ok(output) => Some(anyhow!(
+                "git worktree remove for the baseline checkout failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )),
+            Err(err) => Some(anyhow::Error::new(err).context("removing the baseline checkout")),
+        };
+        if self.root.exists()
+            && let Err(err) = tokio::fs::remove_dir_all(&self.root).await
+        {
+            let message = format!(
+                "removing the baseline workspace {}: {err}",
+                self.root.display()
+            );
+            error = Some(match error {
+                Some(err) => err.context(message),
+                None => anyhow!(message),
+            });
+        }
+        if error.is_some() {
+            let _ = Command::new("git")
+                .current_dir(&self.repo)
+                .args(["worktree", "prune"])
+                .output()
+                .await;
+        }
+        match error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+async fn resolve_revision(repo: &Path, rev: &str) -> Result<String> {
+    let output = Command::new("git")
+        .current_dir(repo)
+        .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+        .arg(format!("{rev}^{{commit}}"))
+        .output()
+        .await
+        .with_context(|| format!("running git rev-parse for baseline revision {rev:?}"))?;
+    let commit = String::from_utf8(output.stdout)
+        .context("reading the baseline commit from git")?
+        .trim()
+        .to_string();
+    if !output.status.success() || commit.is_empty() {
+        bail!("baseline revision {rev:?} does not resolve to a commit");
+    }
+    Ok(commit)
+}
+
+fn migrations_differ(working: &Path, baseline: &Path) -> Result<Vec<String>> {
+    let working = read_migration_files(working)?;
+    let baseline = read_migration_files(baseline)?;
+    let mut differing = BTreeSet::new();
+    for (path, bytes) in &working {
+        if baseline.get(path) != Some(bytes) {
+            differing.insert(path.clone());
+        }
+    }
+    for path in baseline.keys() {
+        if !working.contains_key(path) {
+            differing.insert(path.clone());
+        }
+    }
+    Ok(differing.into_iter().collect())
+}
+
+fn read_migration_files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut files = BTreeMap::new();
+    match std::fs::metadata(root) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => bail!("{} is not a directory", root.display()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(files),
+        Err(err) => return Err(err).with_context(|| format!("reading {}", root.display())),
+    }
+    collect_migration_files(root, root, &mut files)?;
+    Ok(files)
+}
+
+fn collect_migration_files(
+    root: &Path,
+    directory: &Path,
+    files: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    for entry in std::fs::read_dir(directory)
+        .with_context(|| format!("reading directory {}", directory.display()))?
+    {
+        let entry = entry
+            .with_context(|| format!("reading a directory entry in {}", directory.display()))?;
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("reading the file type of {}", path.display()))?;
+        if file_type.is_dir() {
+            collect_migration_files(root, &path, files)?;
+        } else if file_type.is_file() {
+            let relative = path
+                .strip_prefix(root)
+                .context("a migration file is under the migrations directory")?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let bytes = std::fs::read(&path)
+                .with_context(|| format!("reading migration file {}", path.display()))?;
+            files.insert(relative, bytes);
+        }
+    }
+    Ok(())
 }
 
 /// One row of `pg_stat_statements` for the Benchmark's own database.
@@ -441,6 +640,13 @@ struct ClockCost {
 struct MeasuredApi {
     results: Vec<VariantResult>,
     clock_reads_per_request: f64,
+}
+
+/// The working tree's measurement and, with `--baseline`, the baseline's results.
+#[derive(Debug)]
+struct MeasuredApis {
+    working: MeasuredApi,
+    baseline: Option<Vec<VariantResult>>,
 }
 
 /// The migrated, seeded bench database pool.
@@ -493,7 +699,7 @@ impl Bench {
         admin.close().await.context("closing the admin connection")
     }
 
-    async fn measure(&self) -> Result<Measurement> {
+    async fn measure(&self, baseline: Option<&Baseline>) -> Result<Measurement> {
         let db_url = database_url(&self.services, &self.resources.database);
         let seeded = self.seed_database(&db_url).await?;
         let key = seed_client(&seeded.pool, self.args.seed).await?;
@@ -516,6 +722,7 @@ impl Bench {
             counts: self.counts,
             seeding_time: seeded.seeding_time,
             clk_tck,
+            baseline_commit: baseline.map(|baseline| baseline.commit.as_str()),
         })
         .await;
         let measured =
@@ -528,6 +735,7 @@ impl Bench {
                             designer_ids: &designer_ids,
                         },
                         &filters,
+                        baseline,
                     )
                     .await
                 }
@@ -536,14 +744,16 @@ impl Bench {
         seeded.pool.close().await;
         let measured = measured?;
         let top_statements = self.top_statements().await?;
+        let baseline = measured.baseline.map(|results| BaselineReport { results });
         Ok(Measurement {
             conditions,
-            results: measured.results,
+            results: measured.working.results,
             top_statements,
             clock_cost: ClockCost {
                 per_read: clock_read,
-                reads_per_request: measured.clock_reads_per_request,
+                reads_per_request: measured.working.clock_reads_per_request,
             },
+            baseline,
         })
     }
 
@@ -645,16 +855,72 @@ impl Bench {
         Ok(Seeded { pool, seeding_time })
     }
 
-    async fn measure_api(&self, run: &ApiRun<'_>, filters: &FilterValues) -> Result<MeasuredApi> {
-        let binary = build_api(&self.repo).await?;
-        let api = Api::start(&ApiStart {
-            binary: &binary,
+    async fn measure_api(
+        &self,
+        run: &ApiRun<'_>,
+        filters: &FilterValues,
+        baseline: Option<&Baseline>,
+    ) -> Result<MeasuredApis> {
+        let working_binary = build_api(&self.repo, None).await?;
+        let baseline_binary = match baseline {
+            Some(baseline) => Some(
+                build_api(&baseline.checkout, Some(&baseline.target_dir))
+                    .await
+                    .with_context(|| format!("building baseline revision {}", baseline.commit))?,
+            ),
+            None => None,
+        };
+        let working_api = Api::start(&ApiStart {
+            binary: &working_binary,
             services: &self.services,
             db_url: run.db_url,
             bucket: &self.resources.bucket,
         })
         .await?;
-        let api_pid = api.pid()?;
+        let baseline_api = match &baseline_binary {
+            Some(binary) => match Api::start(&ApiStart {
+                binary,
+                services: &self.services,
+                db_url: run.db_url,
+                bucket: &self.resources.bucket,
+            })
+            .await
+            {
+                Ok(api) => Some(api),
+                Err(err) => {
+                    return match working_api.stop().await {
+                        Ok(()) => Err(err),
+                        Err(stop) => Err(err.context(format!(
+                            "stopping the working-tree API also failed: {stop:#}"
+                        ))),
+                    };
+                }
+            },
+            None => None,
+        };
+        let measured = self
+            .measure_started_apis(run, filters, &working_api, baseline_api.as_ref())
+            .await;
+        let working_stopped = working_api.stop().await;
+        let baseline_stopped = match baseline_api {
+            Some(api) => api.stop().await,
+            None => Ok(()),
+        };
+        let measured = measured?;
+        working_stopped?;
+        baseline_stopped?;
+        Ok(measured)
+    }
+
+    async fn measure_started_apis(
+        &self,
+        run: &ApiRun<'_>,
+        filters: &FilterValues,
+        working_api: &Api,
+        baseline_api: Option<&Api>,
+    ) -> Result<MeasuredApis> {
+        let working_pid = working_api.pid()?;
+        let baseline_pid = baseline_api.map(Api::pid).transpose()?;
         let postmaster_pid = cpu::postmaster_pid(Path::new(&self.services.pgdata)).await?;
         let clk_tck = cpu::clock_ticks_per_second()?;
         self.reset_statements().await?;
@@ -662,28 +928,52 @@ impl Bench {
             .timeout(Duration::from_secs(30))
             .build()
             .context("building the HTTP client")?;
-        let mut context = MeasurementContext {
+        let mut working_context = MeasurementContext {
             client: &client,
-            base_url: &api.base_url,
+            base_url: &working_api.base_url,
             key: run.key,
             seed: self.args.seed,
             designer_ids: run.designer_ids,
             filters,
             deep: HashMap::new(),
-            api_pid,
+            api_pid: working_pid,
             postmaster_pid,
             clk_tck,
-            log: &api.log,
+            log: &working_api.log,
         };
-        let measured = async {
-            resolve_deep_pages(&mut context).await?;
-            measure_variants(&context).await
+        match (baseline_api, baseline_pid) {
+            (Some(baseline_api), Some(baseline_pid)) => {
+                let mut baseline_context = MeasurementContext {
+                    client: &client,
+                    base_url: &baseline_api.base_url,
+                    key: run.key,
+                    seed: self.args.seed,
+                    designer_ids: run.designer_ids,
+                    filters,
+                    deep: HashMap::new(),
+                    api_pid: baseline_pid,
+                    postmaster_pid,
+                    clk_tck,
+                    log: &baseline_api.log,
+                };
+                resolve_deep_pages(&mut working_context).await?;
+                resolve_deep_pages(&mut baseline_context).await?;
+                let (working, baseline) =
+                    measure_variants_pair(&working_context, &baseline_context).await?;
+                Ok(MeasuredApis {
+                    working,
+                    baseline: Some(baseline),
+                })
+            }
+            (None, None) => {
+                resolve_deep_pages(&mut working_context).await?;
+                Ok(MeasuredApis {
+                    working: measure_variants(&working_context).await?,
+                    baseline: None,
+                })
+            }
+            _ => unreachable!("a baseline API has a process id"),
         }
-        .await;
-        let stopped = api.stop().await;
-        let measured = measured?;
-        stopped?;
-        Ok(measured)
     }
 
     async fn write_report(&self, measurement: &Measurement) -> Result<()> {
@@ -732,27 +1022,57 @@ impl Bench {
 /// cannot be rendered or written.
 pub async fn run(args: Args) -> Result<()> {
     let counts = Counts::for_scale(args.scale)?;
+    let repo = repo_root()?;
+    let services = Services::from_env()?;
+    let baseline = match args.baseline.as_deref() {
+        Some(rev) => Some(Baseline::prepare(&repo, rev).await?),
+        None => None,
+    };
     let bench = Bench {
         args,
-        services: Services::from_env()?,
-        repo: repo_root()?,
+        services,
+        repo,
         resources: Resources::new(),
         counts,
     };
-    bench.create_database().await?;
-    let work = bench.measure().await;
-    let cleaned = cleanup_resources(&bench.services, &bench.resources).await;
-    let measurement = match (work, cleaned) {
-        (Ok(measurement), Ok(())) => measurement,
-        (Ok(_), Err(cleanup)) => return Err(cleanup),
-        (Err(work), Ok(())) => return Err(work),
-        (Err(work), Err(cleanup)) => {
-            return Err(work.context(format!(
-                "cleaning up the bench resources also failed: {cleanup:#}"
-            )));
+    let created = bench.create_database().await;
+    let (work, cleaned) = match created {
+        Ok(()) => {
+            let work = bench.measure(baseline.as_ref()).await;
+            let cleaned = cleanup_resources(&bench.services, &bench.resources).await;
+            (work, Some(cleaned))
         }
+        Err(err) => (Err(err), None),
     };
+    let baseline_cleaned = match &baseline {
+        Some(baseline) => Some(baseline.cleanup().await),
+        None => None,
+    };
+    let measurement = finish_after_cleanup(work, cleaned, baseline_cleaned)?;
     bench.write_report(&measurement).await
+}
+
+fn finish_after_cleanup(
+    work: Result<Measurement>,
+    cleaned: Option<Result<()>>,
+    baseline_cleaned: Option<Result<()>>,
+) -> Result<Measurement> {
+    let mut cleanup_errors = Vec::new();
+    if let Some(Err(err)) = cleaned {
+        cleanup_errors.push(format!("bench resources: {err:#}"));
+    }
+    if let Some(Err(err)) = baseline_cleaned {
+        cleanup_errors.push(format!("baseline: {err:#}"));
+    }
+    match work {
+        Ok(measurement) if cleanup_errors.is_empty() => Ok(measurement),
+        Ok(_) => bail!("cleaning up also failed: {}", cleanup_errors.join("; ")),
+        Err(work) if cleanup_errors.is_empty() => Err(work),
+        Err(work) => Err(work.context(format!(
+            "cleaning up also failed: {}",
+            cleanup_errors.join("; ")
+        ))),
+    }
 }
 
 async fn seed_source(pool: &PgPool) -> Result<i16> {
@@ -1881,32 +2201,42 @@ fn hex(bytes: &[u8]) -> String {
     text
 }
 
-async fn build_api(repo: &Path) -> Result<PathBuf> {
-    let status = Command::new("cargo")
+async fn build_api(repo: &Path, target_dir: Option<&Path>) -> Result<PathBuf> {
+    let mut command = Command::new("cargo");
+    command
         .current_dir(repo)
-        .arg("build")
-        .arg("--release")
-        .arg("-p")
-        .arg("runway-api")
-        .env("SQLX_OFFLINE", "true")
-        .status()
-        .await
-        .context("running cargo build --release -p runway-api")?;
-    if !status.success() {
-        bail!("cargo build --release -p runway-api failed: {status}");
+        .args(["build", "--release", "-p", "runway-api"])
+        .env("SQLX_OFFLINE", "true");
+    if let Some(target_dir) = target_dir {
+        command.env("CARGO_TARGET_DIR", target_dir);
     }
-    let target = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .map_or_else(
-            || repo.join("target"),
-            |path| {
-                if path.is_absolute() {
-                    path
-                } else {
-                    repo.join(path)
-                }
-            },
+    let status = command.status().await.with_context(|| {
+        format!(
+            "running cargo build --release -p runway-api in {}",
+            repo.display()
+        )
+    })?;
+    if !status.success() {
+        bail!(
+            "cargo build --release -p runway-api in {} failed: {status}",
+            repo.display()
         );
+    }
+    let target = match target_dir {
+        Some(path) => path.to_path_buf(),
+        None => std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .map_or_else(
+                || repo.join("target"),
+                |path| {
+                    if path.is_absolute() {
+                        path
+                    } else {
+                        repo.join(path)
+                    }
+                },
+            ),
+    };
     let binary = target.join("release").join("runway-api");
     let metadata = tokio::fs::metadata(&binary)
         .await
@@ -2881,6 +3211,33 @@ async fn measure_variants(context: &MeasurementContext<'_>) -> Result<MeasuredAp
     })
 }
 
+async fn measure_variants_pair(
+    working: &MeasurementContext<'_>,
+    baseline: &MeasurementContext<'_>,
+) -> Result<(MeasuredApi, Vec<VariantResult>)> {
+    let mut results = Vec::with_capacity(Variant::list().len());
+    let mut baseline_results = Vec::with_capacity(Variant::list().len());
+    let mut logged = working.log.totals().requests;
+    let mut baseline_logged = baseline.log.totals().requests;
+    let mut clock_reads = 0u64;
+    for variant in Variant::list() {
+        let (baseline_result, _) = measure_variant(baseline, variant, &mut baseline_logged).await?;
+        baseline_results.push(baseline_result);
+        let (result, reads) = measure_variant(working, variant, &mut logged).await?;
+        results.push(result);
+        clock_reads = clock_reads.saturating_add(reads);
+    }
+    let measured_requests =
+        MEASURED_REQUESTS.saturating_mul(u64::try_from(Variant::list().len()).unwrap_or(0));
+    Ok((
+        MeasuredApi {
+            results,
+            clock_reads_per_request: f64_from(clock_reads) / f64_from(measured_requests),
+        },
+        baseline_results,
+    ))
+}
+
 #[expect(
     clippy::cast_precision_loss,
     reason = "request and tick counts are far below f64's exact integer range"
@@ -3116,6 +3473,7 @@ struct ConditionInput<'a> {
     counts: Counts,
     seeding_time: Duration,
     clk_tck: u64,
+    baseline_commit: Option<&'a str>,
 }
 
 async fn conditions(input: &ConditionInput<'_>) -> Vec<(String, String)> {
@@ -3125,7 +3483,7 @@ async fn conditions(input: &ConditionInput<'_>) -> Vec<(String, String)> {
     let (model, count) = cpu_info().await;
     let args = input.args;
     let counts = input.counts;
-    vec![
+    let mut rows = vec![
         ("Commit".to_string(), commit),
         ("Scale".to_string(), args.scale.to_string()),
         ("Seed".to_string(), args.seed.to_string()),
@@ -3160,7 +3518,11 @@ async fn conditions(input: &ConditionInput<'_>) -> Vec<(String, String)> {
             "A Ferro VM is shared with other Runs; wall time and CPU time can be affected by them."
                 .to_string(),
         ),
-    ]
+    ];
+    if let Some(commit) = input.baseline_commit {
+        rows.insert(1, ("Baseline commit".to_string(), commit.to_string()));
+    }
+    rows
 }
 
 async fn git_commit(repo: &Path) -> Result<String> {
@@ -3290,6 +3652,12 @@ fn render_report(measurement: &Measurement, verdict: Verdict) -> Result<String> 
     }
     report.push_str("\n## Results\n\n");
     write_table(&mut report, &header, &rows);
+    if let Some(baseline) = &measurement.baseline {
+        let (comparison_header, comparison_rows) =
+            baseline_comparison_table(&measurement.results, &baseline.results)?;
+        report.push_str("\n## Baseline comparison\n\n");
+        write_table(&mut report, &comparison_header, &comparison_rows);
+    }
     report.push_str("\n## Top Postgres statements\n\n");
     write_table(&mut report, &statements_header, &statements_rows);
     report.push_str("\n## Clock read cost\n\n");
@@ -3300,6 +3668,55 @@ fn render_report(measurement: &Measurement, verdict: Verdict) -> Result<String> 
     .expect("writing to a String cannot fail");
     write_table(&mut report, &clock_header, &clock_rows);
     Ok(report)
+}
+
+fn baseline_comparison_table(
+    working: &[VariantResult],
+    baseline: &[VariantResult],
+) -> Result<(Vec<String>, Vec<Vec<String>>)> {
+    if working.len() != baseline.len() {
+        bail!(
+            "the baseline measured {} variants and the working tree measured {}",
+            baseline.len(),
+            working.len()
+        );
+    }
+    let header = vec![
+        "Variant".to_string(),
+        "Baseline CPU p95 (ms)".to_string(),
+        "Working CPU p95 (ms)".to_string(),
+        "CPU p95 change (ms)".to_string(),
+        "Baseline CPU mean (ms)".to_string(),
+        "Working CPU mean (ms)".to_string(),
+        "Baseline process CPU/request (ms)".to_string(),
+        "Working process CPU/request (ms)".to_string(),
+    ];
+    let rows: Vec<Vec<String>> = baseline
+        .iter()
+        .zip(working)
+        .map(|(baseline, working)| {
+            if baseline.name != working.name {
+                bail!(
+                    "baseline variant {:?} does not match working variant {:?}",
+                    baseline.name,
+                    working.name
+                );
+            }
+            let change = working.cpu.p95 - baseline.cpu.p95;
+            Ok(vec![
+                working.name.clone(),
+                format!("{:.3}", baseline.cpu.p95),
+                format!("{:.3}", working.cpu.p95),
+                format!("{change:+.3}"),
+                format!("{:.3}", baseline.cpu_mean_ms),
+                format!("{:.3}", working.cpu_mean_ms),
+                format!("{:.3}", baseline.process_cpu_per_request_ms),
+                format!("{:.3}", working.process_cpu_per_request_ms),
+            ])
+        })
+        .collect::<Result<Vec<_>>>()?;
+    validate_table(&header, &rows)?;
+    Ok((header, rows))
 }
 
 fn statement_table(statements: &[StatementStat]) -> Result<(Vec<String>, Vec<Vec<String>>)> {
@@ -3607,6 +4024,73 @@ mod tests {
         assert!(parse_server_timing("cpu;dur=0.412, total;dur=0.5").is_err());
     }
 
+    fn temp_directory(label: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "runway-bench-test-{label}-{}-{}",
+            std::process::id(),
+            unique_token()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn migration_check_accepts_identical_trees_and_reports_differences() {
+        let root = temp_directory("migrations");
+        let working = root.join("working");
+        let baseline = root.join("baseline");
+        std::fs::create_dir_all(&working).unwrap();
+        std::fs::create_dir_all(&baseline).unwrap();
+        std::fs::write(working.join("0001_init.sql"), "CREATE TABLE a();\n").unwrap();
+        std::fs::write(baseline.join("0001_init.sql"), "CREATE TABLE a();\n").unwrap();
+        assert_eq!(
+            migrations_differ(&working, &baseline).unwrap(),
+            Vec::<String>::new()
+        );
+
+        std::fs::write(baseline.join("0001_init.sql"), "CREATE TABLE b();\n").unwrap();
+        assert_eq!(
+            migrations_differ(&working, &baseline).unwrap(),
+            vec!["0001_init.sql".to_string()]
+        );
+
+        std::fs::write(baseline.join("0001_init.sql"), "CREATE TABLE a();\n").unwrap();
+        std::fs::write(working.join("0002_new.sql"), "SELECT 1;\n").unwrap();
+        assert_eq!(
+            migrations_differ(&working, &baseline).unwrap(),
+            vec!["0002_new.sql".to_string()]
+        );
+
+        std::fs::remove_file(working.join("0002_new.sql")).unwrap();
+        std::fs::write(baseline.join("0003_only_baseline.sql"), "SELECT 2;\n").unwrap();
+        assert_eq!(
+            migrations_differ(&working, &baseline).unwrap(),
+            vec!["0003_only_baseline.sql".to_string()]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn conditions_name_the_baseline_commit_when_present() {
+        let args = Args {
+            seed: 2026,
+            scale: 0.01,
+            out: None,
+            smoke: false,
+            baseline: Some("HEAD".to_string()),
+        };
+        let input = ConditionInput {
+            repo: Path::new(env!("CARGO_MANIFEST_DIR")),
+            args: &args,
+            counts: Counts::for_scale(0.01).unwrap(),
+            seeding_time: Duration::ZERO,
+            clk_tck: 100,
+            baseline_commit: Some("def456"),
+        };
+        let rows = conditions(&input).await;
+        assert!(rows.contains(&("Baseline commit".to_string(), "def456".to_string())));
+    }
+
     fn sample_result() -> VariantResult {
         VariantResult {
             name: "GET /v1/designers".to_string(),
@@ -3655,7 +4139,32 @@ mod tests {
                 per_read: Duration::from_nanos(800),
                 reads_per_request: 12.5,
             },
+            baseline: None,
         }
+    }
+
+    #[test]
+    fn the_report_without_a_baseline_has_no_comparison_section() {
+        let report = render_report(&sample_measurement(sample_result()), Verdict::Omit).unwrap();
+        assert!(!report.contains("Baseline comparison"));
+        assert!(!report.contains("Baseline commit"));
+    }
+
+    #[test]
+    fn the_baseline_comparison_renders_each_variant() {
+        let mut measurement = sample_measurement(sample_result());
+        let mut baseline = sample_result();
+        baseline.cpu.p95 = 0.8;
+        baseline.cpu_mean_ms = 0.25;
+        baseline.process_cpu_per_request_ms = 0.4;
+        measurement.baseline = Some(BaselineReport {
+            results: vec![baseline],
+        });
+        let report = render_report(&measurement, Verdict::Omit).unwrap();
+        assert!(report.contains("## Baseline comparison"));
+        assert!(report.contains(
+            "| GET /v1/designers | 0.800 | 0.900 | +0.100 | 0.250 | 0.300 | 0.400 | 0.500 |"
+        ));
     }
 
     #[test]
