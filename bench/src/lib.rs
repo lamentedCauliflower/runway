@@ -107,7 +107,7 @@ impl Shape {
 
         let mut designer_image_collections = vec![1_i64; designers];
         if designers > 0 {
-            let chanel = ((285.0 * args_scale).round() as i64).max(1);
+            let chanel = scaled(285, args_scale);
             let chanel = chanel.min(counts.image_collections - (counts.designers - 1));
             designer_image_collections[0] = chanel;
             if designers > 1 {
@@ -184,7 +184,7 @@ fn digest_tie(seed: i64, domain: &str, index: usize) -> u64 {
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
     reason = "Designer ids and weights are small positive numbers"
 )]
 fn designer_weight(seed: i64, designer_id: usize) -> i64 {
@@ -234,7 +234,6 @@ fn allocate_proportional(seed: i64, domain: &str, weights: &[i64], extra: i64) -
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
     reason = "Image and Image Collection counts are small positive numbers"
 )]
 fn image_counts(seed: i64, total: i64, image_collections: usize) -> Result<Vec<i64>> {
@@ -1241,6 +1240,10 @@ impl Catalogue<'_> {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the two sampled Cover queries and their mismatch checks read together"
+    )]
     async fn verify_covers(&self) -> Result<()> {
         let collection_mismatches: Vec<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
             r"
@@ -1269,8 +1272,7 @@ impl Catalogue<'_> {
         .context("comparing stored Collection Covers with the rule")?;
         if !collection_mismatches.is_empty() {
             bail!(
-                "some stored Collection Covers disagree with the Cover rule: {:?}",
-                collection_mismatches
+                "some stored Collection Covers disagree with the Cover rule: {collection_mismatches:?}"
             );
         }
 
@@ -1347,14 +1349,15 @@ impl Catalogue<'_> {
         .await
         .context("comparing Designer Covers with the rule")?;
         if !designer_mismatches.is_empty() {
-            bail!(
-                "some Designer Covers disagree with the Cover rule: {:?}",
-                designer_mismatches
-            );
+            bail!("some Designer Covers disagree with the Cover rule: {designer_mismatches:?}");
         }
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the one distribution query and its expected ranges read together"
+    )]
     async fn verify_distribution(&self) -> Result<()> {
         #[derive(Debug, sqlx::FromRow)]
         struct Distribution {
@@ -1468,7 +1471,7 @@ impl Catalogue<'_> {
                 ("unlisted Images", stats.unlisted_image_share),
             ] {
                 if !(0.005..=0.1).contains(&share) {
-                    bail!("{name} share is {:.3}, expected a few percent", share);
+                    bail!("{name} share is {share:.3}, expected a few percent");
                 }
             }
         }
