@@ -655,6 +655,69 @@ struct Catalogue<'a> {
     counts: Counts,
 }
 
+#[derive(Debug, sqlx::FromRow)]
+struct Distribution {
+    ic_per_designer_max: i64,
+    ic_per_designer_median: f64,
+    images_per_ic_min: i64,
+    images_per_ic_median: f64,
+    images_per_ic_max: i64,
+    season_min: i32,
+    season_max: i32,
+    cities: i64,
+    hidden_designer_share: f64,
+    hidden_collection_share: f64,
+    hidden_image_collection_share: f64,
+    hidden_image_share: f64,
+    merged_designer_share: f64,
+    merged_collection_share: f64,
+    unlisted_image_share: f64,
+}
+
+const DISTRIBUTION_QUERY: &str = r"
+        WITH ic_per_designer AS (
+            SELECT d.id, count(ic.id)::bigint AS n
+              FROM designer d
+              LEFT JOIN collection c ON c.designer_id = d.id
+              LEFT JOIN image_collection ic ON ic.collection_id = c.id
+             GROUP BY d.id
+        ),
+        images_per_ic AS (
+            SELECT ic.id, count(i.id)::bigint AS n
+              FROM image_collection ic
+              LEFT JOIN image i
+                ON i.source_id = ic.source_id
+               AND i.image_collection_ref = ic.ref
+             GROUP BY ic.id
+        )
+        SELECT
+            (SELECT max(n) FROM ic_per_designer) AS ic_per_designer_max,
+            (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY n)
+               FROM ic_per_designer) AS ic_per_designer_median,
+            (SELECT min(n) FROM images_per_ic) AS images_per_ic_min,
+            (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY n)
+               FROM images_per_ic) AS images_per_ic_median,
+            (SELECT max(n) FROM images_per_ic) AS images_per_ic_max,
+            (SELECT min(season_year)::int FROM collection) AS season_min,
+            (SELECT max(season_year)::int FROM collection) AS season_max,
+            (SELECT count(*) FROM city) AS cities,
+            (SELECT count(*) FROM designer_hidden)::float8
+                / greatest(1, (SELECT count(*) FROM designer)) AS hidden_designer_share,
+            (SELECT count(*) FROM collection_hidden)::float8
+                / greatest(1, (SELECT count(*) FROM collection)) AS hidden_collection_share,
+            (SELECT count(*) FROM image_collection_hidden)::float8
+                / greatest(1, (SELECT count(*) FROM image_collection))
+                AS hidden_image_collection_share,
+            (SELECT count(*) FROM image_hidden)::float8
+                / greatest(1, (SELECT count(*) FROM image)) AS hidden_image_share,
+            (SELECT count(*) FROM designer WHERE merged_into_id IS NOT NULL)::float8
+                / greatest(1, (SELECT count(*) FROM designer)) AS merged_designer_share,
+            (SELECT count(*) FROM collection WHERE merged_into_id IS NOT NULL)::float8
+                / greatest(1, (SELECT count(*) FROM collection)) AS merged_collection_share,
+            (SELECT count(*) FROM image WHERE NOT listed)::float8
+                / greatest(1, (SELECT count(*) FROM image)) AS unlisted_image_share
+        ";
+
 impl Catalogue<'_> {
     async fn seed_designers(&self) -> Result<()> {
         let mut tx = self
@@ -1240,12 +1303,8 @@ impl Catalogue<'_> {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the two sampled Cover queries and their mismatch checks read together"
-    )]
-    async fn verify_covers(&self) -> Result<()> {
-        let collection_mismatches: Vec<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
+    async fn verify_collection_covers(&self) -> Result<()> {
+        let mismatches: Vec<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
             r"
         WITH sampled AS (
             (SELECT id FROM collection ORDER BY id LIMIT 20)
@@ -1270,13 +1329,14 @@ impl Catalogue<'_> {
         .fetch_all(self.pool)
         .await
         .context("comparing stored Collection Covers with the rule")?;
-        if !collection_mismatches.is_empty() {
-            bail!(
-                "some stored Collection Covers disagree with the Cover rule: {collection_mismatches:?}"
-            );
+        if !mismatches.is_empty() {
+            bail!("some stored Collection Covers disagree with the Cover rule: {mismatches:?}");
         }
+        Ok(())
+    }
 
-        let designer_mismatches: Vec<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
+    async fn verify_designer_covers(&self) -> Result<()> {
+        let mismatches: Vec<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
             r"
         WITH RECURSIVE sampled AS (
             (SELECT id FROM designer ORDER BY id LIMIT 10)
@@ -1348,84 +1408,21 @@ impl Catalogue<'_> {
         .fetch_all(self.pool)
         .await
         .context("comparing Designer Covers with the rule")?;
-        if !designer_mismatches.is_empty() {
-            bail!("some Designer Covers disagree with the Cover rule: {designer_mismatches:?}");
+        if !mismatches.is_empty() {
+            bail!("some Designer Covers disagree with the Cover rule: {mismatches:?}");
         }
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the one distribution query and its expected ranges read together"
-    )]
-    async fn verify_distribution(&self) -> Result<()> {
-        #[derive(Debug, sqlx::FromRow)]
-        struct Distribution {
-            ic_per_designer_max: i64,
-            ic_per_designer_median: f64,
-            images_per_ic_min: i64,
-            images_per_ic_median: f64,
-            images_per_ic_max: i64,
-            season_min: i32,
-            season_max: i32,
-            cities: i64,
-            hidden_designer_share: f64,
-            hidden_collection_share: f64,
-            hidden_image_collection_share: f64,
-            hidden_image_share: f64,
-            merged_designer_share: f64,
-            merged_collection_share: f64,
-            unlisted_image_share: f64,
-        }
+    async fn read_distribution(&self) -> Result<Distribution> {
+        sqlx::query_as(DISTRIBUTION_QUERY)
+            .fetch_one(self.pool)
+            .await
+            .context("reading the catalogue distribution")
+    }
 
-        let stats: Distribution = sqlx::query_as(
-            r"
-        WITH ic_per_designer AS (
-            SELECT d.id, count(ic.id)::bigint AS n
-              FROM designer d
-              LEFT JOIN collection c ON c.designer_id = d.id
-              LEFT JOIN image_collection ic ON ic.collection_id = c.id
-             GROUP BY d.id
-        ),
-        images_per_ic AS (
-            SELECT ic.id, count(i.id)::bigint AS n
-              FROM image_collection ic
-              LEFT JOIN image i
-                ON i.source_id = ic.source_id
-               AND i.image_collection_ref = ic.ref
-             GROUP BY ic.id
-        )
-        SELECT
-            (SELECT max(n) FROM ic_per_designer) AS ic_per_designer_max,
-            (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY n)
-               FROM ic_per_designer) AS ic_per_designer_median,
-            (SELECT min(n) FROM images_per_ic) AS images_per_ic_min,
-            (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY n)
-               FROM images_per_ic) AS images_per_ic_median,
-            (SELECT max(n) FROM images_per_ic) AS images_per_ic_max,
-            (SELECT min(season_year)::int FROM collection) AS season_min,
-            (SELECT max(season_year)::int FROM collection) AS season_max,
-            (SELECT count(*) FROM city) AS cities,
-            (SELECT count(*) FROM designer_hidden)::float8
-                / greatest(1, (SELECT count(*) FROM designer)) AS hidden_designer_share,
-            (SELECT count(*) FROM collection_hidden)::float8
-                / greatest(1, (SELECT count(*) FROM collection)) AS hidden_collection_share,
-            (SELECT count(*) FROM image_collection_hidden)::float8
-                / greatest(1, (SELECT count(*) FROM image_collection))
-                AS hidden_image_collection_share,
-            (SELECT count(*) FROM image_hidden)::float8
-                / greatest(1, (SELECT count(*) FROM image)) AS hidden_image_share,
-            (SELECT count(*) FROM designer WHERE merged_into_id IS NOT NULL)::float8
-                / greatest(1, (SELECT count(*) FROM designer)) AS merged_designer_share,
-            (SELECT count(*) FROM collection WHERE merged_into_id IS NOT NULL)::float8
-                / greatest(1, (SELECT count(*) FROM collection)) AS merged_collection_share,
-            (SELECT count(*) FROM image WHERE NOT listed)::float8
-                / greatest(1, (SELECT count(*) FROM image)) AS unlisted_image_share
-        ",
-        )
-        .fetch_one(self.pool)
-        .await
-        .context("reading the catalogue distribution")?;
+    async fn verify_distribution(&self) -> Result<()> {
+        let stats = self.read_distribution().await?;
 
         let expected_min = if self.counts.images >= 20 * self.counts.image_collections {
             20
@@ -1572,7 +1569,8 @@ async fn seed_catalogue(pool: &PgPool, seed: i64, scale: f64, counts: Counts) ->
     catalogue.advance_sequences().await?;
     catalogue.analyze().await?;
     catalogue.verify_counts().await?;
-    catalogue.verify_covers().await?;
+    catalogue.verify_collection_covers().await?;
+    catalogue.verify_designer_covers().await?;
     catalogue.verify_distribution().await?;
     Ok(counts)
 }
