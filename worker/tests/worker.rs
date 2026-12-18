@@ -4275,9 +4275,9 @@ async fn resume_source(settings: &Settings) {
         .expect("resume the Source");
 }
 
-/// Set the catalogue-wide Storage Budget override, as the Console's upsert does.
-async fn set_budget_override(settings: &Settings, budget: i64) {
-    let admin = seed_admin(settings).await;
+/// Set the catalogue-wide Storage Budget override on `connection`, as the
+/// Console's upsert does.
+async fn upsert_budget_override(connection: &mut sqlx::PgConnection, admin: i64, budget: i64) {
     sqlx::query(
         "INSERT INTO storage_budget_override (budget, set_by)
          VALUES ($1::bigint::byte_budget, $2)
@@ -4288,9 +4288,15 @@ async fn set_budget_override(settings: &Settings, budget: i64) {
     )
     .bind(budget)
     .bind(admin)
-    .execute(&mut connection(settings).await)
+    .execute(connection)
     .await
     .expect("set the Storage Budget override");
+}
+
+/// Set the catalogue-wide Storage Budget override, as the Console's upsert does.
+async fn set_budget_override(settings: &Settings, budget: i64) {
+    let admin = seed_admin(settings).await;
+    upsert_budget_override(&mut connection(settings).await, admin, budget).await;
 }
 
 /// Clear the override, after which RUNWAY_STORAGE_BUDGET applies again.
@@ -4534,11 +4540,11 @@ async fn a_budget_raised_while_a_fetch_is_in_backoff_resumes_downloads_before_th
             ("RUNWAY_HEARTBEAT_INTERVAL", "50ms"),
             // Generous headroom under load for the resume before the Refresh;
             // the test proves the order by the log, not the clock.
-            ("RUNWAY_REFRESH_INTERVAL", "90s"),
+            ("RUNWAY_REFRESH_INTERVAL", "180s"),
             // Each failed try queues the Fetch behind up to a second of
-            // backoff, and enough tries let the test catch one with room to
-            // raise the budget before it is claimed; the phase deadline still
-            // caps the retries at the Refresh interval (90 s).
+            // backoff, and enough tries let the test catch one in backoff
+            // before the Fetch exhausts its tries; the phase deadline still
+            // caps the retries at the Refresh interval (180 s).
             ("RUNWAY_MAX_ATTEMPTS", "9"),
             ("RUNWAY_BACKOFF_BASE", "1s"),
             ("RUNWAY_BACKOFF_CAP", "1s"),
@@ -4551,37 +4557,48 @@ async fn a_budget_raised_while_a_fetch_is_in_backoff_resumes_downloads_before_th
         "the blocked crawl queues downloads",
     )
     .await;
-    until_async(
-        || async {
-            let in_backoff: bool = sqlx::query_scalar(
-                "SELECT EXISTS (
-                    SELECT 1 FROM image_collection_fetch_work
-                     WHERE image_collection_ref = '58097'
-                       AND state = 'queued'
-                       AND last_error IS NOT NULL
-                       AND not_before > now() + interval '300 milliseconds')",
-            )
-            .fetch_one(&mut connection(&env.settings).await)
+    // Raised and checked in one transaction on an open connection: the
+    // transaction time is fixed, and locking the Fetch row keeps the Worker
+    // from claiming it between the raise and the assertion.
+    let admin = seed_admin(&env.settings).await;
+    let mut raise_connection = connection(&env.settings).await;
+    let raise_deadline = Instant::now() + WAIT_LIMIT;
+    let (state, in_backoff): (String, bool) = loop {
+        let mut tx = sqlx::Connection::begin(&mut raise_connection)
             .await
-            .expect("read whether the Fetch is queued in backoff");
-            in_backoff
-        },
-        "the Fetch is queued in backoff with time to raise the budget",
-    )
-    .await;
-
-    // The change lands inside the fetch phase, so the phase's snapshot must
-    // predate it and the queued downloads must resume before the refresh.
-    set_budget_override(&env.settings, 10_000_000_000).await;
-    let (state, in_backoff): (String, bool) = sqlx::query_as(
-        "SELECT state::text, not_before > now()
-           FROM image_collection_fetch_work
-          WHERE image_collection_ref = '58097'
-          ORDER BY id DESC LIMIT 1",
-    )
-    .fetch_one(&mut connection(&env.settings).await)
-    .await
-    .expect("read the Fetch's state after raising the budget");
+            .expect("begin the budget raise transaction");
+        let ready: Option<bool> = sqlx::query_scalar(
+            "SELECT state = 'queued' AND last_error IS NOT NULL
+                    AND not_before > now() + interval '300 milliseconds'
+               FROM image_collection_fetch_work
+              WHERE image_collection_ref = '58097'
+              ORDER BY id DESC LIMIT 1
+              FOR UPDATE",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .expect("read whether the Fetch is queued in backoff");
+        if ready == Some(true) {
+            upsert_budget_override(&mut *tx, admin, 10_000_000_000).await;
+            let checked: (String, bool) = sqlx::query_as(
+                "SELECT state::text, not_before > now()
+                   FROM image_collection_fetch_work
+                  WHERE image_collection_ref = '58097'
+                  ORDER BY id DESC LIMIT 1",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .expect("read the Fetch's state after raising the budget");
+            tx.commit().await.expect("commit the budget raise");
+            break checked;
+        }
+        tx.rollback().await.expect("release the Fetch row");
+        assert!(
+            Instant::now() < raise_deadline,
+            "timed out waiting until the Fetch is queued in backoff with time to raise the budget"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert_eq!(
         state, "queued",
         "the Fetch is still queued for another try when the budget is raised"
