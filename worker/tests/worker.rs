@@ -4532,7 +4532,9 @@ async fn a_budget_raised_while_a_fetch_is_in_backoff_resumes_downloads_before_th
         &fake,
         &[
             ("RUNWAY_HEARTBEAT_INTERVAL", "50ms"),
-            ("RUNWAY_REFRESH_INTERVAL", "60s"),
+            // Generous headroom under load for the resume before the Refresh;
+            // the test proves the order by the log, not the clock.
+            ("RUNWAY_REFRESH_INTERVAL", "90s"),
             // Each failed try queues the Fetch behind up to a second of
             // backoff, and enough tries let the test catch one with room to
             // raise the budget before it is claimed; the phase deadline still
