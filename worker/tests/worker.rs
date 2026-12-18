@@ -4579,7 +4579,7 @@ async fn a_budget_raised_while_a_fetch_is_in_backoff_resumes_downloads_before_th
         .await
         .expect("read whether the Fetch is queued in backoff");
         if ready == Some(true) {
-            upsert_budget_override(&mut *tx, admin, 10_000_000_000).await;
+            upsert_budget_override(&mut tx, admin, 10_000_000_000).await;
             let checked: (String, bool) = sqlx::query_as(
                 "SELECT state::text, not_before > now()
                    FROM image_collection_fetch_work
