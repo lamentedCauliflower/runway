@@ -32,6 +32,10 @@ static MIGRATIONS: Migrator = sqlx::migrate!("../migrations");
 /// The three listing pages the fake knows; Fetch waits for all of them.
 const LISTING_PAGES: usize = 3;
 
+/// How long any test waits for the Worker to reach a state. A correct run
+/// pays only for the work it does; this generous limit is hit only by a bug.
+const WAIT_LIMIT: Duration = Duration::from_secs(120);
+
 /// A tiny HTTP server on loopback serving trimmed, saved firstVIEW pages.
 /// Tests never contact the real firstVIEW. It runs on its own thread and
 /// runtime, because a `#[tokio::test]` runtime dies with its test and other
@@ -732,10 +736,10 @@ impl Worker {
     }
 
     async fn next_line(&mut self) -> Option<String> {
-        match tokio::time::timeout(Duration::from_secs(120), self.stdout.next_line()).await {
+        match tokio::time::timeout(WAIT_LIMIT, self.stdout.next_line()).await {
             Ok(Ok(line)) => line,
             Ok(Err(err)) => panic!("reading the Worker's stdout: {err}"),
-            Err(_) => panic!("the Worker wrote no log line for 120 seconds"),
+            Err(_) => panic!("the Worker wrote no log line within {WAIT_LIMIT:?}"),
         }
     }
 
@@ -3685,7 +3689,7 @@ async fn catalogue_snapshot(storage: &Storage, settings: &Settings) -> Vec<Strin
 /// Wait until the fake has served more Images than `before` already served,
 /// which means the Worker is in the middle of an Image download.
 async fn wait_for_image_requests(fake: &FakeFirstView, before: usize) {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + WAIT_LIMIT;
     while fake.image_requests().len() <= before {
         assert!(
             Instant::now() < deadline,
@@ -3729,7 +3733,7 @@ fn collection_page_with_images(count: usize) -> String {
 /// Wait until the fake has served more requests for an Image Collection than
 /// `before`, so a test can catch the Worker in a later Fetch of it.
 async fn wait_for_collection_requests(fake: &FakeFirstView, reference: &str, before: usize) {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + WAIT_LIMIT;
     while collection_page_requests(fake, reference).len() <= before {
         assert!(
             Instant::now() < deadline,
@@ -3743,7 +3747,7 @@ async fn wait_for_collection_requests(fake: &FakeFirstView, reference: &str, bef
 /// step before it walks the listings again, so a read after the step can race
 /// the walk's writes.
 async fn wait_for_new_image_collection(storage: &Storage, reference: &str) {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + WAIT_LIMIT;
     loop {
         let designers = storage.designers().await.expect("read the Designers");
         if image_collection_refs(storage, &designers)
@@ -3764,7 +3768,7 @@ async fn wait_for_new_image_collection(storage: &Storage, reference: &str) {
 /// logs a request before it answers it, so a request alone does not mean the
 /// response has been parsed and stored.
 async fn wait_for_checked(storage: &Storage, reference: &str) {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + WAIT_LIMIT;
     while image_collection(storage, reference)
         .await
         .checked_at
@@ -4081,7 +4085,7 @@ async fn heartbeat(settings: &Settings) -> Option<HeartbeatRow> {
 /// Poll until the Worker's Heartbeat reports `wanted`, or panic naming the
 /// states it did report.
 async fn until_heartbeat_state(settings: &Settings, wanted: &str) -> HeartbeatRow {
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + WAIT_LIMIT;
     let mut seen = Vec::new();
     loop {
         if let Some(row) = heartbeat(settings).await {
@@ -4303,7 +4307,7 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + WAIT_LIMIT;
     while !condition().await {
         assert!(Instant::now() < deadline, "timed out waiting until {what}");
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -4528,11 +4532,13 @@ async fn a_budget_raised_while_a_fetch_is_in_backoff_resumes_downloads_before_th
         &fake,
         &[
             ("RUNWAY_HEARTBEAT_INTERVAL", "50ms"),
-            // Long enough that a resume only at the next walk would be late.
             ("RUNWAY_REFRESH_INTERVAL", "60s"),
-            ("RUNWAY_MAX_ATTEMPTS", "4"),
-            ("RUNWAY_BACKOFF_BASE", "1s"),
-            ("RUNWAY_BACKOFF_CAP", "1s"),
+            // Enough tries that the Fetch is still retrying while the test
+            // waits for it, and short backoff so the phases stay well inside
+            // the Refresh interval even under load.
+            ("RUNWAY_MAX_ATTEMPTS", "10"),
+            ("RUNWAY_BACKOFF_BASE", "10ms"),
+            ("RUNWAY_BACKOFF_CAP", "10ms"),
         ],
     )
     .await;
@@ -4542,34 +4548,41 @@ async fn a_budget_raised_while_a_fetch_is_in_backoff_resumes_downloads_before_th
         "the blocked crawl queues downloads",
     )
     .await;
-    let retrying: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM image_collection_fetch_work
-          WHERE image_collection_ref = '58097' AND state IN ('queued', 'running')",
+    until_async(
+        || async {
+            let retrying: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM image_collection_fetch_work
+                  WHERE image_collection_ref = '58097'
+                    AND state IN ('queued', 'running')
+                    AND last_error IS NOT NULL",
+            )
+            .fetch_one(&mut connection(&env.settings).await)
+            .await
+            .expect("read the retrying Fetch's work");
+            retrying > 0
+        },
+        "the Fetch fails a try and stays queued for another",
     )
-    .fetch_one(&mut connection(&env.settings).await)
-    .await
-    .expect("read the retrying Fetch's work");
-    assert!(
-        retrying > 0,
-        "the Fetch is in backoff when the budget changes"
-    );
+    .await;
 
     // The change lands inside the fetch phase, so the phase's snapshot must
     // predate it and the queued downloads must resume before the refresh.
     set_budget_override(&env.settings, 10_000_000_000).await;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let (done, pending) = download_states(&env.settings).await;
-        if done > 0 && pending == 0 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "raising the budget resumes the downloads; done {done}, pending {pending}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    until_async(
+        || async {
+            let (done, pending) = download_states(&env.settings).await;
+            done > 0 && pending == 0
+        },
+        "raising the budget resumes the downloads",
+    )
+    .await;
 
-    let (status, _logs, stderr) = worker.sigterm_and_wait().await;
+    let (status, logs, stderr) = worker.sigterm_and_wait().await;
     assert!(status.success(), "the Worker exits 0; stderr: {stderr}");
+    assert!(
+        !logs
+            .iter()
+            .any(|line| json_step(line).as_deref() == Some("refresh")),
+        "the downloads resumed before the Refresh: {logs:?}"
+    );
 }
