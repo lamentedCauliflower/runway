@@ -4538,7 +4538,7 @@ async fn a_budget_raised_while_a_fetch_is_in_backoff_resumes_downloads_before_th
             // Each failed try queues the Fetch behind up to a second of
             // backoff, and enough tries let the test catch one with room to
             // raise the budget before it is claimed; the phase deadline still
-            // caps the retries at the 60 s Refresh.
+            // caps the retries at the Refresh interval (90 s).
             ("RUNWAY_MAX_ATTEMPTS", "9"),
             ("RUNWAY_BACKOFF_BASE", "1s"),
             ("RUNWAY_BACKOFF_CAP", "1s"),
