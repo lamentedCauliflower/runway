@@ -4533,12 +4533,13 @@ async fn a_budget_raised_while_a_fetch_is_in_backoff_resumes_downloads_before_th
         &[
             ("RUNWAY_HEARTBEAT_INTERVAL", "50ms"),
             ("RUNWAY_REFRESH_INTERVAL", "60s"),
-            // Enough tries that the Fetch is still retrying while the test
-            // waits for it, and short backoff so the phases stay well inside
-            // the Refresh interval even under load.
-            ("RUNWAY_MAX_ATTEMPTS", "10"),
-            ("RUNWAY_BACKOFF_BASE", "10ms"),
-            ("RUNWAY_BACKOFF_CAP", "10ms"),
+            // Each failed try queues the Fetch behind up to a second of
+            // backoff, and enough tries let the test catch one with room to
+            // raise the budget before it is claimed; the phase deadline still
+            // caps the retries at the 60 s Refresh.
+            ("RUNWAY_MAX_ATTEMPTS", "9"),
+            ("RUNWAY_BACKOFF_BASE", "1s"),
+            ("RUNWAY_BACKOFF_CAP", "1s"),
         ],
     )
     .await;
@@ -4550,24 +4551,43 @@ async fn a_budget_raised_while_a_fetch_is_in_backoff_resumes_downloads_before_th
     .await;
     until_async(
         || async {
-            let retrying: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM image_collection_fetch_work
-                  WHERE image_collection_ref = '58097'
-                    AND state IN ('queued', 'running')
-                    AND last_error IS NOT NULL",
+            let in_backoff: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1 FROM image_collection_fetch_work
+                     WHERE image_collection_ref = '58097'
+                       AND state = 'queued'
+                       AND last_error IS NOT NULL
+                       AND not_before > now() + interval '300 milliseconds')",
             )
             .fetch_one(&mut connection(&env.settings).await)
             .await
-            .expect("read the retrying Fetch's work");
-            retrying > 0
+            .expect("read whether the Fetch is queued in backoff");
+            in_backoff
         },
-        "the Fetch fails a try and stays queued for another",
+        "the Fetch is queued in backoff with time to raise the budget",
     )
     .await;
 
     // The change lands inside the fetch phase, so the phase's snapshot must
     // predate it and the queued downloads must resume before the refresh.
     set_budget_override(&env.settings, 10_000_000_000).await;
+    let (state, in_backoff): (String, bool) = sqlx::query_as(
+        "SELECT state::text, not_before > now()
+           FROM image_collection_fetch_work
+          WHERE image_collection_ref = '58097'
+          ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&mut connection(&env.settings).await)
+    .await
+    .expect("read the Fetch's state after raising the budget");
+    assert_eq!(
+        state, "queued",
+        "the Fetch is still queued for another try when the budget is raised"
+    );
+    assert!(
+        in_backoff,
+        "the Fetch is still in backoff when the budget is raised"
+    );
     until_async(
         || async {
             let (done, pending) = download_states(&env.settings).await;
