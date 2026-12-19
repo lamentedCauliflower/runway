@@ -4,15 +4,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::StatusCode;
-use axum::response::Html;
+use axum::response::{Html, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router, middleware};
 use runway_storage::Storage;
 use tower_http::cors::CorsLayer;
 use tower_http::timeout::TimeoutLayer;
-use tower_http::trace::TraceLayer;
 use utoipa::openapi::OpenApi;
 
 use crate::admin;
@@ -95,7 +94,6 @@ fn http_layers(router: Router, config: HttpConfig) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             timeout,
         ))
-        .layer(TraceLayer::new_for_http())
         .layer(middleware::from_fn_with_state(
             router_name,
             request::measure,
@@ -148,6 +146,12 @@ pub fn router(storage: Storage, openapi: OpenApi, cors: CorsLayer, public_url: S
         protected.merge(public).layer(cors).with_state(state),
         RouterName("api"),
     )
+    .layer(middleware::from_fn(reuse_connection))
+}
+
+/// Let the catalogue reads of one `/v1` request share one pooled connection.
+async fn reuse_connection(request: Request, next: middleware::Next) -> Response {
+    runway_storage::with_request_connection(next.run(request)).await
 }
 
 /// The Admin Console. Sign-in, its document and the vendored htmx are public;

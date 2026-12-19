@@ -10,18 +10,39 @@ use reqwest::StatusCode;
 
 const KEY: &str = "pool-recovery-test-key";
 
-async fn wait_until_no_other_backends(env: &harness::TestEnv) {
+/// Terminate every other backend on the test database and return once those
+/// backends are gone.
+async fn cut_other_connections(env: &harness::TestEnv) {
+    let mut admin = env
+        .pool
+        .acquire()
+        .await
+        .expect("acquire a connection to cut the others");
+    let pids: Vec<i32> = sqlx::query_scalar(
+        "SELECT pid
+           FROM pg_stat_activity
+          WHERE datname = current_database()
+            AND pid <> pg_backend_pid()",
+    )
+    .fetch_all(&mut *admin)
+    .await
+    .expect("list the backends on the test database");
+    sqlx::query("SELECT pg_terminate_backend(pid) FROM unnest($1::int4[]) AS pid")
+        .bind(&pids)
+        .execute(&mut *admin)
+        .await
+        .expect("terminate the API's connections");
+    if pids.is_empty() {
+        return;
+    }
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let remaining: i64 = sqlx::query_scalar(
-            "SELECT count(*)
-               FROM pg_stat_activity
-              WHERE datname = current_database()
-                AND pid <> pg_backend_pid()",
-        )
-        .fetch_one(&env.pool)
-        .await
-        .expect("count the backends on the test database");
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE pid = ANY($1::int4[])")
+                .bind(&pids)
+                .fetch_one(&mut *admin)
+                .await
+                .expect("count the terminated backends");
         if remaining == 0 {
             return;
         }
@@ -52,16 +73,7 @@ async fn the_api_recovers_after_the_database_closes_its_connections() {
     // Let the pool finish returning that connection before it is cut.
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    sqlx::query(
-        "SELECT pg_terminate_backend(pid)
-           FROM pg_stat_activity
-          WHERE datname = current_database()
-            AND pid <> pg_backend_pid()",
-    )
-    .execute(&env.pool)
-    .await
-    .expect("terminate the API's connections");
-    wait_until_no_other_backends(&env).await;
+    cut_other_connections(&env).await;
 
     // The connection was idle for less than the liveness ping interval, so
     // this request meets the closed socket and answers 500.

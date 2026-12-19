@@ -26,6 +26,15 @@ pub enum Error {
     },
 }
 
+impl From<sqlx::Error> for Error {
+    fn from(source: sqlx::Error) -> Self {
+        Self::Database {
+            operation: "acquiring a Postgres connection".to_string(),
+            source,
+        }
+    }
+}
+
 impl Error {
     fn database(operation: impl Into<String>) -> impl FnOnce(sqlx::Error) -> Self {
         move |source| Self::Database {
@@ -314,7 +323,7 @@ impl Storage {
             r#"SELECT api_key_client($1::sha256_digest) AS "client_id""#,
             key_hash
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *self.connection().await?)
         .await
         .map_err(Error::database("reading the Client of an API key"))
         .map(|id| id.map(ClientId::new))
@@ -336,7 +345,7 @@ impl Storage {
             "#,
             sha256
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.connection().await?)
         .await
         .map_err(Error::database("reading a visible stored object"))
     }
@@ -373,7 +382,7 @@ impl Storage {
             id.get(),
             limit + 1
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.connection().await?)
         .await
         .map_err(Error::database("reading a page of the Designers"))?;
 
@@ -451,7 +460,7 @@ impl Storage {
             id,
             limit + 1
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.connection().await?)
         .await
         .map_err(Error::database("searching the Designers"))?;
 
@@ -513,7 +522,7 @@ impl Storage {
             "#,
             id.get()
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.connection().await?)
         .await
         .map_err(Error::database(format!("reading Designer {id}")))?;
         let Some(designer) = designer else {
@@ -557,7 +566,7 @@ impl Storage {
             "#,
             designer.id
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.connection().await?)
         .await
         .map_err(Error::database(format!(
             "reading Designer {}'s Collections",
@@ -688,7 +697,7 @@ impl Storage {
             after.map(|position| position.id.get()),
             limit + 1
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.connection().await?)
         .await
         .map_err(Error::database("reading a page of the Collections"))?;
 
@@ -741,7 +750,7 @@ impl Storage {
              ORDER BY name, country, id
             "#
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.connection().await?)
         .await
         .map_err(Error::database("reading the Cities"))?;
         Ok(rows
@@ -770,7 +779,7 @@ impl Storage {
              ORDER BY season_year DESC, season_term DESC
             "#
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.connection().await?)
         .await
         .map_err(Error::database("reading the Seasons"))?;
         Ok(rows
@@ -810,7 +819,7 @@ impl Storage {
             "#,
             id.get()
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.connection().await?)
         .await
         .map_err(Error::database(format!(
             "resolving Collection {id} through its Merge chain"
@@ -850,7 +859,7 @@ impl Storage {
             "#,
             survivor.get()
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *self.connection().await?)
         .await
         .map_err(Error::database(format!("reading Collection {survivor}")))?;
 
@@ -874,7 +883,7 @@ impl Storage {
             "#,
             survivor.get()
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.connection().await?)
         .await
         .map_err(Error::database(format!(
             "reading Collection {survivor}'s Image Collections"
@@ -924,7 +933,7 @@ impl Storage {
             r#"SELECT image_collection_visible($1) AS "visible!""#,
             image_collection.get()
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *self.connection().await?)
         .await
         .map_err(Error::database(format!(
             "reading Image Collection {image_collection}'s visibility"
@@ -1105,7 +1114,7 @@ impl Storage {
             after.map(|position| position.id.get()),
             limit + 1
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.connection().await?)
         .await
         .map_err(Error::database("reading a page of the newest Image feed"))?;
 
@@ -1149,7 +1158,7 @@ impl Storage {
             Some(position) => position.start_key,
             None => {
                 sqlx::query_scalar!(r#"SELECT image_shuffle_key($1::bigint) AS "start!""#, seed)
-                    .fetch_one(&self.pool)
+                    .fetch_one(&mut *self.connection().await?)
                     .await
                     .map_err(Error::database("reading the shuffle start key"))?
             }
@@ -1330,7 +1339,7 @@ impl Storage {
             before.map(|(_, id)| id),
             limit
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.connection().await?)
         .await
         .map_err(Error::database("reading a page of the shuffled Image feed"))?;
         Ok(rows.into_iter().map(|row| (row.key, row.id)).collect())
@@ -1471,7 +1480,7 @@ impl Storage {
             limit,
             images.as_deref()
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *self.connection().await?)
         .await
         .map_err(Error::database("reading a page of Images"))
     }
