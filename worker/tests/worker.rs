@@ -1375,6 +1375,30 @@ fn image_file_requests(fake: &FakeFirstView, reference: &str) -> Vec<String> {
         .collect()
 }
 
+/// Fail if the fake saw no listing walk (a Refresh) between the third failed
+/// request and the fourth, retried one, for requests containing `needle`.
+fn assert_a_refresh_walk_precedes_the_retry(fake: &FakeFirstView, needle: &str, what: &str) {
+    let requests = fake.requests();
+    let attempts: Vec<usize> = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, request)| request.contains(needle))
+        .map(|(index, _)| index)
+        .collect();
+    assert!(
+        attempts.len() >= 4,
+        "{what} was tried four times: {:?}",
+        attempts.len()
+    );
+    let between = &requests[attempts[2] + 1..attempts[3]];
+    assert!(
+        between
+            .iter()
+            .any(|request| request.starts_with("/collection_results.php")),
+        "the Refresh walks the listings before retrying the {what}: {between:?}"
+    );
+}
+
 async fn connection(settings: &Settings) -> sqlx::PgConnection {
     <sqlx::PgConnection as sqlx::Connection>::connect(&settings.database_url)
         .await
@@ -3002,6 +3026,7 @@ async fn a_failed_fetch_is_retried_at_the_next_refresh_and_its_images_are_stored
         "the next Refresh retries the failed Fetch and stores its Images",
     )
     .await;
+    assert_a_refresh_walk_precedes_the_retry(&fake, "id=58097", "failed Fetch");
 
     let storage = connect_storage(&env.settings).await;
     wait_for_checked(&storage, "58097").await;
@@ -3260,6 +3285,7 @@ async fn a_failed_image_download_is_retried_at_the_next_refresh_and_stored() {
         "the next Refresh retries the failed download",
     )
     .await;
+    assert_a_refresh_walk_precedes_the_retry(&fake, "/files/58096/9234467-", "failed download");
 
     let storage = connect_storage(&env.settings).await;
     until_async(
