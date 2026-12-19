@@ -660,6 +660,18 @@ pub async fn with_request_connection<F: std::future::Future>(future: F) -> F::Ou
         .await
 }
 
+/// Return the request's reused connection to the pool now, so the rest of the
+/// request does not hold it during non-database work. A later read in the same
+/// request acquires a connection again. Outside a request scope this does
+/// nothing.
+pub fn release_request_connection() {
+    let conn = REQUEST_CONNECTION
+        .try_with(|cell| cell.borrow_mut().take())
+        .ok()
+        .flatten();
+    drop(conn);
+}
+
 /// One query's use of the request's connection, returned to the request's
 /// scope on drop, or to the pool when no request scope is active.
 pub(crate) struct RequestConnection {

@@ -70,8 +70,6 @@ async fn the_api_recovers_after_the_database_closes_its_connections() {
         .expect("GET /v1/cities");
     assert_eq!(response.status(), StatusCode::OK);
     response.bytes().await.expect("read the Cities");
-    // Let the pool finish returning that connection before it is cut.
-    tokio::time::sleep(Duration::from_millis(100)).await;
 
     cut_other_connections(&env).await;
 

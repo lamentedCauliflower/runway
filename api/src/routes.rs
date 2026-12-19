@@ -1322,6 +1322,7 @@ pub async fn rendition(
     else {
         return Ok(rendition_not_found());
     };
+    runway_storage::release_request_connection();
 
     let mut etag_bytes = [b'"'; 66];
     hex_digits(&digest, &mut etag_bytes[1..65]);
