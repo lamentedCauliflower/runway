@@ -212,15 +212,25 @@ impl Api {
     /// Start the real binary and wait until both ports answer their OpenAPI
     /// document.
     pub async fn start(env: &TestEnv, envs: &[(&str, &str)]) -> Self {
+        Self::start_with_public_url(env, envs, |url| url.to_string()).await
+    }
+
+    /// Start the real binary with its public URL derived from the base URL.
+    pub async fn start_with_public_url(
+        env: &TestEnv,
+        envs: &[(&str, &str)],
+        public_url: impl FnOnce(&str) -> String,
+    ) -> Self {
         let port = free_port();
         let admin_port = free_port();
         let base_url = format!("http://127.0.0.1:{port}");
         let admin_base_url = format!("http://127.0.0.1:{admin_port}");
+        let public_url = public_url(&base_url);
         let mut command = command(env);
         command
             .env("RUNWAY_API_LISTEN", format!("127.0.0.1:{port}"))
             .env("RUNWAY_ADMIN_LISTEN", format!("127.0.0.1:{admin_port}"))
-            .env("RUNWAY_API_PUBLIC_URL", &base_url)
+            .env("RUNWAY_API_PUBLIC_URL", &public_url)
             .env("RUNWAY_API_CORS_ORIGINS", "")
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
