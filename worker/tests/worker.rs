@@ -74,8 +74,8 @@ struct FakeState {
     pages: Mutex<HashMap<String, String>>,
     /// A listing page to serve as raw bytes, when a test gives one.
     listing: Mutex<Option<Vec<u8>>>,
-    /// Rows a test adds to a listing page after a walk, keyed "Women:1".
-    listing_rows: Mutex<HashMap<String, String>>,
+    /// Rows a listing page serves only after some more requests, keyed "Women:1".
+    delayed_listing_rows: Mutex<HashMap<String, (usize, String)>>,
 }
 
 /// One request as the fake saw it: when it arrived, when the response was
@@ -303,13 +303,14 @@ impl FakeFirstView {
             .clone()
     }
 
-    /// Add a row to a listing page, so a later walk finds it.
-    fn add_listing_row(&self, listing: &str, page: &str, row: &str) {
+    /// Serve a row only after `skip` more requests for the page, so the first
+    /// walk cannot see it however long the test takes to set up.
+    fn add_listing_row_after(&self, listing: &str, page: &str, skip: usize, row: &str) {
         self.state
-            .listing_rows
+            .delayed_listing_rows
             .lock()
-            .expect("the fake firstVIEW's added rows")
-            .insert(format!("{listing}:{page}"), row.to_string());
+            .expect("the fake firstVIEW's delayed rows")
+            .insert(format!("{listing}:{page}"), (skip, row.to_string()));
     }
 
     /// Serve every listing page as these raw bytes, as firstVIEW really sends
@@ -426,13 +427,16 @@ fn route_firstview(state: &FakeState, target: &str) -> (u16, &'static str, &'sta
 /// A saved listing page with the rows a test added after the first walk.
 fn listing_page(state: &FakeState, key: &str, fixture: &'static str) -> String {
     let mut body = fixture.to_string();
-    if let Some(row) = state
-        .listing_rows
+    let mut delayed = state
+        .delayed_listing_rows
         .lock()
-        .expect("the fake firstVIEW's added rows")
-        .get(key)
-    {
-        body.push_str(row);
+        .expect("the fake firstVIEW's delayed rows");
+    if let Some((skip, row)) = delayed.get_mut(key) {
+        if *skip == 0 {
+            body.push_str(row);
+        } else {
+            *skip -= 1;
+        }
     }
     body
 }
@@ -1393,6 +1397,68 @@ async fn fetch_work(settings: &Settings) -> (i64, i64) {
     .fetch_one(&mut connection(settings).await)
     .await
     .expect("read the Fetch work")
+}
+
+/// The id of a failed Fetch unit with all `attempts` tries used, if any.
+async fn failed_fetch_work(settings: &Settings, reference: &str, attempts: i32) -> Option<i64> {
+    sqlx::query_scalar(
+        "SELECT id FROM image_collection_fetch_work
+          WHERE image_collection_ref = $1 AND state = 'failed' AND attempts = $2
+          ORDER BY id DESC LIMIT 1",
+    )
+    .bind(reference)
+    .bind(attempts)
+    .fetch_optional(&mut connection(settings).await)
+    .await
+    .expect("read a failed Fetch unit")
+}
+
+/// Whether a later Fetch unit for `reference` has finished.
+async fn later_done_fetch(settings: &Settings, reference: &str, after: i64) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM image_collection_fetch_work
+          WHERE image_collection_ref = $1 AND id > $2 AND state = 'done')",
+    )
+    .bind(reference)
+    .bind(after)
+    .fetch_one(&mut connection(settings).await)
+    .await
+    .expect("read a later Fetch unit")
+}
+
+/// The id of a failed download unit with all `attempts` tries used, if any.
+async fn failed_download_work(settings: &Settings, reference: &str, attempts: i32) -> Option<i64> {
+    sqlx::query_scalar(
+        "SELECT id FROM image_download_work
+          WHERE image_ref = $1 AND state = 'failed' AND attempts = $2
+          ORDER BY id DESC LIMIT 1",
+    )
+    .bind(reference)
+    .bind(attempts)
+    .fetch_optional(&mut connection(settings).await)
+    .await
+    .expect("read a failed download unit")
+}
+
+/// Whether a later download unit for `reference` has finished.
+async fn later_done_download(settings: &Settings, reference: &str, after: i64) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM image_download_work
+          WHERE image_ref = $1 AND id > $2 AND state = 'done')",
+    )
+    .bind(reference)
+    .bind(after)
+    .fetch_one(&mut connection(settings).await)
+    .await
+    .expect("read a later download unit")
+}
+
+/// When the listings were last completely walked, or `None` before any walk.
+async fn latest_listing_walk(settings: &Settings) -> Option<chrono::DateTime<chrono::Utc>> {
+    sqlx::query_scalar("SELECT max(completed_at) FROM source_listing_walk")
+        .fetch_one(&mut connection(settings).await)
+        .await
+        .expect("read the latest completed walk")
 }
 
 fn chanel(designers: &[runway_storage::Designer]) -> &runway_storage::Designer {
@@ -2805,36 +2871,33 @@ async fn a_second_crawl_creates_no_duplicates_and_no_second_pending_fetch() {
 async fn a_refresh_discovers_an_image_collection_added_to_a_later_listing_page() {
     let env = fresh_env().await;
     let fake = FakeFirstView::start();
-    let mut worker =
-        Worker::start_with_env(&env.settings, &fake, &[("RUNWAY_REFRESH_INTERVAL", "30s")]).await;
-    worker.until_step("fetch").await;
-
-    let storage = connect_storage(&env.settings).await;
-    let designers = storage.designers().await.expect("read the Designers");
-    assert!(
-        !image_collection_refs(&storage, &designers)
-            .await
-            .contains(&"9001".to_string()),
-        "the first walk does not know the new row"
-    );
-
     // firstVIEW adds rows to old Seasons, so the new Image Collection is
     // appended to a page the first walk already knew completely, not to page
-    // 0. Here that is the Women listing's second and last page.
-    fake.add_listing_row(
+    // 0. Here that is the Women listing's second and last page. It appears
+    // only after that page has been served once, so the first walk cannot see
+    // it however long the test or the first round takes.
+    fake.add_listing_row_after(
         "Women",
         "1",
+        1,
         r#"<div class="col-sm-6"><div class="fresult"><div class="ruler"></div><div class="collecListInfo">
 <h3 class="collectTitle"><a href="collection_images.php?id=9001" title="9001"><strong>Chanel</strong> - <span class="seasonX">Fall / Winter 2026</span> - <span class="gender">Women</span></a></h3>
 <p class="collecInfo"><span class="nature">Ready-to-Wear</span>, <span class="type">Runway Collection</span>, <span class="place">Paris</span></p>
 </div></div></div>"#,
     );
+    let mut worker =
+        Worker::start_with_env(&env.settings, &fake, &[("RUNWAY_REFRESH_INTERVAL", "10s")]).await;
+    let first_discovered = worker.until_discovered().await;
 
-    worker.until_step("refresh").await;
-    worker.until_step("fetch").await;
+    let storage = connect_storage(&env.settings).await;
+    // Wait for the next walk, which is the Refresh after the first round.
+    let second_discovered = worker.until_discovered().await;
+    assert_eq!(
+        second_discovered,
+        first_discovered + 1,
+        "the first walk does not know the new row, and the Refresh discovers it"
+    );
 
-    // The Refresh logs its step before it walks the listings again, so the
-    // read after the step races the walk's writes under load.
     wait_for_new_image_collection(&storage, "9001").await;
     wait_for_collection_requests(&fake, "9001", 0).await;
 
@@ -2863,15 +2926,33 @@ async fn a_refresh_creates_no_duplicate_designer_collection_or_image_collection(
     let env = fresh_env().await;
     let fake = FakeFirstView::start();
     let mut worker =
-        Worker::start_with_env(&env.settings, &fake, &[("RUNWAY_REFRESH_INTERVAL", "30s")]).await;
-    worker.until_step("fetch").await;
+        Worker::start_with_env(&env.settings, &fake, &[("RUNWAY_REFRESH_INTERVAL", "10s")]).await;
+    worker.until_discovered().await;
+    // Wait until the first round has finished all its work, however many
+    // Refresh rounds that took under load, before taking the baseline.
+    until_async(
+        || async {
+            let (total, pending) = fetch_work(&env.settings).await;
+            let (_done, pending_downloads) = download_states(&env.settings).await;
+            total > 0 && pending == 0 && pending_downloads == 0
+        },
+        "the first crawl finishes its Fetch and downloads",
+    )
+    .await;
     let listings_before = fake.listing_requests().len();
 
     let storage = connect_storage(&env.settings).await;
     let before = catalogue_snapshot(&storage, &env.settings).await;
+    let walk_before = latest_listing_walk(&env.settings).await;
 
-    worker.until_step("refresh").await;
-    worker.until_step("fetch").await;
+    until_async(
+        || async {
+            fake.listing_requests().len() > listings_before
+                && latest_listing_walk(&env.settings).await > walk_before
+        },
+        "the Refresh walks the listings again",
+    )
+    .await;
 
     assert!(
         fake.listing_requests().len() > listings_before,
@@ -2897,44 +2978,43 @@ async fn a_failed_fetch_is_retried_at_the_next_refresh_and_its_images_are_stored
         &env.settings,
         &fake,
         &[
-            ("RUNWAY_REFRESH_INTERVAL", "30s"),
+            ("RUNWAY_REFRESH_INTERVAL", "10s"),
             ("RUNWAY_MAX_ATTEMPTS", "3"),
             ("RUNWAY_BACKOFF_BASE", "10ms"),
             ("RUNWAY_BACKOFF_CAP", "20ms"),
         ],
     )
     .await;
-    worker.until_step("fetch").await;
+    worker.until_discovered().await;
 
-    let (state, attempts): (String, i32) = sqlx::query_as(
-        "SELECT state::text, attempts FROM image_collection_fetch_work
-          WHERE image_collection_ref = '58097'
-          ORDER BY id DESC LIMIT 1",
+    until_async(
+        || async { failed_fetch_work(&env.settings, "58097", 3).await.is_some() },
+        "the Fetch ends failed with all its attempts used",
     )
-    .fetch_one(&mut connection(&env.settings).await)
-    .await
-    .expect("read the failed Fetch");
-    assert_eq!((state.as_str(), attempts), ("failed", 3));
+    .await;
+    let failed_id = failed_fetch_work(&env.settings, "58097", 3)
+        .await
+        .expect("the failed Fetch is recorded");
 
     // The fake has recovered by now, so the Refresh's new unit succeeds.
-    worker.until_step("refresh").await;
-    worker.until_step("fetch").await;
+    until_async(
+        || async { later_done_fetch(&env.settings, "58097", failed_id).await },
+        "the next Refresh retries the failed Fetch and stores its Images",
+    )
+    .await;
 
     let storage = connect_storage(&env.settings).await;
-    assert!(
-        image_collection(&storage, "58097")
-            .await
-            .checked_at
-            .is_some(),
-        "the retried Fetch stores the Image Collection's check"
-    );
-    assert_eq!(
-        image_renditions(&storage, &env.settings, "9234582")
-            .await
-            .len(),
-        2,
-        "the retried Fetch's Images are stored after the fake recovers"
-    );
+    wait_for_checked(&storage, "58097").await;
+    until_async(
+        || async {
+            image_renditions(&storage, &env.settings, "9234582")
+                .await
+                .len()
+                == 2
+        },
+        "the retried Fetch's Images are stored after the fake recovers",
+    )
+    .await;
 
     let (status, _logs, stderr) = worker.sigterm_and_wait().await;
     assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
@@ -2946,11 +3026,21 @@ async fn a_refresh_discovers_and_fetches_a_new_image_collection_while_downloads_
     let fake = FakeFirstView::start();
     // One 25 s Image at a time, so the backlog outlives the interval.
     slow_backlog(&fake);
+    // The new row appears only once the first walk has asked for the page.
+    fake.add_listing_row_after(
+        "Women",
+        "1",
+        1,
+        r#"<div class="col-sm-6"><div class="fresult"><div class="ruler"></div><div class="collecListInfo">
+<h3 class="collectTitle"><a href="collection_images.php?id=9001" title="9001"><strong>Chanel</strong> - <span class="seasonX">Fall / Winter 1989</span> - <span class="gender">Women</span></a></h3>
+<p class="collecInfo"><span class="nature">Ready-to-Wear</span>, <span class="type">Runway Collection</span>, <span class="place">Paris</span></p>
+</div></div></div>"#,
+    );
     let mut worker = Worker::start_with_env(
         &env.settings,
         &fake,
         &[
-            ("RUNWAY_REFRESH_INTERVAL", "5s"),
+            ("RUNWAY_REFRESH_INTERVAL", "10s"),
             ("RUNWAY_REQUEST_TIMEOUT", "1m"),
         ],
     )
@@ -2960,14 +3050,6 @@ async fn a_refresh_discovers_and_fetches_a_new_image_collection_while_downloads_
     // downloads are running.
     let before = fake.image_requests().len();
     wait_for_image_requests(&fake, before).await;
-    fake.add_listing_row(
-        "Women",
-        "1",
-        r#"<div class="col-sm-6"><div class="fresult"><div class="ruler"></div><div class="collecListInfo">
-<h3 class="collectTitle"><a href="collection_images.php?id=9001" title="9001"><strong>Chanel</strong> - <span class="seasonX">Fall / Winter 1989</span> - <span class="gender">Women</span></a></h3>
-<p class="collecInfo"><span class="nature">Ready-to-Wear</span>, <span class="type">Runway Collection</span>, <span class="place">Paris</span></p>
-</div></div></div>"#,
-    );
 
     // The suite's 25 s Images download one at a time, so the backlog left at
     // the deadline is still queued when the Refresh begins.
@@ -3010,7 +3092,7 @@ async fn a_failed_fetch_is_retried_at_a_refresh_while_downloads_are_queued() {
         &env.settings,
         &fake,
         &[
-            ("RUNWAY_REFRESH_INTERVAL", "5s"),
+            ("RUNWAY_REFRESH_INTERVAL", "10s"),
             ("RUNWAY_REQUEST_TIMEOUT", "1m"),
             ("RUNWAY_MAX_ATTEMPTS", "3"),
             ("RUNWAY_BACKOFF_BASE", "10ms"),
@@ -3021,9 +3103,14 @@ async fn a_failed_fetch_is_retried_at_a_refresh_while_downloads_are_queued() {
 
     let before = fake.image_requests().len();
     wait_for_image_requests(&fake, before).await;
-    wait_for_collection_requests(&fake, "54773", 2).await;
-    let failed_requests = collection_page_requests(&fake, "54773").len();
-    assert_eq!(failed_requests, 3, "the first Fetch used its attempts");
+    until_async(
+        || async { failed_fetch_work(&env.settings, "54773", 3).await.is_some() },
+        "the first Fetch ends failed with all its attempts used",
+    )
+    .await;
+    let failed_id = failed_fetch_work(&env.settings, "54773", 3)
+        .await
+        .expect("the failed Fetch is recorded");
 
     worker.until_step("refresh").await;
     assert!(
@@ -3031,11 +3118,20 @@ async fn a_failed_fetch_is_retried_at_a_refresh_while_downloads_are_queued() {
         "Image downloads are still queued at the Refresh"
     );
 
-    wait_for_collection_requests(&fake, "54773", failed_requests).await;
+    until_async(
+        || async { collection_page_requests(&fake, "54773").len() > 3 },
+        "the failed Fetch is requested again",
+    )
+    .await;
     assert!(
         pending_downloads(&env.settings).await > 0,
         "the failed Fetch is enqueued again while Image downloads are still queued"
     );
+    until_async(
+        || async { later_done_fetch(&env.settings, "54773", failed_id).await },
+        "the retried Fetch finishes",
+    )
+    .await;
 
     let (status, _logs, stderr) = worker.sigterm_and_wait().await;
     assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
@@ -3050,7 +3146,7 @@ async fn a_stale_image_collection_is_rechecked_at_a_refresh_while_downloads_are_
         &env.settings,
         &fake,
         &[
-            ("RUNWAY_REFRESH_INTERVAL", "5s"),
+            ("RUNWAY_REFRESH_INTERVAL", "10s"),
             ("RUNWAY_REQUEST_TIMEOUT", "1m"),
             ("RUNWAY_RECHECK_AGE", "1s"),
         ],
@@ -3059,6 +3155,12 @@ async fn a_stale_image_collection_is_rechecked_at_a_refresh_while_downloads_are_
 
     let before = fake.image_requests().len();
     wait_for_image_requests(&fake, before).await;
+    let storage = connect_storage(&env.settings).await;
+    wait_for_checked(&storage, "1001").await;
+    let first_checked = image_collection(&storage, "1001")
+        .await
+        .checked_at
+        .expect("the first Fetch stored the check");
     let checked = collection_page_requests(&fake, "1001").len();
 
     worker.until_step("refresh").await;
@@ -3072,6 +3174,16 @@ async fn a_stale_image_collection_is_rechecked_at_a_refresh_while_downloads_are_
         pending_downloads(&env.settings).await > 0,
         "the stale check is rechecked while Image downloads are still queued"
     );
+    until_async(
+        || async {
+            image_collection(&storage, "1001")
+                .await
+                .checked_at
+                .is_some_and(|checked_at| checked_at > first_checked)
+        },
+        "the recheck stores the new check time",
+    )
+    .await;
 
     let (status, _logs, stderr) = worker.sigterm_and_wait().await;
     assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
@@ -3120,35 +3232,46 @@ async fn a_failed_image_download_is_retried_at_the_next_refresh_and_stored() {
         &env.settings,
         &fake,
         &[
-            ("RUNWAY_REFRESH_INTERVAL", "30s"),
+            ("RUNWAY_REFRESH_INTERVAL", "10s"),
             ("RUNWAY_MAX_ATTEMPTS", "3"),
             ("RUNWAY_BACKOFF_BASE", "10ms"),
             ("RUNWAY_BACKOFF_CAP", "20ms"),
         ],
     )
     .await;
-    worker.until_step("fetch").await;
+    worker.until_discovered().await;
 
-    let storage = connect_storage(&env.settings).await;
-    assert_eq!(
-        image_renditions(&storage, &env.settings, "9234467")
-            .await
-            .len(),
-        0,
-        "the first crawl's download ended failed"
-    );
+    until_async(
+        || async {
+            failed_download_work(&env.settings, "9234467", 3)
+                .await
+                .is_some()
+        },
+        "the Image download ends failed with all its attempts used",
+    )
+    .await;
+    let failed_id = failed_download_work(&env.settings, "9234467", 3)
+        .await
+        .expect("the failed download is recorded");
 
     // The fake has recovered by now, so the Refresh's new unit succeeds.
-    worker.until_step("refresh").await;
-    worker.until_step("fetch").await;
+    until_async(
+        || async { later_done_download(&env.settings, "9234467", failed_id).await },
+        "the next Refresh retries the failed download",
+    )
+    .await;
 
-    assert_eq!(
-        image_renditions(&storage, &env.settings, "9234467")
-            .await
-            .len(),
-        2,
-        "the retried download stores both Renditions after the fake recovers"
-    );
+    let storage = connect_storage(&env.settings).await;
+    until_async(
+        || async {
+            image_renditions(&storage, &env.settings, "9234467")
+                .await
+                .len()
+                == 2
+        },
+        "the retried download stores both Renditions after the fake recovers",
+    )
+    .await;
 
     let (status, _logs, stderr) = worker.sigterm_and_wait().await;
     assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
@@ -3208,12 +3331,12 @@ async fn a_restart_before_the_interval_starts_no_walk_and_walks_once_it_passes()
     age_walks(&env.settings, "0 seconds").await;
     let listings_before = fake.listing_requests().len();
     let mut worker =
-        Worker::start_with_env(&env.settings, &fake, &[("RUNWAY_REFRESH_INTERVAL", "10s")]).await;
-    worker.until_ready().await;
-
+        Worker::start_with_env(&env.settings, &fake, &[("RUNWAY_REFRESH_INTERVAL", "30s")]).await;
+    // The first Discovery summary reports no walk, however long the rest of
+    // the first round takes.
+    let discovered = worker.until_discovered().await;
     assert_eq!(
-        fake.listing_requests().len(),
-        listings_before,
+        discovered, 0,
         "a restart before the interval has passed starts no walk"
     );
     assert_eq!(
@@ -3222,13 +3345,11 @@ async fn a_restart_before_the_interval_starts_no_walk_and_walks_once_it_passes()
         "the completed walks stay where they were"
     );
 
-    worker.until_step("refresh").await;
-    worker.until_step("fetch").await;
-
-    assert!(
-        fake.listing_requests().len() > listings_before,
-        "once the interval has passed, the listings are walked again"
-    );
+    until_async(
+        || async { fake.listing_requests().len() > listings_before },
+        "once the interval has passed, the listings are walked again",
+    )
+    .await;
 
     let (status, _logs, stderr) = worker.sigterm_and_wait().await;
     assert!(status.success(), "SIGTERM exits 0; stderr: {stderr}");
