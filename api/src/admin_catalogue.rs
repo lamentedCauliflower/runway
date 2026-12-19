@@ -2081,18 +2081,24 @@ pub async fn rendition(
     else {
         return Err(ApiError::not_found());
     };
-    let bytes = state
+    let stream = state
         .storage
-        .rendition_bytes(&digest)
+        .rendition_stream(&digest)
         .await
         .map_err(|error| ApiError::internal(error.into()))?;
-    let mut response = Response::new(Body::from(bytes));
+    let content_length = stream.content_length();
+    let mut response = Response::new(Body::new(stream));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_str(&content_type).map_err(|error| {
             ApiError::internal(anyhow::Error::new(error).context("a stored Content-Type"))
         })?,
     );
+    if let Some(content_length) = content_length {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(content_length));
+    }
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));

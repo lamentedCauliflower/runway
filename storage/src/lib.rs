@@ -10,8 +10,7 @@ use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::operation::create_bucket::CreateBucketError;
 use aws_sdk_s3::operation::get_object::GetObjectError;
 use aws_sdk_s3::operation::put_object::PutObjectError;
-use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::primitives::ByteStreamError;
+use aws_sdk_s3::primitives::{ByteStream, SdkBody};
 use chrono::{DateTime, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
@@ -113,7 +112,7 @@ pub enum Error {
         key: String,
         /// What failed while reading the body.
         #[source]
-        source: ByteStreamError,
+        source: BodyReadError,
     },
     /// A Rendition with no bytes was offered.
     #[error("cannot store an empty {kind:?} Rendition")]
@@ -124,6 +123,28 @@ pub enum Error {
     /// The migrations could not be applied.
     #[error("applying the embedded migrations")]
     Migrate(#[source] sqlx::migrate::MigrateError),
+}
+
+/// A stored object body that could not be read.
+#[derive(Debug)]
+pub struct BodyReadError(Box<dyn std::error::Error + Send + Sync>);
+
+impl BodyReadError {
+    fn new(cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self(cause.into())
+    }
+}
+
+impl fmt::Display for BodyReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for BodyReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
 }
 
 impl Error {
@@ -378,6 +399,52 @@ pub struct Rendition {
     pub byte_size: Bytes,
     /// Its MIME type.
     pub content_type: String,
+}
+
+/// A stored object's bytes as S3 streams them, with the length S3 reported.
+#[derive(Debug)]
+pub struct RenditionStream {
+    key: String,
+    content_length: Option<u64>,
+    body: std::pin::Pin<Box<SdkBody>>,
+}
+
+impl RenditionStream {
+    /// The Content-Length S3 reported, when it did.
+    pub fn content_length(&self) -> Option<u64> {
+        self.content_length
+    }
+}
+
+impl http_body::Body for RenditionStream {
+    type Data = bytes::Bytes;
+    type Error = Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        match http_body::Body::poll_frame(this.body.as_mut(), cx) {
+            std::task::Poll::Ready(Some(Ok(frame))) => std::task::Poll::Ready(Some(Ok(frame))),
+            std::task::Poll::Ready(Some(Err(source))) => {
+                std::task::Poll::Ready(Some(Err(Error::ReadObject {
+                    key: this.key.clone(),
+                    source: BodyReadError::new(source),
+                })))
+            }
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        http_body::Body::is_end_stream(self.body.as_ref().get_ref())
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::Body::size_hint(self.body.as_ref().get_ref())
+    }
 }
 
 /// A Rendition row as the query reads it, before its bytes get their unit.
@@ -2104,8 +2171,39 @@ impl Storage {
             .body
             .collect()
             .await
-            .map_err(|source| Error::ReadObject { key, source })?;
+            .map_err(|source| Error::ReadObject {
+                key,
+                source: BodyReadError::new(source),
+            })?;
         Ok(bytes.into_bytes().to_vec())
+    }
+
+    /// A stored object's body streamed from S3, by the sha256 that names it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::GetObject`] when S3 refuses the object.
+    pub async fn rendition_stream(&self, sha256: &[u8]) -> Result<RenditionStream> {
+        let key = object_key(sha256);
+        let response = self
+            .s3
+            .get_object()
+            .bucket(&self.bucket)
+            .key(&key)
+            .send()
+            .await
+            .map_err(|source| Error::GetObject {
+                key: key.clone(),
+                source: Box::new(source),
+            })?;
+        let content_length = response
+            .content_length()
+            .and_then(|length| u64::try_from(length).ok());
+        Ok(RenditionStream {
+            key,
+            content_length,
+            body: Box::pin(response.body.into_inner()),
+        })
     }
 
     /// The Storage Budget: every stored object's byte size, each once.
@@ -2813,6 +2911,16 @@ mod tests {
         assert!(
             error.source().is_some(),
             "{error:?} keeps its database cause"
+        );
+    }
+
+    #[test]
+    fn a_body_read_error_keeps_its_cause() {
+        let error = BodyReadError::new(std::io::Error::other("connection reset"));
+        assert_eq!(error.to_string(), "connection reset");
+        assert_eq!(
+            error.source().expect("the cause is kept").to_string(),
+            "connection reset"
         );
     }
 

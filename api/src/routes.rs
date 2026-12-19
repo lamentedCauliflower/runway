@@ -1333,18 +1333,24 @@ pub async fn rendition(
         return Ok(response);
     }
 
-    let bytes = state
+    let stream = state
         .storage
-        .rendition_bytes(&digest)
+        .rendition_stream(&digest)
         .await
         .map_err(|error| ApiError::internal(error.into()))?;
-    let mut response = Response::new(Body::from(bytes));
+    let content_length = stream.content_length();
+    let mut response = Response::new(Body::new(stream));
     set_caching(response.headers_mut(), etag)?;
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_str(&content_type)
             .map_err(|err| ApiError::internal(anyhow::Error::new(err)))?,
     );
+    if let Some(content_length) = content_length {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(content_length));
+    }
     Ok(response)
 }
 
