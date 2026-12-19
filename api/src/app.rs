@@ -31,8 +31,8 @@ use crate::workers;
 pub struct CatalogueState {
     pub storage: Storage,
     pub openapi: Arc<OpenApi>,
-    /// `RUNWAY_API_PUBLIC_URL`, the base of Rendition URLs.
-    pub public_url: Arc<str>,
+    /// `RUNWAY_API_PUBLIC_URL` and `/v1/renditions/`, the prefix of Rendition URLs.
+    pub rendition_prefix: Arc<str>,
 }
 
 impl std::fmt::Debug for CatalogueState {
@@ -40,7 +40,7 @@ impl std::fmt::Debug for CatalogueState {
         f.debug_struct("CatalogueState")
             .field("storage", &"[storage]")
             .field("openapi", &"[OpenAPI document]")
-            .field("public_url", &self.public_url)
+            .field("rendition_prefix", &self.rendition_prefix)
             .finish()
     }
 }
@@ -120,7 +120,7 @@ pub fn router(storage: Storage, openapi: OpenApi, cors: CorsLayer, public_url: S
     let state = CatalogueState {
         storage,
         openapi: Arc::new(openapi),
-        public_url: public_url.into(),
+        rendition_prefix: format!("{}/v1/renditions/", public_url.trim_end_matches('/')).into(),
     };
     let protected = Router::new()
         .route("/v1/designers", get(routes::designers))

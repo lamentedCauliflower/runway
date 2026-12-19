@@ -13,6 +13,8 @@ use runway_storage::catalogue::{
 };
 use runway_storage::{CityId, CollectionId, DesignerId, ImageCollectionId, ImageId};
 use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
 use utoipa::ToSchema;
 
 use crate::app::CatalogueState;
@@ -27,7 +29,7 @@ const MAX_PAGE_SIZE: i64 = 100;
 const CACHE_IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
 /// One Designer in a list.
-#[derive(Debug, serde::Serialize, ToSchema)]
+#[derive(Debug, Clone, serde::Serialize, ToSchema)]
 pub struct DesignerItem {
     /// The database id, which a merged Designer's id resolves to.
     #[schema(value_type = i64)]
@@ -101,7 +103,7 @@ pub struct PageQuery {
 pub async fn designers(
     State(state): State<CatalogueState>,
     Query(query): Query<PageQuery>,
-) -> Result<Json<DesignerList>, ApiError> {
+) -> Result<Response, ApiError> {
     let page_size = page_size(query.page_size.as_deref())?;
     let search = query
         .q
@@ -126,10 +128,10 @@ pub async fn designers(
                 page.designers.iter().filter_map(|designer| designer.cover),
             )
             .await?;
-            let items = page
+            let items: Vec<DesignerWithCover> = page
                 .designers
                 .into_iter()
-                .map(|designer| designer_with_cover(designer, &covers, &state.public_url))
+                .map(|designer| designer_with_cover(designer, &covers))
                 .collect();
             (items, next_cursor)
         }
@@ -150,15 +152,16 @@ pub async fn designers(
                 page.designers.iter().filter_map(|designer| designer.cover),
             )
             .await?;
-            let items = page
+            let items: Vec<DesignerWithCover> = page
                 .designers
                 .into_iter()
-                .map(|designer| designer_with_cover(designer, &covers, &state.public_url))
+                .map(|designer| designer_with_cover(designer, &covers))
                 .collect();
             (items, next_cursor)
         }
     };
-    Ok(Json(DesignerList { items, next_cursor }))
+    let capacity = 128 + items.len() * 768;
+    json_response(&DesignerList { items, next_cursor }, capacity)
 }
 
 /// One Designer with its visible Collections, newest Season first. A merged
@@ -179,7 +182,7 @@ pub async fn designers(
 pub async fn designer(
     State(state): State<CatalogueState>,
     Path(id): Path<String>,
-) -> Result<Json<DesignerDetail>, ApiError> {
+) -> Result<Response, ApiError> {
     let Ok(id) = id.parse::<DesignerId>() else {
         return Err(ApiError::not_found());
     };
@@ -200,18 +203,21 @@ pub async fn designer(
             .chain(found.cover),
     )
     .await?;
-    Ok(Json(DesignerDetail {
-        id: found.designer.id,
-        name: found.designer.name,
-        cover: cover_item(found.cover, &covers, &state.public_url),
-        collections: found
-            .collections
-            .into_iter()
-            .map(|collection| {
-                CollectionWithCover::from_collection(collection, &covers, &state.public_url)
-            })
-            .collect(),
-    }))
+    let collections: Vec<CollectionWithCover> = found
+        .collections
+        .into_iter()
+        .map(|collection| CollectionWithCover::from_collection(collection, &covers))
+        .collect();
+    let capacity = 1024 + collections.len() * 1024;
+    json_response(
+        &DesignerDetail {
+            id: found.designer.id,
+            name: found.designer.name,
+            cover: cover_item(found.cover, &covers),
+            collections,
+        },
+        capacity,
+    )
 }
 
 /// List the surviving, visible Collections, newest Season first (year, then
@@ -239,7 +245,7 @@ pub async fn designer(
 pub async fn collections(
     State(state): State<CatalogueState>,
     Query(query): Query<CollectionQuery>,
-) -> Result<Json<CollectionList>, ApiError> {
+) -> Result<Response, ApiError> {
     let page_size = page_size(query.page_size.as_deref())?;
     let filter = query.filter()?;
     let after = match query.cursor.as_deref() {
@@ -259,16 +265,13 @@ pub async fn collections(
             .filter_map(|collection| collection.cover),
     )
     .await?;
-    Ok(Json(CollectionList {
-        items: page
-            .collections
-            .into_iter()
-            .map(|collection| {
-                CollectionWithCover::from_collection(collection, &covers, &state.public_url)
-            })
-            .collect(),
-        next_cursor,
-    }))
+    let items: Vec<CollectionWithCover> = page
+        .collections
+        .into_iter()
+        .map(|collection| CollectionWithCover::from_collection(collection, &covers))
+        .collect();
+    let capacity = 128 + items.len() * 1024;
+    json_response(&CollectionList { items, next_cursor }, capacity)
 }
 
 /// List the Image feed: newest Season first by default, or 0014's fixed order
@@ -300,7 +303,7 @@ pub async fn collections(
 pub async fn images(
     State(state): State<CatalogueState>,
     Query(query): Query<ImageFeedQuery>,
-) -> Result<Json<ImageList>, ApiError> {
+) -> Result<Response, ApiError> {
     let page_size = page_size(query.page_size.as_deref())?;
     let filter = query.filter()?;
     let (items, next_cursor) = match query.order.as_deref().unwrap_or("newest") {
@@ -316,10 +319,10 @@ pub async fn images(
                 .await
                 .map_err(|error| ApiError::internal(error.into()))?;
             let next_cursor = page.next.as_ref().map(cursor::encode_newest_image);
-            let items = page
+            let items: Vec<ImageItem> = page
                 .images
                 .into_iter()
-                .map(|image| image_item(image, &state.public_url))
+                .map(|image| image_item(image, &state.rendition_prefix))
                 .collect();
             (items, next_cursor)
         }
@@ -336,10 +339,10 @@ pub async fn images(
                 .await
                 .map_err(|error| ApiError::internal(error.into()))?;
             let next_cursor = page.next.as_ref().map(cursor::encode_shuffle_image);
-            let items = page
+            let items: Vec<ImageItem> = page
                 .images
                 .into_iter()
-                .map(|image| image_item(image, &state.public_url))
+                .map(|image| image_item(image, &state.rendition_prefix))
                 .collect();
             (items, next_cursor)
         }
@@ -350,7 +353,8 @@ pub async fn images(
             ));
         }
     };
-    Ok(Json(ImageList { items, next_cursor }))
+    let capacity = 128 + items.len() * 768;
+    json_response(&ImageList { items, next_cursor }, capacity)
 }
 
 /// List a visible Image Collection's visible Images that have both Renditions,
@@ -377,7 +381,7 @@ pub async fn image_collection_images(
     State(state): State<CatalogueState>,
     Path(id): Path<String>,
     Query(query): Query<ImageQuery>,
-) -> Result<Json<ImageList>, ApiError> {
+) -> Result<Response, ApiError> {
     let Ok(id) = id.parse::<ImageCollectionId>() else {
         return Err(ApiError::not_found());
     };
@@ -395,14 +399,19 @@ pub async fn image_collection_images(
     else {
         return Err(ApiError::not_found());
     };
-    Ok(Json(ImageList {
-        items: page
-            .images
-            .into_iter()
-            .map(|image| image_item(image, &state.public_url))
-            .collect(),
-        next_cursor: page.next.as_ref().map(cursor::encode_image),
-    }))
+    let capacity = 128 + page.images.len() * 768;
+    let items: Vec<ImageItem> = page
+        .images
+        .into_iter()
+        .map(|image| image_item(image, &state.rendition_prefix))
+        .collect();
+    json_response(
+        &ImageList {
+            items,
+            next_cursor: page.next.as_ref().map(cursor::encode_image),
+        },
+        capacity,
+    )
 }
 
 /// One visible Image with both Renditions. An unknown, Hidden or incomplete
@@ -423,7 +432,7 @@ pub async fn image_collection_images(
 pub async fn image(
     State(state): State<CatalogueState>,
     Path(id): Path<String>,
-) -> Result<Json<ImageItem>, ApiError> {
+) -> Result<Response, ApiError> {
     let Ok(id) = id.parse::<ImageId>() else {
         return Err(ApiError::not_found());
     };
@@ -433,7 +442,7 @@ pub async fn image(
         .await
         .map_err(|error| ApiError::internal(error.into()))?
         .ok_or_else(ApiError::not_found)?;
-    Ok(Json(image_item(found, &state.public_url)))
+    json_response(&image_item(found, &state.rendition_prefix), 1024)
 }
 
 /// Up to 100 visible Images by id, in the order asked, with the requested ids
@@ -454,7 +463,7 @@ pub async fn image(
 pub async fn images_batch(
     State(state): State<CatalogueState>,
     Query(query): Query<BatchQuery>,
-) -> Result<Json<ImageBatch>, ApiError> {
+) -> Result<Response, ApiError> {
     let ids = batch_ids(query.ids.as_deref())?;
     let found = state
         .storage
@@ -467,11 +476,12 @@ pub async fn images_batch(
     let mut missing = Vec::new();
     for id in ids {
         match found.remove(&id) {
-            Some(image) => items.push(image_item(image, &state.public_url)),
+            Some(image) => items.push(image_item(image, &state.rendition_prefix)),
             None => missing.push(id),
         }
     }
-    Ok(Json(ImageBatch { items, missing }))
+    let capacity = 128 + (items.len() + missing.len()) * 768;
+    json_response(&ImageBatch { items, missing }, capacity)
 }
 
 /// Every City, in name order, so a UI can offer the filter.
@@ -544,7 +554,7 @@ pub async fn seasons(State(state): State<CatalogueState>) -> Result<Json<SeasonL
 pub async fn collection(
     State(state): State<CatalogueState>,
     Path(id): Path<String>,
-) -> Result<Json<CollectionDetail>, ApiError> {
+) -> Result<Response, ApiError> {
     let Ok(id) = id.parse::<CollectionId>() else {
         return Err(ApiError::not_found());
     };
@@ -555,11 +565,8 @@ pub async fn collection(
         .map_err(|error| ApiError::internal(error.into()))?
         .ok_or_else(ApiError::not_found)?;
     let covers = cover_images(&state, detail.collection.cover).await?;
-    Ok(Json(CollectionDetail::from_detail(
-        detail,
-        &covers,
-        &state.public_url,
-    )))
+    let capacity = 1024 + detail.image_collections.len() * 32;
+    json_response(&CollectionDetail::from_detail(detail, &covers), capacity)
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -656,42 +663,40 @@ fn invalid_ids(message: impl Into<String>) -> ApiError {
     ApiError::bad_request("invalid_ids", message)
 }
 
-fn image_item(image: CatalogueImage, public_url: &str) -> ImageItem {
+/// Serialise `value` into one sized buffer, with no growth and no copy.
+fn json_response<T: serde::Serialize>(value: &T, capacity: usize) -> Result<Response, ApiError> {
+    let mut bytes = Vec::with_capacity(capacity);
+    serde_json::to_writer(&mut bytes, value)
+        .map_err(|error| ApiError::internal(anyhow::Error::new(error)))?;
+    let mut response = Response::new(Body::from(bytes));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok(response)
+}
+
+fn image_item(image: CatalogueImage, prefix: &Arc<str>) -> ImageItem {
     ImageItem {
         id: image.id,
         position: image.position,
         image_collection: ImageCollectionItem::from(image.image_collection),
         collection: CollectionItem::from(image.collection),
         renditions: ImageRenditions {
-            thumbnail: rendition_item(image.thumbnail, public_url),
-            full: rendition_item(image.full, public_url),
+            thumbnail: ImageRendition::from_catalogue(image.thumbnail, prefix),
+            full: ImageRendition::from_catalogue(image.full, prefix),
         },
-    }
-}
-
-fn rendition_item(rendition: CatalogueRendition, public_url: &str) -> ImageRendition {
-    ImageRendition {
-        url: format!(
-            "{}/v1/renditions/{}",
-            public_url.trim_end_matches('/'),
-            hex(&rendition.sha256)
-        ),
-        width: rendition.width,
-        height: rendition.height,
-        byte_size: rendition.byte_size.get(),
-        content_type: rendition.content_type,
     }
 }
 
 fn designer_with_cover(
     designer: CatalogueDesigner,
-    covers: &HashMap<ImageId, CatalogueImage>,
-    public_url: &str,
+    covers: &HashMap<ImageId, ImageItem>,
 ) -> DesignerWithCover {
     DesignerWithCover {
         id: designer.designer.id,
         name: designer.designer.name,
-        cover: cover_item(designer.cover, covers, public_url),
+        cover: cover_item(designer.cover, covers),
     }
 }
 
@@ -701,7 +706,7 @@ fn designer_with_cover(
 async fn cover_images(
     state: &CatalogueState,
     ids: impl IntoIterator<Item = ImageId>,
-) -> Result<HashMap<ImageId, CatalogueImage>, ApiError> {
+) -> Result<HashMap<ImageId, ImageItem>, ApiError> {
     let ids: Vec<ImageId> = ids.into_iter().collect();
     if ids.is_empty() {
         return Ok(HashMap::new());
@@ -712,20 +717,16 @@ async fn cover_images(
         .await
         .map_err(|error| ApiError::internal(error.into()))?
         .into_iter()
-        .map(|image| (image.id, image))
+        .map(|image| {
+            let id = image.id;
+            (id, image_item(image, &state.rendition_prefix))
+        })
         .collect())
 }
 
-fn cover_item(
-    cover: Option<ImageId>,
-    covers: &HashMap<ImageId, CatalogueImage>,
-    public_url: &str,
-) -> Option<ImageItem> {
+fn cover_item(cover: Option<ImageId>, covers: &HashMap<ImageId, ImageItem>) -> Option<ImageItem> {
     let id = cover?;
-    covers
-        .get(&id)
-        .cloned()
-        .map(|image| image_item(image, public_url))
+    covers.get(&id).cloned()
 }
 
 pub(crate) fn page_size(value: Option<&str>) -> Result<i64, ApiError> {
@@ -935,7 +936,7 @@ impl From<runway_storage::ImageCollectionKind> for ImageCollectionKind {
 }
 
 /// A Collection's Season: the year and its term.
-#[derive(Debug, serde::Serialize, ToSchema)]
+#[derive(Debug, Clone, serde::Serialize, ToSchema)]
 pub struct SeasonItem {
     /// The year, from 1900 to 2100.
     pub year: i16,
@@ -944,7 +945,7 @@ pub struct SeasonItem {
 }
 
 /// A City a Collection was shown in.
-#[derive(Debug, serde::Serialize, ToSchema)]
+#[derive(Debug, Clone, serde::Serialize, ToSchema)]
 pub struct CityItem {
     #[schema(value_type = i32)]
     pub id: CityId,
@@ -953,7 +954,7 @@ pub struct CityItem {
 }
 
 /// A Collection inside an Image item, which carries no Cover.
-#[derive(Debug, serde::Serialize, ToSchema)]
+#[derive(Debug, Clone, serde::Serialize, ToSchema)]
 pub struct CollectionItem {
     /// The database id, which a merged Collection's id resolves to.
     #[schema(value_type = i64)]
@@ -993,7 +994,7 @@ pub struct CollectionList {
 }
 
 /// One of a Collection's Image Collections.
-#[derive(Debug, serde::Serialize, ToSchema)]
+#[derive(Debug, Clone, serde::Serialize, ToSchema)]
 pub struct ImageCollectionItem {
     #[schema(value_type = i64)]
     pub id: ImageCollectionId,
@@ -1035,26 +1036,77 @@ pub struct SeasonList {
     pub next_cursor: Option<String>,
 }
 
+/// A Rendition's URL, written from the precomputed prefix and digest without
+/// building an intermediate String.
+#[derive(Clone)]
+pub struct RenditionUrl {
+    prefix: Arc<str>,
+    sha256: [u8; 32],
+}
+
+impl RenditionUrl {
+    fn new(prefix: &Arc<str>, sha256: [u8; 32]) -> Self {
+        Self {
+            prefix: Arc::clone(prefix),
+            sha256,
+        }
+    }
+}
+
+impl std::fmt::Debug for RenditionUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
+
+impl fmt::Display for RenditionUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.prefix)?;
+        let mut hex = [0_u8; 64];
+        hex_digits(&self.sha256, &mut hex);
+        f.write_str(std::str::from_utf8(&hex).expect("hex digits are ASCII"))
+    }
+}
+
+impl serde::Serialize for RenditionUrl {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
 /// One stored size of an Image.
-#[derive(Debug, serde::Serialize, ToSchema)]
+#[derive(Debug, Clone, serde::Serialize, ToSchema)]
 pub struct ImageRendition {
     /// `RUNWAY_API_PUBLIC_URL` and the sha256 of the stored bytes.
-    pub url: String,
+    #[schema(value_type = String)]
+    pub url: RenditionUrl,
     pub width: i32,
     pub height: i32,
     pub byte_size: i64,
     pub content_type: String,
 }
 
+impl ImageRendition {
+    fn from_catalogue(rendition: CatalogueRendition, prefix: &Arc<str>) -> Self {
+        Self {
+            url: RenditionUrl::new(prefix, rendition.sha256),
+            width: rendition.width,
+            height: rendition.height,
+            byte_size: rendition.byte_size.get(),
+            content_type: rendition.content_type,
+        }
+    }
+}
+
 /// An Image's two Renditions, which a masonry layout needs before it loads.
-#[derive(Debug, serde::Serialize, ToSchema)]
+#[derive(Debug, Clone, serde::Serialize, ToSchema)]
 pub struct ImageRenditions {
     pub thumbnail: ImageRendition,
     pub full: ImageRendition,
 }
 
 /// One Image, with its position, its Image Collection and its Collection.
-#[derive(Debug, serde::Serialize, ToSchema)]
+#[derive(Debug, Clone, serde::Serialize, ToSchema)]
 pub struct ImageItem {
     #[schema(value_type = i64)]
     pub id: ImageId,
@@ -1106,10 +1158,9 @@ impl From<CatalogueCollection> for CollectionItem {
 impl CollectionWithCover {
     fn from_collection(
         collection: CatalogueCollection,
-        covers: &HashMap<ImageId, CatalogueImage>,
-        public_url: &str,
+        covers: &HashMap<ImageId, ImageItem>,
     ) -> Self {
-        let cover = cover_item(collection.cover, covers, public_url);
+        let cover = cover_item(collection.cover, covers);
         let item = CollectionItem::from(collection);
         Self {
             id: item.id,
@@ -1145,10 +1196,9 @@ impl From<CollectionImageCollection> for ImageCollectionItem {
 impl CollectionDetail {
     fn from_detail(
         detail: CatalogueCollectionDetail,
-        covers: &HashMap<ImageId, CatalogueImage>,
-        public_url: &str,
+        covers: &HashMap<ImageId, ImageItem>,
     ) -> Self {
-        let cover = cover_item(detail.collection.cover, covers, public_url);
+        let cover = cover_item(detail.collection.cover, covers);
         let item = CollectionItem::from(detail.collection);
         Self {
             id: item.id,
@@ -1273,10 +1323,12 @@ pub async fn rendition(
         return Ok(rendition_not_found());
     };
 
-    let etag = format!("\"{}\"", hex(&digest));
-    if if_none_match(&headers, &etag) {
+    let mut etag_bytes = [b'"'; 66];
+    hex_digits(&digest, &mut etag_bytes[1..65]);
+    let etag = std::str::from_utf8(&etag_bytes).expect("an ETag is ASCII");
+    if if_none_match(&headers, etag) {
         let mut response = StatusCode::NOT_MODIFIED.into_response();
-        set_caching(response.headers_mut(), &etag)?;
+        set_caching(response.headers_mut(), etag)?;
         return Ok(response);
     }
 
@@ -1286,7 +1338,7 @@ pub async fn rendition(
         .await
         .map_err(|error| ApiError::internal(error.into()))?;
     let mut response = Response::new(Body::from(bytes));
-    set_caching(response.headers_mut(), &etag)?;
+    set_caching(response.headers_mut(), etag)?;
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_str(&content_type)
@@ -1335,16 +1387,15 @@ fn rendition_not_found() -> Response {
 }
 
 /// Exactly 64 hex characters, as 32 bytes.
-fn parse_sha256(text: &str) -> Option<Vec<u8>> {
+fn parse_sha256(text: &str) -> Option<[u8; 32]> {
     if text.len() != 64 {
         return None;
     }
-    text.as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| Some(hex_digit(pair[0])? << 4 | hex_digit(pair[1])?))
-        .collect()
+    let mut digest = [0_u8; 32];
+    for (slot, pair) in digest.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
+        *slot = hex_digit(pair[0])? << 4 | hex_digit(pair[1])?;
+    }
+    Some(digest)
 }
 
 fn hex_digit(digit: u8) -> Option<u8> {
@@ -1356,6 +1407,11 @@ fn hex_digit(digit: u8) -> Option<u8> {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+fn hex_digits(bytes: &[u8; 32], out: &mut [u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    debug_assert_eq!(out.len(), 64);
+    for (index, &byte) in bytes.iter().enumerate() {
+        out[index * 2] = HEX[usize::from(byte >> 4)];
+        out[index * 2 + 1] = HEX[usize::from(byte & 0x0f)];
+    }
 }

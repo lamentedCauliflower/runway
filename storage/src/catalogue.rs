@@ -90,7 +90,7 @@ pub struct CatalogueCollectionDetail {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogueRendition {
     /// The sha256 of its bytes, which also names their object.
-    pub sha256: Vec<u8>,
+    pub sha256: [u8; 32],
     /// Its width in pixels.
     pub width: i32,
     /// Its height in pixels.
@@ -1531,7 +1531,10 @@ fn image_from_row(row: ImageRow) -> CatalogueImage {
             cover: None,
         },
         thumbnail: CatalogueRendition {
-            sha256: row.thumbnail_sha256,
+            sha256: row
+                .thumbnail_sha256
+                .try_into()
+                .expect("a sha256 digest is 32 bytes"),
             width: row.thumbnail_width,
             height: row.thumbnail_height,
             byte_size: Bytes::new(row.thumbnail_byte_size)
@@ -1539,7 +1542,10 @@ fn image_from_row(row: ImageRow) -> CatalogueImage {
             content_type: row.thumbnail_content_type,
         },
         full: CatalogueRendition {
-            sha256: row.full_sha256,
+            sha256: row
+                .full_sha256
+                .try_into()
+                .expect("a sha256 digest is 32 bytes"),
             width: row.full_width,
             height: row.full_height,
             byte_size: Bytes::new(row.full_byte_size)
