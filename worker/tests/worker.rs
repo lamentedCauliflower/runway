@@ -2275,6 +2275,16 @@ async fn first_downloads_bytes(settings: &Settings, count: i64) -> i64 {
     .expect("read the first downloads' bytes")
 }
 
+/// How many listing pages, Fetches and downloads are claimed and running now.
+async fn running_work(settings: &Settings) -> i64 {
+    sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM listing_page_work WHERE state = 'running')\n              + (SELECT count(*) FROM image_collection_fetch_work WHERE state = 'running')\n              + (SELECT count(*) FROM image_download_work WHERE state = 'running')",
+    )
+    .fetch_one(&mut connection(settings).await)
+    .await
+    .expect("read the running work")
+}
+
 /// How many Image downloads are done and how many still wait.
 async fn download_states(settings: &Settings) -> (i64, i64) {
     sqlx::query_as(
@@ -4511,8 +4521,21 @@ async fn a_source_pause_stops_new_work_and_deleting_it_resumes_the_crawl() {
 
     pause_source(&env.settings).await;
     until_heartbeat_state(&env.settings, "paused").await;
-
-    let requests = fake.requests().len();
+    // A pause lets claimed work finish; wait until no claimed unit is still
+    // running and the fake has seen no new request, so a slow claim or request
+    // cannot arrive after the snapshot.
+    let deadline = Instant::now() + WAIT_LIMIT;
+    let requests = loop {
+        let requests = fake.requests().len();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if running_work(&env.settings).await == 0 && fake.requests().len() == requests {
+            break requests;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting until the paused Source finishes claimed work"
+        );
+    };
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(
         fake.requests().len(),
