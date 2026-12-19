@@ -17,7 +17,7 @@ use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use sqlx::postgres::{PgPool, PgPoolOptions};
-use sqlx::{Postgres, Transaction};
+use sqlx::{Connection, Postgres, Transaction};
 use std::fmt;
 use std::num::NonZeroU32;
 use std::time::Duration;
@@ -640,6 +640,75 @@ pub struct DueRecheck {
     pub season: Season,
 }
 
+/// How long a pooled connection may sit idle before the next acquire pings it.
+/// A connection cut while idle for longer is discarded and reopened before the
+/// request uses it; a cut during shorter idle fails the first request on it.
+const IDLE_BEFORE_PING: Duration = Duration::from_secs(1);
+
+tokio::task_local! {
+    /// The connection one request reuses across its statements, so it pays one
+    /// pool round trip instead of one per statement.
+    static REQUEST_CONNECTION: std::cell::RefCell<Option<sqlx::pool::PoolConnection<Postgres>>>;
+}
+
+/// Run `future` with one pooled connection reused by the catalogue reads it
+/// makes. The connection is acquired on the first read and returned to the
+/// pool when `future` ends.
+pub async fn with_request_connection<F: std::future::Future>(future: F) -> F::Output {
+    REQUEST_CONNECTION
+        .scope(std::cell::RefCell::new(None), future)
+        .await
+}
+
+/// Return the request's reused connection to the pool now, so the rest of the
+/// request does not hold it during non-database work. A later read in the same
+/// request acquires a connection again. Outside a request scope this does
+/// nothing.
+pub fn release_request_connection() {
+    let conn = REQUEST_CONNECTION
+        .try_with(|cell| cell.borrow_mut().take())
+        .ok()
+        .flatten();
+    drop(conn);
+}
+
+/// One query's use of the request's connection, returned to the request's
+/// scope on drop, or to the pool when no request scope is active.
+pub(crate) struct RequestConnection {
+    conn: Option<sqlx::pool::PoolConnection<Postgres>>,
+}
+
+impl std::ops::Deref for RequestConnection {
+    type Target = PgConnection;
+
+    fn deref(&self) -> &PgConnection {
+        self.conn.as_ref().expect("the request connection")
+    }
+}
+
+impl std::ops::DerefMut for RequestConnection {
+    fn deref_mut(&mut self) -> &mut PgConnection {
+        self.conn.as_mut().expect("the request connection")
+    }
+}
+
+impl Drop for RequestConnection {
+    fn drop(&mut self) {
+        let Some(conn) = self.conn.take() else {
+            return;
+        };
+        let mut conn = Some(conn);
+        let previous = REQUEST_CONNECTION.try_with(|cell| {
+            cell.borrow_mut()
+                .replace(conn.take().expect("the request connection"))
+        });
+        drop(previous);
+        // Outside a request scope, `conn` still holds the connection, which
+        // drops here and returns it to the pool.
+        drop(conn);
+    }
+}
+
 /// The catalogue's Postgres pool, its S3 client, and the bucket its objects
 /// live in.
 #[derive(Debug, Clone)]
@@ -657,6 +726,15 @@ impl Storage {
     /// Returns [`Error::Database`] when Postgres cannot be reached.
     pub async fn connect(settings: &Settings) -> Result<Self> {
         let pool = PgPoolOptions::new()
+            .test_before_acquire(false)
+            .before_acquire(|conn, meta| {
+                Box::pin(async move {
+                    if meta.idle_for >= IDLE_BEFORE_PING {
+                        conn.ping().await?;
+                    }
+                    Ok(true)
+                })
+            })
             .connect(&settings.database_url)
             .await
             .map_err(Error::database("connecting to Postgres"))?;
@@ -679,6 +757,16 @@ impl Storage {
             s3: S3::from_conf(config),
             bucket: settings.s3_bucket.clone(),
         })
+    }
+
+    /// The request's reused connection when one is in scope, otherwise one
+    /// acquired from the pool for this query.
+    pub(crate) async fn connection(&self) -> Result<RequestConnection, sqlx::Error> {
+        if let Ok(Some(conn)) = REQUEST_CONNECTION.try_with(|cell| cell.borrow_mut().take()) {
+            return Ok(RequestConnection { conn: Some(conn) });
+        }
+        let conn = self.pool.acquire().await?;
+        Ok(RequestConnection { conn: Some(conn) })
     }
 
     /// Apply the embedded migrations.
