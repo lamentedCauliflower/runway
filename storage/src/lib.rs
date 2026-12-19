@@ -112,7 +112,7 @@ pub enum Error {
         key: String,
         /// What failed while reading the body.
         #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
+        source: BodyReadError,
     },
     /// A Rendition with no bytes was offered.
     #[error("cannot store an empty {kind:?} Rendition")]
@@ -123,6 +123,28 @@ pub enum Error {
     /// The migrations could not be applied.
     #[error("applying the embedded migrations")]
     Migrate(#[source] sqlx::migrate::MigrateError),
+}
+
+/// A stored object body that could not be read.
+#[derive(Debug)]
+pub struct BodyReadError(Box<dyn std::error::Error + Send + Sync>);
+
+impl BodyReadError {
+    fn new(cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self(cause.into())
+    }
+}
+
+impl fmt::Display for BodyReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for BodyReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
 }
 
 impl Error {
@@ -408,7 +430,7 @@ impl http_body::Body for RenditionStream {
             std::task::Poll::Ready(Some(Err(source))) => {
                 std::task::Poll::Ready(Some(Err(Error::ReadObject {
                     key: this.key.clone(),
-                    source,
+                    source: BodyReadError::new(source),
                 })))
             }
             std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
@@ -2151,7 +2173,7 @@ impl Storage {
             .await
             .map_err(|source| Error::ReadObject {
                 key,
-                source: Box::new(source),
+                source: BodyReadError::new(source),
             })?;
         Ok(bytes.into_bytes().to_vec())
     }
@@ -2889,6 +2911,16 @@ mod tests {
         assert!(
             error.source().is_some(),
             "{error:?} keeps its database cause"
+        );
+    }
+
+    #[test]
+    fn a_body_read_error_keeps_its_cause() {
+        let error = BodyReadError::new(std::io::Error::other("connection reset"));
+        assert_eq!(error.to_string(), "connection reset");
+        assert_eq!(
+            error.source().expect("the cause is kept").to_string(),
+            "connection reset"
         );
     }
 
