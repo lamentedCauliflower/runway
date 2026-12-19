@@ -91,7 +91,7 @@ async fn an_image_without_a_city_is_byte_for_byte_the_expected_json() {
         "{{\"id\":{image},\"position\":0,\"image_collection\":{{\"id\":{image_collection},\"kind\":\"runway\"}},"
     ) + &format!(
         "\"collection\":{{\"id\":{collection},\"designer\":{{\"id\":{designer},\"name\":\"Chanel\"}},"
-    ) + "\"season\":{\"year\":2026,\"term\":\"spring_summer\"},\"category\":\"ready_to_wear\",\"gender\":\"women\",\"city\":null}},"
+    ) + "\"season\":{\"year\":2026,\"term\":\"spring_summer\"},\"category\":\"ready_to_wear\",\"gender\":\"women\",\"city\":null},"
         + &format!(
             "\"renditions\":{{\"thumbnail\":{{\"url\":\"{base}/v1/renditions/{thumbnail_sha}\",\"width\":320,\"height\":480,\"byte_size\":{thumbnail_size},\"content_type\":\"image/jpeg\"}},"
         )
