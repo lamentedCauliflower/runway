@@ -2951,22 +2951,13 @@ async fn a_refresh_creates_no_duplicate_designer_collection_or_image_collection(
     let fake = FakeFirstView::start();
     let mut worker =
         Worker::start_with_env(&env.settings, &fake, &[("RUNWAY_REFRESH_INTERVAL", "10s")]).await;
+    // Discovery stores the catalogue structure, so the baseline does not wait
+    // for the first Fetch and download round to finish.
     worker.until_discovered().await;
-    // Wait until the first round has finished all its work, however many
-    // Refresh rounds that took under load, before taking the baseline.
-    until_async(
-        || async {
-            let (total, pending) = fetch_work(&env.settings).await;
-            let (_done, pending_downloads) = download_states(&env.settings).await;
-            total > 0 && pending == 0 && pending_downloads == 0
-        },
-        "the first crawl finishes its Fetch and downloads",
-    )
-    .await;
     let listings_before = fake.listing_requests().len();
 
     let storage = connect_storage(&env.settings).await;
-    let before = catalogue_snapshot(&storage, &env.settings).await;
+    let before = catalogue_structure_snapshot(&storage).await;
     let walk_before = latest_listing_walk(&env.settings).await;
 
     until_async(
@@ -2983,7 +2974,7 @@ async fn a_refresh_creates_no_duplicate_designer_collection_or_image_collection(
         "the Refresh walks the listings again"
     );
     assert_eq!(
-        catalogue_snapshot(&storage, &env.settings).await,
+        catalogue_structure_snapshot(&storage).await,
         before,
         "a Refresh of unchanged listings adds no Designer, Collection or Image Collection"
     );
@@ -3771,6 +3762,37 @@ async fn a_second_crawl_creates_no_duplicate_city_and_keeps_the_first() {
         warned(&logs, "Milan"),
         "the later row's City is logged: {logs:?}"
     );
+}
+
+/// Everything Discovery stores, named in Source terms so two crawls can be
+/// compared without their database ids.
+async fn catalogue_structure_snapshot(storage: &Storage) -> Vec<String> {
+    let mut lines = Vec::new();
+    for designer in storage.designers().await.expect("read the Designers") {
+        let name = designer.name.trim().to_string();
+        lines.push(format!("designer {name}"));
+        for collection in storage
+            .designer_collections(designer.id)
+            .await
+            .expect("read a Designer's Collections")
+        {
+            lines.push(format!(
+                "collection {name} {:?} {:?} {:?} {:?}",
+                collection.season, collection.category, collection.gender, collection.city
+            ));
+            for image_collection in storage
+                .collection_image_collections(collection.id)
+                .await
+                .expect("read a Collection's Image Collections")
+            {
+                lines.push(format!(
+                    "image_collection {} {:?} {}",
+                    image_collection.source_ref, image_collection.kind, image_collection.source_url
+                ));
+            }
+        }
+    }
+    lines
 }
 
 /// Everything a crawl stores, named in Source terms so two crawls can be
