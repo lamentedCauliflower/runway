@@ -517,7 +517,12 @@ impl Storage {
         // designer_collection_list_order_idx in a fenced LATERAL, so its rows
         // come off the index in order, next to each other in the table: the
         // planner would otherwise read them through the primary key, in
-        // another order, and sort them.
+        // another order, and sort them. `vd.survivor_id > 0` is true of every
+        // row (an identity column starts at 1) and is there for the planner:
+        // on a table of a few pages it costs a sequential scan one more
+        // comparison for each row, so the probe of visible_designer_pkey wins
+        // at every size, where it lost by 0.03 cost units at 421 rows and read
+        // all three pages and filtered each row, 16 us of a 60 us statement.
         let rows = sqlx::query!(
             r#"
             WITH found AS (
@@ -525,6 +530,7 @@ impl Storage {
                   FROM visible_designer vd
                   JOIN designer d ON d.id = vd.survivor_id
                  WHERE vd.designer_id = $1::bigint
+                   AND vd.survivor_id > 0
             )
             SELECT f.id AS "designer_id!",
                    f.name AS "designer_name!",
