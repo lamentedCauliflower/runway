@@ -503,32 +503,38 @@ impl Storage {
         &self,
         id: DesignerId,
     ) -> Result<Option<DesignerWithCollections>, Error> {
-        // One statement. `found` is the survivor, read from visible_designer
-        // (0031) by the requested id: a row exists exactly when the Designer is
-        // visible, so a Hide, a Merge or an Unmerge answers at once. The
-        // Collections are the rows of designer_collection_list (0033) for the
-        // survivor, read in the order of designer_collection_list_order_idx:
-        // the visible surviving Collections of the survivor's Merge tree, each
-        // with its Season, category, gender, City, its Cover's Image id and the
-        // Cover's item, copied from the tables that hold them and kept current
-        // by triggers. The Designer's Cover is the Cover of its newest
-        // Collection that has one, which is what designer_cover (0029)
-        // answers, so it is read off the list here. The range is read through
-        // designer_collection_list_order_idx in a fenced LATERAL, so its rows
-        // come off the index in order, next to each other in the table: the
-        // planner would otherwise read them through the primary key, in
-        // another order, and sort them. `vd.survivor_id > 0` is true of every
-        // row (an identity column starts at 1) and is there for the planner:
-        // on a table of a few pages it costs a sequential scan one more
-        // comparison for each row, so the probe of visible_designer_pkey wins
-        // at every size, where it lost by 0.03 cost units at 421 rows and read
-        // all three pages and filtered each row, 16 us of a 60 us statement.
+        // One statement. `found` is the survivor and its name, read from
+        // visible_designer (0031, 0034) by the requested id: a row exists
+        // exactly when the Designer is visible, so a Hide, a Merge, an Unmerge
+        // or a rename answers at once. The Collections are the rows of
+        // designer_collection_list (0033) for the survivor: the visible
+        // surviving Collections of the survivor's Merge tree, each with its
+        // Season, category, gender, City, its Cover's Image id and the Cover's
+        // item, copied from the tables that hold them and kept current by
+        // triggers. The Designer's Cover is the Cover of its newest Collection
+        // that has one, which is what designer_cover (0029) answers, so it is
+        // read off the list here.
+        //
+        // The range is read in a fenced LATERAL, through
+        // designer_collection_list_order_idx, so its rows come off the index
+        // in order, next to each other in the table: the planner would
+        // otherwise read them through the primary key and sort them. There is
+        // no ORDER BY outside it: `found` has at most one row, a LATERAL join
+        // is a nested loop (the fence keeps the subquery whole), and a nested
+        // loop returns the inner rows of its one outer row in the order it read
+        // them. An outer ORDER BY would add a Sort node over rows that are
+        // already in order, 2 us on 24 rows.
+        //
+        // `vd.survivor_id > 0` is true of every row (an identity column starts
+        // at 1) and is there for the planner: on a table of a few pages it
+        // costs a sequential scan one more comparison for each row, so the
+        // probe of visible_designer_pkey wins at every size, where it lost by
+        // 0.03 cost units at 421 rows and filtered each row, 16 us of 60 us.
         let rows = sqlx::query!(
             r#"
             WITH found AS (
-                SELECT d.id, d.name::text AS name
+                SELECT vd.survivor_id AS id, vd.survivor_name::text AS name
                   FROM visible_designer vd
-                  JOIN designer d ON d.id = vd.survivor_id
                  WHERE vd.designer_id = $1::bigint
                    AND vd.survivor_id > 0
             )
@@ -566,7 +572,6 @@ impl Storage {
                    ORDER BY l.season_year DESC, l.season_term DESC, l.collection_id DESC
                    OFFSET 0
               ) l ON true
-             ORDER BY l.season_year DESC, l.season_term DESC, l.collection_id DESC
             "#,
             id.get()
         )

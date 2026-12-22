@@ -223,6 +223,39 @@ async fn a_merged_designers_id_answers_with_its_survivor() {
     assert_eq!(ids, [survivor_collection, merged_collection]);
 }
 
+#[tokio::test]
+async fn a_rename_of_the_survivor_shows_on_the_next_request_through_every_merged_id() {
+    let env = fresh_env().await;
+    seed_client(&env, "browser", KEY).await;
+    let survivor = seed_designer(&env, "Chanel").await;
+    let merged = seed_merged_designer(&env, "Chanel Paris", survivor).await;
+    let deeper = seed_merged_designer(&env, "Chanel Rive Gauche", merged).await;
+    let api = Api::start(&env, &[]).await;
+    let client = client();
+    let name = |id: i64| {
+        let (client, api) = (&client, &api);
+        async move { designer_detail(client, api, &id.to_string()).await["name"].clone() }
+    };
+    assert_eq!(name(deeper).await, "Chanel");
+
+    sqlx::query("UPDATE designer SET name = 'House of Chanel' WHERE id = $1")
+        .bind(survivor)
+        .execute(&env.pool)
+        .await
+        .expect("rename the survivor");
+    for id in [survivor, merged, deeper] {
+        assert_eq!(name(id).await, "House of Chanel", "id {id}");
+    }
+
+    // A merged Designer's own name is never shown.
+    sqlx::query("UPDATE designer SET name = 'Elsewhere' WHERE id = $1")
+        .bind(merged)
+        .execute(&env.pool)
+        .await
+        .expect("rename the merged Designer");
+    assert_eq!(name(deeper).await, "House of Chanel");
+}
+
 /// The ids of the Collections in a Designer's detail, in order.
 fn collection_ids(body: &Value) -> Vec<i64> {
     body["collections"]
