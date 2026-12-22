@@ -505,150 +505,62 @@ impl Storage {
     ) -> Result<Option<DesignerWithCollections>, Error> {
         // One statement. `found` is the survivor, read from visible_designer
         // (0031) by the requested id: a row exists exactly when the Designer is
-        // visible. The Collections are the survivors of the Collections of the
-        // survivor's merged tree, walked through collection_designer_id_idx and
-        // collection_pkey with the columns carried along. A survivor is visible
-        // when it has a Cover row, because 0028 stores a Cover only for a
-        // visible Collection, and otherwise when visible_collection (0031) has
-        // its row, so the second probe is paid only by a Collection without a
-        // Cover. Every probe is a LATERAL with
-        // OFFSET 0, the fence 0029 uses: a recursive CTE's row count is a guess,
-        // and without the fence the planner hashes whole tables instead. The
-        // Designer's Cover is the Cover of its newest Collection that has one,
-        // which is what designer_cover (0029) answers, so it is read off the
-        // list here instead of walking the Collections again. Each Cover's item
-        // is read from 0032's stored rows in the same statement, one probe of
-        // feed_image and one of feed_image_collection: an Image has both rows
-        // exactly when it is visible and has both Renditions, as a Cover is.
-        // That row also carries the survivor Collection's City (0032), so the
-        // City is read from collection_city and city only for a Collection
-        // whose Cover item is missing.
+        // visible, so a Hide, a Merge or an Unmerge answers at once. The
+        // Collections are the rows of designer_collection_list (0033) for the
+        // survivor, read in the order of designer_collection_list_order_idx:
+        // the visible surviving Collections of the survivor's Merge tree, each
+        // with its Season, category, gender, City, its Cover's Image id and the
+        // Cover's item, copied from the tables that hold them and kept current
+        // by triggers. The Designer's Cover is the Cover of its newest
+        // Collection that has one, which is what designer_cover (0029)
+        // answers, so it is read off the list here. The range is read through
+        // designer_collection_list_order_idx in a fenced LATERAL, so its rows
+        // come off the index in order, next to each other in the table: the
+        // planner would otherwise read them through the primary key, in
+        // another order, and sort them.
         let rows = sqlx::query!(
             r#"
-            WITH RECURSIVE
-                found AS (
-                    SELECT d.id, d.name::text AS name
-                      FROM visible_designer vd
-                      JOIN designer d ON d.id = vd.survivor_id
-                     WHERE vd.designer_id = $1::bigint
-                ),
-                designers (id) AS (
-                    SELECT id FROM found
-                    UNION
-                    SELECT d.id
-                      FROM designers s
-                     CROSS JOIN LATERAL (
-                         SELECT d.id
-                           FROM designer d
-                          WHERE d.merged_into_id = s.id
-                          OFFSET 0
-                     ) d
-                ),
-                collections (id, merged_into_id, season_year, season_term, category,
-                             gender) AS (
-                    SELECT c.id, c.merged_into_id, c.season_year, c.season_term,
-                           c.category, c.gender
-                      FROM designers x
-                     CROSS JOIN LATERAL (
-                         SELECT c.id, c.merged_into_id, c.season_year, c.season_term,
-                                c.category, c.gender
-                           FROM collection c
-                          WHERE c.designer_id = x.id
-                          OFFSET 0
-                     ) c
-                    UNION
-                    SELECT c.id, c.merged_into_id, c.season_year, c.season_term,
-                           c.category, c.gender
-                      FROM collections ch
-                     CROSS JOIN LATERAL (
-                         SELECT c.id, c.merged_into_id, c.season_year, c.season_term,
-                                c.category, c.gender
-                           FROM collection c
-                          WHERE c.id = ch.merged_into_id
-                          OFFSET 0
-                     ) c
-                ),
-                listed AS (
-                    SELECT ch.id, ch.season_year, ch.season_term, ch.category, ch.gender,
-                           cv.image_id AS cover_id
-                      FROM collections ch
-                      LEFT JOIN LATERAL (
-                         SELECT cc.image_id
-                           FROM collection_cover cc
-                          WHERE cc.collection_id = ch.id
-                          OFFSET 0
-                     ) cv ON true
-                      LEFT JOIN LATERAL (
-                         SELECT true AS visible
-                           FROM visible_collection vc
-                          WHERE vc.collection_id = ch.id
-                            AND cv.image_id IS NULL
-                          OFFSET 0
-                     ) vc ON true
-                     WHERE ch.merged_into_id IS NULL
-                       AND (cv.image_id IS NOT NULL OR vc.visible)
-                )
+            WITH found AS (
+                SELECT d.id, d.name::text AS name
+                  FROM visible_designer vd
+                  JOIN designer d ON d.id = vd.survivor_id
+                 WHERE vd.designer_id = $1::bigint
+            )
             SELECT f.id AS "designer_id!",
                    f.name AS "designer_name!",
-                   l.id AS "id?",
+                   l.collection_id AS "id?",
                    l.season_year::smallint AS "season_year?",
                    l.season_term AS "season_term?: SeasonTerm",
                    l.category AS "category?: Category",
                    l.gender AS "gender?: Gender",
-                   COALESCE(img.city_id, ct.id) AS "city_id?",
-                   COALESCE(img.city_name, ct.name)::text AS "city_name",
-                   COALESCE(img.city_country, ct.country)::text AS "city_country",
+                   l.city_id AS "city_id?",
+                   l.city_name::text AS "city_name",
+                   l.city_country::text AS "city_country",
                    l.cover_id AS "cover_id?",
-                   img.position::integer AS "img_position?",
-                   img.image_collection_id AS "img_image_collection_id?",
-                   img.kind AS "img_kind?: ImageCollectionKind",
-                   img.collection_id AS "img_collection_id?",
-                   img.designer_id AS "img_designer_id?",
-                   img.designer_name::text AS "img_designer_name",
-                   img.season_year::smallint AS "img_season_year?",
-                   img.season_term AS "img_season_term?: SeasonTerm",
-                   img.category AS "img_category?: Category",
-                   img.gender AS "img_gender?: Gender",
-                   img.city_id AS "img_city_id?",
-                   img.city_name::text AS "img_city_name",
-                   img.city_country::text AS "img_city_country",
-                   img.thumbnail_sha256::bytea AS "img_thumbnail_sha256",
-                   img.thumbnail_width::integer AS "img_thumbnail_width?",
-                   img.thumbnail_height::integer AS "img_thumbnail_height?",
-                   img.thumbnail_byte_size::bigint AS "img_thumbnail_byte_size?",
-                   img.thumbnail_content_type::text AS "img_thumbnail_content_type",
-                   img.full_sha256::bytea AS "img_full_sha256",
-                   img.full_width::integer AS "img_full_width?",
-                   img.full_height::integer AS "img_full_height?",
-                   img.full_byte_size::bigint AS "img_full_byte_size?",
-                   img.full_content_type::text AS "img_full_content_type"
+                   l.position::integer AS "img_position?",
+                   l.image_collection_id AS "img_image_collection_id?",
+                   l.kind AS "img_kind?: ImageCollectionKind",
+                   l.item_designer_id AS "img_designer_id?",
+                   l.item_designer_name::text AS "img_designer_name",
+                   l.thumbnail_sha256::bytea AS "img_thumbnail_sha256",
+                   l.thumbnail_width::integer AS "img_thumbnail_width?",
+                   l.thumbnail_height::integer AS "img_thumbnail_height?",
+                   l.thumbnail_byte_size::bigint AS "img_thumbnail_byte_size?",
+                   l.thumbnail_content_type::text AS "img_thumbnail_content_type",
+                   l.full_sha256::bytea AS "img_full_sha256",
+                   l.full_width::integer AS "img_full_width?",
+                   l.full_height::integer AS "img_full_height?",
+                   l.full_byte_size::bigint AS "img_full_byte_size?",
+                   l.full_content_type::text AS "img_full_content_type"
               FROM found f
-              LEFT JOIN listed l ON true
               LEFT JOIN LATERAL (
-                  SELECT fi.position, fi.thumbnail_sha256, fi.thumbnail_width,
-                         fi.thumbnail_height, fi.thumbnail_byte_size,
-                         fi.thumbnail_content_type, fi.full_sha256, fi.full_width,
-                         fi.full_height, fi.full_byte_size, fi.full_content_type,
-                         fic.image_collection_id, fic.kind, fic.collection_id,
-                         fic.designer_id, fic.designer_name, fic.season_year,
-                         fic.season_term, fic.category, fic.gender, fic.city_id,
-                         fic.city_name, fic.city_country
-                    FROM feed_image fi
-                    JOIN feed_image_collection fic
-                      ON fic.image_collection_id = fi.image_collection_id
-                   WHERE fi.image_id = l.cover_id
+                  SELECT *
+                    FROM designer_collection_list l
+                   WHERE l.designer_id = f.id
+                   ORDER BY l.season_year DESC, l.season_term DESC, l.collection_id DESC
                    OFFSET 0
-              ) img ON true
-              LEFT JOIN LATERAL (
-                  SELECT ct.id, ct.name, ct.country
-                    FROM collection_city cc
-                    JOIN city ct ON ct.id = cc.city_id
-                   WHERE cc.collection_id = l.id
-                     AND l.id IS NOT NULL
-                     AND img.image_collection_id IS NULL
-                   OFFSET 0
-              ) ct ON true
-             ORDER BY l.season_year DESC, l.season_term DESC, l.id DESC
+              ) l ON true
+             ORDER BY l.season_year DESC, l.season_term DESC, l.collection_id DESC
             "#,
             id.get()
         )
@@ -681,27 +593,27 @@ impl Storage {
                 season: Season { year, term },
                 category,
                 gender,
-                city: city(row.city_id, row.city_name, row.city_country),
+                city: city(row.city_id, row.city_name.clone(), row.city_country.clone()),
                 cover: row.cover_id.map(ImageId::new),
             });
             // The Cover's item. A Cover whose stored rows are missing has no
             // item, as a Cover that the Image read left out never had.
-            if let Some(image) = row.cover_id.and_then(|id| {
+            if let Some(image) = row.cover_id.and_then(|cover| {
                 Some(ImageRow {
-                    id,
+                    id: cover,
                     position: row.img_position?,
                     image_collection_id: row.img_image_collection_id?,
                     image_collection_kind: row.img_kind?,
-                    collection_id: row.img_collection_id?,
+                    collection_id: id,
                     designer_id: row.img_designer_id?,
                     designer_name: row.img_designer_name?,
-                    season_year: row.img_season_year?,
-                    season_term: row.img_season_term?,
-                    category: row.img_category?,
-                    gender: row.img_gender?,
-                    city_id: row.img_city_id,
-                    city_name: row.img_city_name,
-                    city_country: row.img_city_country,
+                    season_year: year,
+                    season_term: term,
+                    category,
+                    gender,
+                    city_id: row.city_id,
+                    city_name: row.city_name.clone(),
+                    city_country: row.city_country.clone(),
                     thumbnail_sha256: row.img_thumbnail_sha256?,
                     thumbnail_width: row.img_thumbnail_width?,
                     thumbnail_height: row.img_thumbnail_height?,

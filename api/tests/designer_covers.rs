@@ -281,6 +281,51 @@ async fn a_collection_with_a_cover_keeps_its_city_and_hiding_it_removes_it_at_on
 }
 
 #[tokio::test]
+async fn a_cover_item_follows_its_images_at_once() {
+    let env = fresh_env().await;
+    seed_client(&env, "browser", KEY).await;
+    let chanel = seed_designer(&env, "Chanel").await;
+    let collection = seed_collection(
+        &env,
+        chanel,
+        2026,
+        "spring_summer",
+        "ready_to_wear",
+        "women",
+        None,
+    )
+    .await;
+    let image_collection = seed_image_collection(&env, collection, "runway", "chanel-items").await;
+    let first = seed_image_at(&env, image_collection, "chanel-items-0", 0, true).await;
+    let second = seed_image_at(&env, image_collection, "chanel-items-1", 1, true).await;
+    store(&env, first, "chanel-items-0").await;
+    let api = Api::start(&env, &[]).await;
+
+    // The second Image has no Renditions yet, so the first is the Cover; the
+    // item is the one /v1/images/{id} returns.
+    let detail = designer_detail(&api, chanel).await;
+    assert_eq!(detail["collections"][0]["cover"]["id"], first);
+    assert_eq!(detail["collections"][0]["cover"], image(&api, first).await);
+
+    // A Rendition stored again shows in the Cover's item at the next request.
+    store(&env, first, "chanel-items-0 again").await;
+    let detail = designer_detail(&api, chanel).await;
+    assert_eq!(detail["collections"][0]["cover"], image(&api, first).await);
+
+    // Hiding the Cover Image passes the Cover to the next Image that has both
+    // Renditions, and Hiding that one leaves the Collection with no Cover.
+    store(&env, second, "chanel-items-1").await;
+    hide_image(&env, first).await;
+    let detail = designer_detail(&api, chanel).await;
+    assert_eq!(detail["collections"][0]["cover"]["id"], second);
+    assert_eq!(detail["collections"][0]["cover"], image(&api, second).await);
+    hide_image(&env, second).await;
+    let detail = designer_detail(&api, chanel).await;
+    assert_eq!(detail["collections"][0]["cover"], Value::Null);
+    assert_eq!(detail["cover"], Value::Null);
+}
+
+#[tokio::test]
 async fn a_survivors_cover_counts_the_collections_of_merged_designers() {
     let env = fresh_env().await;
     seed_client(&env, "browser", KEY).await;
