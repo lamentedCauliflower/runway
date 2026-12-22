@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use harness::{
     Api, error_code, fresh_env, hide_collection, hide_designer, hide_image, hide_image_collection,
     seed_city, seed_client, seed_collection, seed_designer, seed_image_at, seed_image_collection,
+    seed_merged_collection, seed_merged_designer,
 };
 use reqwest::StatusCode;
 use runway_storage::RenditionKind;
@@ -594,6 +595,224 @@ async fn hidden_and_incomplete_images_never_appear_in_either_order() {
             assert!(!seen.contains(&absent), "Image {absent} is absent: {order}");
         }
     }
+}
+
+#[tokio::test]
+async fn merged_collections_and_designers_resolve_to_their_survivors_in_both_orders() {
+    let env = fresh_env().await;
+    seed_client(&env, "browser", KEY).await;
+    let chanel = seed_designer(&env, "Chanel").await;
+    let coco = seed_merged_designer(&env, "Coco", chanel).await;
+    let paris = seed_city(&env, "France", "Paris").await;
+    let survivor = seed_collection(
+        &env,
+        chanel,
+        2027,
+        "fall_winter",
+        "ready_to_wear",
+        "women",
+        Some(paris),
+    )
+    .await;
+    let older = seed_collection(
+        &env,
+        chanel,
+        2026,
+        "spring_summer",
+        "ready_to_wear",
+        "women",
+        None,
+    )
+    .await;
+    // A Collection of the merged Designer, merged into the survivor: its
+    // Images are the survivor's, after the survivor's own Image Collection.
+    let merged = seed_merged_collection(&env, coco, survivor).await;
+    let survivor_runway = seed_image_collection(&env, survivor, "runway", "survivor-runway").await;
+    let merged_details = seed_image_collection(&env, merged, "details", "merged-details").await;
+    let older_runway = seed_image_collection(&env, older, "runway", "older-runway").await;
+    let survivor_first =
+        seed_stored_image(&env, survivor_runway, "survivor-0", 0, true, true).await;
+    let survivor_second =
+        seed_stored_image(&env, survivor_runway, "survivor-1", 1, true, true).await;
+    let merged_first = seed_stored_image(&env, merged_details, "merged-0", 0, true, true).await;
+    let merged_second = seed_stored_image(&env, merged_details, "merged-1", 1, true, true).await;
+    let older_first = seed_stored_image(&env, older_runway, "older-0", 0, true, true).await;
+    let expected = vec![
+        survivor_first,
+        survivor_second,
+        merged_first,
+        merged_second,
+        older_first,
+    ];
+
+    let api = Api::start(&env, &[]).await;
+    for query in [
+        "",
+        &format!("designer={chanel}"),
+        &format!("designer={coco}"),
+    ] {
+        assert_eq!(
+            paged_ids(&api, query, 2).await,
+            expected,
+            "the merged Collection's Images follow the survivor's own: {query:?}"
+        );
+        let shuffle = if query.is_empty() {
+            "order=shuffle&seed=5".to_string()
+        } else {
+            format!("order=shuffle&seed=5&{query}")
+        };
+        let mut shuffled = paged_ids(&api, &shuffle, 2).await;
+        shuffled.sort_unstable();
+        let mut all = expected.clone();
+        all.sort_unstable();
+        assert_eq!(shuffled, all, "the shuffle visits each once: {query:?}");
+    }
+
+    let city = format!("city={paris}");
+    let in_paris = paged_ids(&api, &city, 2).await;
+    assert_eq!(in_paris, expected[..4], "the survivor's City counts");
+
+    for query in ["", "order=shuffle&seed=5"] {
+        let page = feed_page(&api, query, 25, None).await;
+        let item = page["items"]
+            .as_array()
+            .expect("a list of items")
+            .iter()
+            .find(|item| item["id"] == merged_first)
+            .expect("the merged Collection's Image is listed");
+        assert_eq!(
+            item["image_collection"],
+            json!({"id": merged_details, "kind": "details"}),
+            "{query:?}"
+        );
+        assert_eq!(
+            item["collection"],
+            json!({
+                "id": survivor,
+                "designer": {"id": chanel, "name": "Chanel"},
+                "season": {"year": 2027, "term": "fall_winter"},
+                "category": "ready_to_wear",
+                "gender": "women",
+                "city": {"id": paris, "name": "Paris", "country": "France"},
+            }),
+            "the item shows the survivor Collection and Designer: {query:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_feed_follows_every_change_to_what_it_shows() {
+    let env = fresh_env().await;
+    seed_client(&env, "browser", KEY).await;
+    let designer = seed_designer(&env, "Chanel").await;
+    let paris = seed_city(&env, "France", "Paris").await;
+    let collection = seed_collection(
+        &env,
+        designer,
+        2027,
+        "fall_winter",
+        "ready_to_wear",
+        "women",
+        Some(paris),
+    )
+    .await;
+    let runway = seed_image_collection(&env, collection, "runway", "runway").await;
+    let first = seed_stored_image(&env, runway, "first", 0, true, true).await;
+    let second = seed_stored_image(&env, runway, "second", 1, true, true).await;
+    // Short of its thumbnail, so it is not in the feed yet.
+    let third = seed_stored_image(&env, runway, "third", 2, true, false).await;
+
+    let api = Api::start(&env, &[]).await;
+    let names = |page: &Value| -> Vec<(String, String)> {
+        page["items"]
+            .as_array()
+            .expect("a list of items")
+            .iter()
+            .map(|item| {
+                (
+                    item["collection"]["designer"]["name"]
+                        .as_str()
+                        .expect("a Designer name")
+                        .to_string(),
+                    item["collection"]["city"]["name"]
+                        .as_str()
+                        .expect("a City name")
+                        .to_string(),
+                )
+            })
+            .collect()
+    };
+    for query in ["", "order=shuffle&seed=3"] {
+        let mut seen = paged_ids(&api, query, 2).await;
+        seen.sort_unstable();
+        assert_eq!(
+            seen,
+            vec![first, second],
+            "the incomplete Image is absent: {query:?}"
+        );
+    }
+
+    // A rename of the Designer and of the City shows at once.
+    sqlx::query("UPDATE designer SET name = 'Coco Chanel' WHERE id = $1")
+        .bind(designer)
+        .execute(&env.pool)
+        .await
+        .expect("rename the Designer");
+    sqlx::query("UPDATE city SET name = 'Paris 8e' WHERE id = $1")
+        .bind(paris)
+        .execute(&env.pool)
+        .await
+        .expect("rename the City");
+    for query in ["", "order=shuffle&seed=3"] {
+        let page = feed_page(&api, query, 25, None).await;
+        assert_eq!(
+            names(&page),
+            vec![("Coco Chanel".to_string(), "Paris 8e".to_string()); 2],
+            "{query:?}"
+        );
+    }
+
+    // The thumbnail arrives: the Image joins the feed in position order.
+    env.storage
+        .store_rendition(
+            runway_storage::ImageId::new(third),
+            RenditionKind::Thumbnail,
+            &bytes("third thumbnail"),
+            THUMBNAIL.0,
+            THUMBNAIL.1,
+            CONTENT_TYPE,
+        )
+        .await
+        .expect("store the missing thumbnail");
+    assert_eq!(paged_ids(&api, "", 2).await, vec![first, second, third]);
+
+    // A new position moves it; the cursor of a page still resumes after it.
+    sqlx::query("UPDATE image SET position = 5 WHERE id = $1")
+        .bind(second)
+        .execute(&env.pool)
+        .await
+        .expect("move the Image");
+    assert_eq!(paged_ids(&api, "", 2).await, vec![first, third, second]);
+
+    // Hiding the Image Collection withdraws its Images; unhiding offers them back.
+    hide_image_collection(&env, runway).await;
+    assert!(paged_ids(&api, "", 2).await.is_empty());
+    sqlx::query("DELETE FROM image_collection_hidden WHERE image_collection_id = $1")
+        .bind(runway)
+        .execute(&env.pool)
+        .await
+        .expect("unhide the Image Collection");
+    assert_eq!(paged_ids(&api, "", 2).await, vec![first, third, second]);
+
+    // The City filter follows the City being cleared.
+    let in_paris = format!("city={paris}");
+    assert_eq!(paged_ids(&api, &in_paris, 2).await.len(), 3);
+    sqlx::query("DELETE FROM collection_city WHERE collection_id = $1")
+        .bind(collection)
+        .execute(&env.pool)
+        .await
+        .expect("clear the City");
+    assert!(paged_ids(&api, &in_paris, 2).await.is_empty());
 }
 
 #[tokio::test]

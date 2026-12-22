@@ -1,0 +1,288 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT\n                   fi.image_id AS \"id!\",\n                   fi.position::integer AS \"position!\",\n                   fic.image_collection_id AS \"image_collection_id!\",\n                   fic.kind AS \"image_collection_kind!: ImageCollectionKind\",\n                   fic.collection_id AS \"collection_id!\",\n                   fic.designer_id AS \"designer_id!\",\n                   fic.designer_name::text AS \"designer_name!\",\n                   fic.season_year::smallint AS \"season_year!\",\n                   fic.season_term AS \"season_term!: SeasonTerm\",\n                   fic.category AS \"category!: Category\",\n                   fic.gender AS \"gender!: Gender\",\n                   fic.city_id AS \"city_id?\",\n                   fic.city_name::text AS \"city_name\",\n                   fic.city_country::text AS \"city_country\",\n                   fi.thumbnail_sha256::bytea AS \"thumbnail_sha256!\",\n                   fi.thumbnail_width::integer AS \"thumbnail_width!\",\n                   fi.thumbnail_height::integer AS \"thumbnail_height!\",\n                   fi.thumbnail_byte_size::bigint AS \"thumbnail_byte_size!\",\n                   fi.thumbnail_content_type::text AS \"thumbnail_content_type!\",\n                   fi.full_sha256::bytea AS \"full_sha256!\",\n                   fi.full_width::integer AS \"full_width!\",\n                   fi.full_height::integer AS \"full_height!\",\n                   fi.full_byte_size::bigint AS \"full_byte_size!\",\n                   fi.full_content_type::text AS \"full_content_type!\"\n              FROM feed_image fi\n              JOIN feed_image_collection fic\n                ON fic.image_collection_id = fi.image_collection_id\n             WHERE (image_shuffle_key(fi.image_id), fi.image_id)\n                   > ((SELECT $8::bigint), (SELECT $9::bigint))\n               AND (image_shuffle_key(fi.image_id), fi.image_id)\n                   < (COALESCE((SELECT $10::bigint), 9223372036854775807),\n                      COALESCE((SELECT $11::bigint), 9223372036854775807))\n               AND CASE WHEN ((SELECT $1::bigint) IS NULL\n                              OR fic.designer_id = (\n                                  SELECT s.survivor_id FROM visible_designer s\n                                   WHERE s.designer_id = (SELECT $1::bigint)))\n                         AND ((SELECT $2::smallint) IS NULL\n                              OR fic.season_year = (SELECT $2::smallint))\n                         AND ((SELECT $3::text) IS NULL\n                              OR fic.season_term = (SELECT $3::text)::season_term)\n                         AND ((SELECT $4::text) IS NULL\n                              OR fic.category = (SELECT $4::text)::category)\n                         AND ((SELECT $5::text) IS NULL\n                              OR fic.gender = (SELECT $5::text)::gender)\n                         AND ((SELECT $6::integer) IS NULL\n                              OR fic.city_id = (SELECT $6::integer))\n                         AND ((SELECT $7::text) IS NULL\n                              OR fic.kind = (SELECT $7::text)::image_collection_kind)\n                        THEN true ELSE false END\n             ORDER BY image_shuffle_key(fi.image_id), fi.image_id\n             LIMIT (SELECT $12::bigint)\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "feed_image",
+            "name": "image_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "position!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "image_collection_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "feed_image_collection",
+            "name": "image_collection_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "image_collection_kind!: ImageCollectionKind",
+        "type_info": {
+          "Custom": {
+            "name": "image_collection_kind",
+            "kind": {
+              "Enum": [
+                "runway",
+                "details",
+                "atmosphere",
+                "backstage",
+                "lookbook"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "feed_image_collection",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "collection_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "feed_image_collection",
+            "name": "collection_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "designer_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "feed_image_collection",
+            "name": "designer_id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "designer_name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "season_year!",
+        "type_info": "Int2",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "season_term!: SeasonTerm",
+        "type_info": {
+          "Custom": {
+            "name": "season_term",
+            "kind": {
+              "Enum": [
+                "year_only",
+                "cruise",
+                "spring_summer",
+                "prefall",
+                "fall_winter"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "feed_image_collection",
+            "name": "season_term"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "category!: Category",
+        "type_info": {
+          "Custom": {
+            "name": "category",
+            "kind": {
+              "Enum": [
+                "ready_to_wear",
+                "haute_couture",
+                "swim",
+                "bridal"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "feed_image_collection",
+            "name": "category"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "gender!: Gender",
+        "type_info": {
+          "Custom": {
+            "name": "gender",
+            "kind": {
+              "Enum": [
+                "women",
+                "men"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "feed_image_collection",
+            "name": "gender"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "city_id?",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "feed_image_collection",
+            "name": "city_id"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "city_name",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "city_country",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "thumbnail_sha256!",
+        "type_info": "Bytea",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "thumbnail_width!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "thumbnail_height!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 17,
+        "name": "thumbnail_byte_size!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 18,
+        "name": "thumbnail_content_type!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 19,
+        "name": "full_sha256!",
+        "type_info": "Bytea",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 20,
+        "name": "full_width!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 21,
+        "name": "full_height!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 22,
+        "name": "full_byte_size!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 23,
+        "name": "full_content_type!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int2",
+        "Text",
+        "Text",
+        "Text",
+        "Int4",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      false,
+      false,
+      false,
+      false,
+      null,
+      null,
+      false,
+      false,
+      false,
+      true,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "402039a50908599e23a79122f6826b23aa47917a1ca3c63bc7ec259fb757358d"
+}

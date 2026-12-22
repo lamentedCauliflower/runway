@@ -1,0 +1,245 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH RECURSIVE walk (\n                first, season_year, season_term, collection_id, image_collection_id,\n                taken, kind, designer_id, designer_name, category, gender,\n                city_id, city_name, city_country, items\n            ) AS (\n                -- Where the walk starts: just before the cursor's Image\n                -- Collection, or at the top of the Season filter, or above\n                -- every Season. `-image_collection_id` is the last key of the\n                -- order, so \"after\" is one row comparison.\n                SELECT true,\n                       COALESCE((SELECT $8::smallint), (SELECT $2::smallint),\n                                32767::smallint),\n                       COALESCE((SELECT $9::text)::season_term,\n                                CASE WHEN (SELECT $2::smallint) IS NOT NULL\n                                     THEN (SELECT $3::text)::season_term END,\n                                enum_last(NULL::season_term)),\n                       COALESCE((SELECT $10::bigint), 9223372036854775807),\n                       COALESCE((SELECT $11::bigint) - 1, 0::bigint),\n                       0::bigint,\n                       NULL::image_collection_kind, NULL::bigint, NULL::text,\n                       NULL::category, NULL::gender,\n                       NULL::integer, NULL::text, NULL::text,\n                       NULL::feed_image[]\n                UNION ALL\n                -- Each step: the next visible Image Collection in feed order,\n                -- and as many of its Images, in position order, as the page\n                -- still needs. Without a Designer filter the step reads the\n                -- Image Collections in feed order; with one it reads that\n                -- Designer's. One branch is gated off by its InitPlan, and each\n                -- keeps its own LIMIT 1 plan.\n                SELECT false,\n                       nxt.season_year::smallint, nxt.season_term, nxt.collection_id,\n                       nxt.image_collection_id,\n                       w.taken + COALESCE(cardinality(imgs.items), 0),\n                       nxt.kind, nxt.designer_id, nxt.designer_name::text,\n                       nxt.category, nxt.gender,\n                       nxt.city_id, nxt.city_name::text, nxt.city_country::text,\n                       imgs.items\n                  FROM walk w\n                  CROSS JOIN LATERAL (\n                    (\n                      SELECT fic.*\n                        FROM feed_image_collection fic\n                       WHERE (SELECT $1::bigint) IS NULL\n                         AND (fic.season_year, fic.season_term, fic.collection_id,\n                              -fic.image_collection_id)\n                             < (w.season_year, w.season_term, w.collection_id,\n                                -w.image_collection_id)\n                         -- The bottom of the Season filter ends the walk.\n                         AND (fic.season_year, fic.season_term)\n                             >= (COALESCE((SELECT $2::smallint), (-32768)::smallint),\n                                 COALESCE(CASE WHEN (SELECT $2::smallint) IS NOT NULL\n                                               THEN (SELECT $3::text)::season_term END,\n                                          enum_first(NULL::season_term)))\n                         AND CASE WHEN ((SELECT $3::text) IS NULL\n                                        OR fic.season_term = (SELECT $3::text)::season_term)\n                                   AND ((SELECT $4::text) IS NULL\n                                        OR fic.category = (SELECT $4::text)::category)\n                                   AND ((SELECT $5::text) IS NULL\n                                        OR fic.gender = (SELECT $5::text)::gender)\n                                   AND ((SELECT $6::integer) IS NULL\n                                        OR fic.city_id = (SELECT $6::integer))\n                                   AND ((SELECT $7::text) IS NULL\n                                        OR fic.kind = (SELECT $7::text)::image_collection_kind)\n                                  THEN true ELSE false END\n                       ORDER BY fic.season_year DESC, fic.season_term DESC,\n                                fic.collection_id DESC, -fic.image_collection_id DESC\n                       LIMIT 1\n                    )\n                    UNION ALL\n                    (\n                      SELECT fic.*\n                        FROM feed_image_collection fic\n                       WHERE (SELECT $1::bigint) IS NOT NULL\n                         AND fic.designer_id = (\n                                 SELECT s.survivor_id FROM visible_designer s\n                                  WHERE s.designer_id = (SELECT $1::bigint))\n                         AND (fic.season_year, fic.season_term, fic.collection_id,\n                              -fic.image_collection_id)\n                             < (w.season_year, w.season_term, w.collection_id,\n                                -w.image_collection_id)\n                         -- The bottom of the Season filter ends the walk.\n                         AND (fic.season_year, fic.season_term)\n                             >= (COALESCE((SELECT $2::smallint), (-32768)::smallint),\n                                 COALESCE(CASE WHEN (SELECT $2::smallint) IS NOT NULL\n                                               THEN (SELECT $3::text)::season_term END,\n                                          enum_first(NULL::season_term)))\n                         AND CASE WHEN ((SELECT $3::text) IS NULL\n                                        OR fic.season_term = (SELECT $3::text)::season_term)\n                                   AND ((SELECT $4::text) IS NULL\n                                        OR fic.category = (SELECT $4::text)::category)\n                                   AND ((SELECT $5::text) IS NULL\n                                        OR fic.gender = (SELECT $5::text)::gender)\n                                   AND ((SELECT $6::integer) IS NULL\n                                        OR fic.city_id = (SELECT $6::integer))\n                                   AND ((SELECT $7::text) IS NULL\n                                        OR fic.kind = (SELECT $7::text)::image_collection_kind)\n                                  THEN true ELSE false END\n                       ORDER BY fic.season_year DESC, fic.season_term DESC,\n                                fic.collection_id DESC, -fic.image_collection_id DESC\n                       LIMIT 1\n                    )\n                  ) nxt\n                  CROSS JOIN LATERAL (\n                      SELECT array_agg(x.fi ORDER BY (x.fi).position, (x.fi).image_id)\n                                 AS items\n                        FROM (\n                            SELECT fi AS fi\n                              FROM feed_image fi\n                             WHERE fi.image_collection_id = nxt.image_collection_id\n                               AND (fi.position, fi.image_id)\n                                   > (CASE WHEN w.first\n                                                AND nxt.image_collection_id\n                                                    = (SELECT $11::bigint)\n                                                AND (nxt.season_year, nxt.season_term,\n                                                     nxt.collection_id)\n                                                    = ((SELECT $8::smallint),\n                                                       (SELECT $9::text)::season_term,\n                                                       (SELECT $10::bigint))\n                                           THEN (SELECT $12::integer) ELSE -1 END,\n                                      CASE WHEN w.first\n                                                AND nxt.image_collection_id\n                                                    = (SELECT $11::bigint)\n                                                AND (nxt.season_year, nxt.season_term,\n                                                     nxt.collection_id)\n                                                    = ((SELECT $8::smallint),\n                                                       (SELECT $9::text)::season_term,\n                                                       (SELECT $10::bigint))\n                                           THEN (SELECT $13::bigint) ELSE 0 END)\n                             ORDER BY fi.position, fi.image_id\n                             LIMIT (SELECT $14::bigint) - w.taken\n                        ) x\n                  ) imgs\n                 WHERE w.taken < (SELECT $14::bigint)\n            )\n            SELECT\n                   u.image_id AS \"id!\",\n                   u.position::integer AS \"position!\",\n                   w.image_collection_id AS \"image_collection_id!\",\n                   w.kind AS \"image_collection_kind!: ImageCollectionKind\",\n                   w.collection_id AS \"collection_id!\",\n                   w.designer_id AS \"designer_id!\",\n                   w.designer_name::text AS \"designer_name!\",\n                   w.season_year::smallint AS \"season_year!\",\n                   w.season_term AS \"season_term!: SeasonTerm\",\n                   w.category AS \"category!: Category\",\n                   w.gender AS \"gender!: Gender\",\n                   w.city_id AS \"city_id?\",\n                   w.city_name::text AS \"city_name\",\n                   w.city_country::text AS \"city_country\",\n                   u.thumbnail_sha256::bytea AS \"thumbnail_sha256!\",\n                   u.thumbnail_width::integer AS \"thumbnail_width!\",\n                   u.thumbnail_height::integer AS \"thumbnail_height!\",\n                   u.thumbnail_byte_size::bigint AS \"thumbnail_byte_size!\",\n                   u.thumbnail_content_type::text AS \"thumbnail_content_type!\",\n                   u.full_sha256::bytea AS \"full_sha256!\",\n                   u.full_width::integer AS \"full_width!\",\n                   u.full_height::integer AS \"full_height!\",\n                   u.full_byte_size::bigint AS \"full_byte_size!\",\n                   u.full_content_type::text AS \"full_content_type!\"\n              FROM walk w\n              CROSS JOIN LATERAL unnest(w.items) AS u\n             ORDER BY w.season_year DESC, w.season_term DESC, w.collection_id DESC,\n                      w.image_collection_id, u.position, u.image_id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "position!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "image_collection_id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "image_collection_kind!: ImageCollectionKind",
+        "type_info": {
+          "Custom": {
+            "name": "image_collection_kind",
+            "kind": {
+              "Enum": [
+                "runway",
+                "details",
+                "atmosphere",
+                "backstage",
+                "lookbook"
+              ]
+            }
+          }
+        },
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "collection_id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "designer_id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "designer_name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "season_year!",
+        "type_info": "Int2",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "season_term!: SeasonTerm",
+        "type_info": {
+          "Custom": {
+            "name": "season_term",
+            "kind": {
+              "Enum": [
+                "year_only",
+                "cruise",
+                "spring_summer",
+                "prefall",
+                "fall_winter"
+              ]
+            }
+          }
+        },
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "category!: Category",
+        "type_info": {
+          "Custom": {
+            "name": "category",
+            "kind": {
+              "Enum": [
+                "ready_to_wear",
+                "haute_couture",
+                "swim",
+                "bridal"
+              ]
+            }
+          }
+        },
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "gender!: Gender",
+        "type_info": {
+          "Custom": {
+            "name": "gender",
+            "kind": {
+              "Enum": [
+                "women",
+                "men"
+              ]
+            }
+          }
+        },
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "city_id?",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "city_name",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "city_country",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "thumbnail_sha256!",
+        "type_info": "Bytea",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "thumbnail_width!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "thumbnail_height!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 17,
+        "name": "thumbnail_byte_size!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 18,
+        "name": "thumbnail_content_type!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 19,
+        "name": "full_sha256!",
+        "type_info": "Bytea",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 20,
+        "name": "full_width!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 21,
+        "name": "full_height!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 22,
+        "name": "full_byte_size!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 23,
+        "name": "full_content_type!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int2",
+        "Text",
+        "Text",
+        "Text",
+        "Int4",
+        "Text",
+        "Int2",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int4",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "c9c1afe2eb17a423e7af174aae0f406a84a091db93be59078b4e356437739b25"
+}

@@ -5,8 +5,6 @@
 //! never listed, a Hidden one and everything under it are absent, and a
 //! merged id resolves to the survivor (migrations 0002 and 0012).
 
-use std::collections::HashMap;
-
 use crate::{
     Bytes, Category, CityId, ClientId, CollectionId, Designer, DesignerId, Gender,
     ImageCollectionId, ImageCollectionKind, ImageId, Season, SeasonTerm, Storage,
@@ -978,9 +976,23 @@ impl Storage {
 
     /// One page of the newest-first Image feed: the surviving Collections
     /// newest Season first, then their Image Collections by id and their Images
-    /// by position, with `filter` and after `after`. The page walks the
-    /// Collection browse index and each Collection's Images, so it never sorts
-    /// the whole Image table.
+    /// by position, with `filter` and after `after`, each Image with what its
+    /// item shows.
+    ///
+    /// The page is one statement over 0032's stored rows. A recursive walk
+    /// steps through `feed_image_collection`, one row per visible Image
+    /// Collection with its survivor's Season, category, gender, Designer and
+    /// City, in feed order, one index probe per step. Each step takes only as
+    /// many of that Image Collection's `feed_image` rows, in position order, as
+    /// the page still needs, so it never reads past the page. A Designer
+    /// filter steps through that Designer's index instead of the newest one.
+    /// The Image items come from the same rows: no second statement.
+    ///
+    /// Every parameter is read through an InitPlan, `(SELECT $n)`, so a custom
+    /// plan can never look cheaper than the generic one: Postgres plans the
+    /// statement once per connection instead of on every request. The
+    /// Collection filters sit in one `CASE`, so the generic plan does not
+    /// multiply their default selectivities into a one-row estimate.
     ///
     /// # Errors
     ///
@@ -992,112 +1004,173 @@ impl Storage {
         limit: i64,
     ) -> Result<NewestImagePage, Error> {
         let collection = filter.collection;
-        let mut rows = sqlx::query!(
+        let mut rows = sqlx::query_as!(
+            ImageRow,
             r#"
-            WITH RECURSIVE
-                designer_up (id, merged_into_id) AS (
-                    SELECT d.id, d.merged_into_id
-                      FROM designer d
-                     WHERE d.id = $1::bigint
+            WITH RECURSIVE walk (
+                first, season_year, season_term, collection_id, image_collection_id,
+                taken, kind, designer_id, designer_name, category, gender,
+                city_id, city_name, city_country, items
+            ) AS (
+                -- Where the walk starts: just before the cursor's Image
+                -- Collection, or at the top of the Season filter, or above
+                -- every Season. `-image_collection_id` is the last key of the
+                -- order, so "after" is one row comparison.
+                SELECT true,
+                       COALESCE((SELECT $8::smallint), (SELECT $2::smallint),
+                                32767::smallint),
+                       COALESCE((SELECT $9::text)::season_term,
+                                CASE WHEN (SELECT $2::smallint) IS NOT NULL
+                                     THEN (SELECT $3::text)::season_term END,
+                                enum_last(NULL::season_term)),
+                       COALESCE((SELECT $10::bigint), 9223372036854775807),
+                       COALESCE((SELECT $11::bigint) - 1, 0::bigint),
+                       0::bigint,
+                       NULL::image_collection_kind, NULL::bigint, NULL::text,
+                       NULL::category, NULL::gender,
+                       NULL::integer, NULL::text, NULL::text,
+                       NULL::feed_image[]
+                UNION ALL
+                -- Each step: the next visible Image Collection in feed order,
+                -- and as many of its Images, in position order, as the page
+                -- still needs. Without a Designer filter the step reads the
+                -- Image Collections in feed order; with one it reads that
+                -- Designer's. One branch is gated off by its InitPlan, and each
+                -- keeps its own LIMIT 1 plan.
+                SELECT false,
+                       nxt.season_year::smallint, nxt.season_term, nxt.collection_id,
+                       nxt.image_collection_id,
+                       w.taken + COALESCE(cardinality(imgs.items), 0),
+                       nxt.kind, nxt.designer_id, nxt.designer_name::text,
+                       nxt.category, nxt.gender,
+                       nxt.city_id, nxt.city_name::text, nxt.city_country::text,
+                       imgs.items
+                  FROM walk w
+                  CROSS JOIN LATERAL (
+                    (
+                      SELECT fic.*
+                        FROM feed_image_collection fic
+                       WHERE (SELECT $1::bigint) IS NULL
+                         AND (fic.season_year, fic.season_term, fic.collection_id,
+                              -fic.image_collection_id)
+                             < (w.season_year, w.season_term, w.collection_id,
+                                -w.image_collection_id)
+                         -- The bottom of the Season filter ends the walk.
+                         AND (fic.season_year, fic.season_term)
+                             >= (COALESCE((SELECT $2::smallint), (-32768)::smallint),
+                                 COALESCE(CASE WHEN (SELECT $2::smallint) IS NOT NULL
+                                               THEN (SELECT $3::text)::season_term END,
+                                          enum_first(NULL::season_term)))
+                         AND CASE WHEN ((SELECT $3::text) IS NULL
+                                        OR fic.season_term = (SELECT $3::text)::season_term)
+                                   AND ((SELECT $4::text) IS NULL
+                                        OR fic.category = (SELECT $4::text)::category)
+                                   AND ((SELECT $5::text) IS NULL
+                                        OR fic.gender = (SELECT $5::text)::gender)
+                                   AND ((SELECT $6::integer) IS NULL
+                                        OR fic.city_id = (SELECT $6::integer))
+                                   AND ((SELECT $7::text) IS NULL
+                                        OR fic.kind = (SELECT $7::text)::image_collection_kind)
+                                  THEN true ELSE false END
+                       ORDER BY fic.season_year DESC, fic.season_term DESC,
+                                fic.collection_id DESC, -fic.image_collection_id DESC
+                       LIMIT 1
+                    )
                     UNION ALL
-                    SELECT d.id, d.merged_into_id
-                      FROM designer d
-                      JOIN designer_up s ON d.id = s.merged_into_id
-                ),
-                designer_down (id) AS (
-                    SELECT id FROM designer_up WHERE merged_into_id IS NULL
-                    UNION ALL
-                    SELECT d.id
-                      FROM designer d
-                      JOIN designer_down s ON d.merged_into_id = s.id
-                ),
-                collection_chain (from_id, id, merged_into_id) AS (
-                    SELECT c.id, c.id, c.merged_into_id
-                      FROM collection c
-                    UNION ALL
-                    SELECT ch.from_id, c.id, c.merged_into_id
-                      FROM collection c
-                      JOIN collection_chain ch ON c.id = ch.merged_into_id
-                ),
-                survivors (from_id, id) AS (
-                    SELECT from_id, id
-                      FROM collection_chain
-                     WHERE merged_into_id IS NULL
-                ),
-                page AS (
-                    -- The page is driven by the surviving Collections in
-                    -- collection_newest_idx order, and each Collection's Image
-                    -- Collections and Images are read through
-                    -- image_image_collection_position_idx, so no Sort ever
-                    -- covers the whole Image table.
-                    SELECT c.id AS collection_id,
-                           c.season_year::smallint AS season_year,
-                           c.season_term AS season_term,
-                           images.image_collection_id,
-                           images.position,
-                           images.id
-                      FROM collection c
-                      CROSS JOIN LATERAL (
-                          SELECT ic.id AS image_collection_id,
-                                 i.position::integer AS position,
-                                 i.id AS id
-                            FROM image_collection ic
-                            JOIN image i
-                              ON i.source_id = ic.source_id
-                             AND i.image_collection_ref = ic.ref
-                           WHERE ic.collection_id = ANY (ARRAY(
-                                     SELECT s.from_id
-                                       FROM survivors s
-                                      WHERE s.id = c.id
-                                 ))
-                             AND image_visible(i.id)
-                             AND EXISTS (
-                                 SELECT 1 FROM rendition r
-                                  WHERE r.image_id = i.id
-                                    AND r.kind = 'thumbnail'::rendition_kind
-                             )
-                             AND EXISTS (
-                                 SELECT 1 FROM rendition r
-                                  WHERE r.image_id = i.id
-                                    AND r.kind = 'full'::rendition_kind
-                             )
-                             AND ($7::text IS NULL
-                                  OR ic.kind = $7::text::image_collection_kind)
-                             AND ($8::smallint IS NULL
-                                  OR (c.season_year, c.season_term, c.id)
-                                     < ($8::smallint, $9::text::season_term, $10::bigint)
-                                  OR (ic.id, i.position, i.id)
-                                     > ($11::bigint, $12::integer, $13::bigint))
-                           ORDER BY ic.id, i.position, i.id
-                           LIMIT $14
-                      ) images
-                     WHERE c.merged_into_id IS NULL
-                       AND ($1::bigint IS NULL
-                            OR c.designer_id IN (SELECT id FROM designer_down))
-                       AND ($2::smallint IS NULL OR c.season_year = $2)
-                       AND ($3::text IS NULL OR c.season_term = $3::text::season_term)
-                       AND ($4::text IS NULL OR c.category = $4::text::category)
-                       AND ($5::text IS NULL OR c.gender = $5::text::gender)
-                       AND ($6::integer IS NULL OR EXISTS (
-                               SELECT 1 FROM collection_city cc
-                                WHERE cc.collection_id = c.id
-                                  AND cc.city_id = $6
-                           ))
-                       AND ($8::smallint IS NULL
-                            OR (c.season_year, c.season_term, c.id)
-                               <= ($8::smallint, $9::text::season_term, $10::bigint))
-                     ORDER BY c.season_year DESC, c.season_term DESC, c.id DESC
-                     LIMIT $14
-                )
-            SELECT id AS "id!",
-                   position AS "position!",
-                   image_collection_id AS "image_collection_id!",
-                   collection_id AS "collection_id!",
-                   season_year AS "season_year!",
-                   season_term AS "season_term!: SeasonTerm"
-              FROM page
-             ORDER BY season_year DESC, season_term DESC, collection_id DESC,
-                      image_collection_id, position, id
+                    (
+                      SELECT fic.*
+                        FROM feed_image_collection fic
+                       WHERE (SELECT $1::bigint) IS NOT NULL
+                         AND fic.designer_id = (
+                                 SELECT s.survivor_id FROM visible_designer s
+                                  WHERE s.designer_id = (SELECT $1::bigint))
+                         AND (fic.season_year, fic.season_term, fic.collection_id,
+                              -fic.image_collection_id)
+                             < (w.season_year, w.season_term, w.collection_id,
+                                -w.image_collection_id)
+                         -- The bottom of the Season filter ends the walk.
+                         AND (fic.season_year, fic.season_term)
+                             >= (COALESCE((SELECT $2::smallint), (-32768)::smallint),
+                                 COALESCE(CASE WHEN (SELECT $2::smallint) IS NOT NULL
+                                               THEN (SELECT $3::text)::season_term END,
+                                          enum_first(NULL::season_term)))
+                         AND CASE WHEN ((SELECT $3::text) IS NULL
+                                        OR fic.season_term = (SELECT $3::text)::season_term)
+                                   AND ((SELECT $4::text) IS NULL
+                                        OR fic.category = (SELECT $4::text)::category)
+                                   AND ((SELECT $5::text) IS NULL
+                                        OR fic.gender = (SELECT $5::text)::gender)
+                                   AND ((SELECT $6::integer) IS NULL
+                                        OR fic.city_id = (SELECT $6::integer))
+                                   AND ((SELECT $7::text) IS NULL
+                                        OR fic.kind = (SELECT $7::text)::image_collection_kind)
+                                  THEN true ELSE false END
+                       ORDER BY fic.season_year DESC, fic.season_term DESC,
+                                fic.collection_id DESC, -fic.image_collection_id DESC
+                       LIMIT 1
+                    )
+                  ) nxt
+                  CROSS JOIN LATERAL (
+                      SELECT array_agg(x.fi ORDER BY (x.fi).position, (x.fi).image_id)
+                                 AS items
+                        FROM (
+                            SELECT fi AS fi
+                              FROM feed_image fi
+                             WHERE fi.image_collection_id = nxt.image_collection_id
+                               AND (fi.position, fi.image_id)
+                                   > (CASE WHEN w.first
+                                                AND nxt.image_collection_id
+                                                    = (SELECT $11::bigint)
+                                                AND (nxt.season_year, nxt.season_term,
+                                                     nxt.collection_id)
+                                                    = ((SELECT $8::smallint),
+                                                       (SELECT $9::text)::season_term,
+                                                       (SELECT $10::bigint))
+                                           THEN (SELECT $12::integer) ELSE -1 END,
+                                      CASE WHEN w.first
+                                                AND nxt.image_collection_id
+                                                    = (SELECT $11::bigint)
+                                                AND (nxt.season_year, nxt.season_term,
+                                                     nxt.collection_id)
+                                                    = ((SELECT $8::smallint),
+                                                       (SELECT $9::text)::season_term,
+                                                       (SELECT $10::bigint))
+                                           THEN (SELECT $13::bigint) ELSE 0 END)
+                             ORDER BY fi.position, fi.image_id
+                             LIMIT (SELECT $14::bigint) - w.taken
+                        ) x
+                  ) imgs
+                 WHERE w.taken < (SELECT $14::bigint)
+            )
+            SELECT
+                   u.image_id AS "id!",
+                   u.position::integer AS "position!",
+                   w.image_collection_id AS "image_collection_id!",
+                   w.kind AS "image_collection_kind!: ImageCollectionKind",
+                   w.collection_id AS "collection_id!",
+                   w.designer_id AS "designer_id!",
+                   w.designer_name::text AS "designer_name!",
+                   w.season_year::smallint AS "season_year!",
+                   w.season_term AS "season_term!: SeasonTerm",
+                   w.category AS "category!: Category",
+                   w.gender AS "gender!: Gender",
+                   w.city_id AS "city_id?",
+                   w.city_name::text AS "city_name",
+                   w.city_country::text AS "city_country",
+                   u.thumbnail_sha256::bytea AS "thumbnail_sha256!",
+                   u.thumbnail_width::integer AS "thumbnail_width!",
+                   u.thumbnail_height::integer AS "thumbnail_height!",
+                   u.thumbnail_byte_size::bigint AS "thumbnail_byte_size!",
+                   u.thumbnail_content_type::text AS "thumbnail_content_type!",
+                   u.full_sha256::bytea AS "full_sha256!",
+                   u.full_width::integer AS "full_width!",
+                   u.full_height::integer AS "full_height!",
+                   u.full_byte_size::bigint AS "full_byte_size!",
+                   u.full_content_type::text AS "full_content_type!"
+              FROM walk w
+              CROSS JOIN LATERAL unnest(w.items) AS u
+             ORDER BY w.season_year DESC, w.season_term DESC, w.collection_id DESC,
+                      w.image_collection_id, u.position, u.image_id
             "#,
             collection.designer.map(DesignerId::get),
             collection.season_year,
@@ -1134,9 +1207,8 @@ impl Storage {
         } else {
             None
         };
-        let ids: Vec<ImageId> = rows.iter().map(|row| ImageId::new(row.id)).collect();
         Ok(NewestImagePage {
-            images: self.catalogue_images_by_ids(&ids).await?,
+            images: rows.into_iter().map(image_from_row).collect(),
             next,
         })
     }
@@ -1156,12 +1228,7 @@ impl Storage {
     ) -> Result<ShuffleImagePage, Error> {
         let start_key = match after {
             Some(position) => position.start_key,
-            None => {
-                sqlx::query_scalar!(r#"SELECT image_shuffle_key($1::bigint) AS "start!""#, seed)
-                    .fetch_one(&mut *self.connection().await?)
-                    .await
-                    .map_err(Error::database("reading the shuffle start key"))?
-            }
+            None => image_shuffle_key(seed),
         };
         // Where the page resumes: the previous page's cursor, or the seed's
         // start key at the bottom of the walk. `wrapped` says whether the
@@ -1172,21 +1239,21 @@ impl Storage {
             None => (start_key, i64::MIN, false),
         };
 
-        let mut rows: Vec<(i64, i64)> = Vec::new();
+        let mut rows: Vec<ImageRow> = Vec::new();
         let mut next = None;
         if !wrapped {
             // The region from the cursor up to the top of the fixed order.
             let above = self
-                .shuffle_rows(filter, Some((cursor_key, cursor_id)), None, limit + 1)
+                .shuffle_rows(filter, (cursor_key, cursor_id), None, limit + 1)
                 .await?;
             if above.len() as i64 > limit {
                 // The region above the start key fills the page, so the next
                 // page carries on from the last row returned.
                 rows = above;
                 rows.truncate(limit as usize);
-                next = rows.last().map(|&(key, id)| ShuffleImagePosition {
-                    key,
-                    id: ImageId::new(id),
+                next = rows.last().map(|row| ShuffleImagePosition {
+                    key: image_shuffle_key(row.id),
+                    id: ImageId::new(row.id),
                     start_key,
                     wrapped: false,
                 });
@@ -1207,7 +1274,7 @@ impl Storage {
             let rest = self
                 .shuffle_rows(
                     filter,
-                    Some((cursor_key, cursor_id)),
+                    (cursor_key, cursor_id),
                     Some((start_key, i64::MIN)),
                     remaining,
                 )
@@ -1225,9 +1292,9 @@ impl Storage {
                         wrapped: true,
                     }
                 } else {
-                    let &(key, id) = rows.last().expect("a full page");
+                    let id = rows.last().expect("a full page").id;
                     ShuffleImagePosition {
-                        key,
+                        key: image_shuffle_key(id),
                         id: ImageId::new(id),
                         start_key,
                         wrapped: true,
@@ -1237,94 +1304,88 @@ impl Storage {
                 rows.extend(rest);
             }
         }
-        let ids: Vec<ImageId> = rows.iter().map(|(_, id)| ImageId::new(*id)).collect();
         Ok(ShuffleImagePage {
-            images: self.catalogue_images_by_ids(&ids).await?,
+            images: rows.into_iter().map(image_from_row).collect(),
             next,
         })
     }
 
-    /// One page of the shuffled walk: `(key, id)` pairs in the fixed order,
-    /// after `after` and before `before`, both keyset bounds being `(key, id)`.
+    /// One page of the shuffled walk, each Image with what its item shows, in
+    /// the fixed order after `after` and before `before`, both keyset bounds
+    /// being `(key, id)`. `limit` is at most [`SHUFFLE_ROWS_MAX`].
+    ///
+    /// The walk reads `feed_image_shuffle_idx` from `after` and joins each
+    /// Image to its `feed_image_collection` row for the filter. As in [`Self::catalogue_images_newest`], every
+    /// parameter is read through an InitPlan, so the statement keeps its
+    /// generic plan. The walk's constant `LIMIT` caps the generic plan's row
+    /// estimate, which would otherwise make a parallel scan look cheaper.
     async fn shuffle_rows(
         &self,
         filter: &ImageFeedFilter,
-        after: Option<(i64, i64)>,
+        after: (i64, i64),
         before: Option<(i64, i64)>,
         limit: i64,
-    ) -> Result<Vec<(i64, i64)>, Error> {
+    ) -> Result<Vec<ImageRow>, Error> {
+        assert!(
+            limit <= SHUFFLE_ROWS_MAX,
+            "a shuffled page reads at most {SHUFFLE_ROWS_MAX} rows"
+        );
         let collection = filter.collection;
-        let rows = sqlx::query!(
+        sqlx::query_as!(
+            ImageRow,
             r#"
-            WITH RECURSIVE
-                designer_up (id, merged_into_id) AS (
-                    SELECT d.id, d.merged_into_id
-                      FROM designer d
-                     WHERE d.id = $1::bigint
-                    UNION ALL
-                    SELECT d.id, d.merged_into_id
-                      FROM designer d
-                      JOIN designer_up s ON d.id = s.merged_into_id
-                ),
-                designer_down (id) AS (
-                    SELECT id FROM designer_up WHERE merged_into_id IS NULL
-                    UNION ALL
-                    SELECT d.id
-                      FROM designer d
-                      JOIN designer_down s ON d.merged_into_id = s.id
-                ),
-                collection_chain (from_id, id, merged_into_id) AS (
-                    SELECT c.id, c.id, c.merged_into_id
-                      FROM collection c
-                    UNION ALL
-                    SELECT ch.from_id, c.id, c.merged_into_id
-                      FROM collection c
-                      JOIN collection_chain ch ON c.id = ch.merged_into_id
-                ),
-                survivors (from_id, id) AS (
-                    SELECT from_id, id
-                      FROM collection_chain
-                     WHERE merged_into_id IS NULL
-                )
-            SELECT i.id AS "id!",
-                   image_shuffle_key(i.id) AS "key!"
-              FROM image i
-              JOIN image_collection ic
-                ON ic.source_id = i.source_id
-               AND ic.ref = i.image_collection_ref
-              JOIN survivors s ON s.from_id = ic.collection_id
-              JOIN collection c ON c.id = s.id
-             WHERE image_visible(i.id)
-               AND EXISTS (
-                   SELECT 1 FROM rendition r
-                    WHERE r.image_id = i.id
-                      AND r.kind = 'thumbnail'::rendition_kind
-               )
-               AND EXISTS (
-                   SELECT 1 FROM rendition r
-                    WHERE r.image_id = i.id
-                      AND r.kind = 'full'::rendition_kind
-               )
-               AND ($1::bigint IS NULL
-                    OR c.designer_id IN (SELECT id FROM designer_down))
-               AND ($2::smallint IS NULL OR c.season_year = $2)
-               AND ($3::text IS NULL OR c.season_term = $3::text::season_term)
-               AND ($4::text IS NULL OR c.category = $4::text::category)
-               AND ($5::text IS NULL OR c.gender = $5::text::gender)
-               AND ($6::integer IS NULL OR EXISTS (
-                       SELECT 1 FROM collection_city cc
-                        WHERE cc.collection_id = c.id
-                          AND cc.city_id = $6
-                   ))
-               AND ($7::text IS NULL OR ic.kind = $7::text::image_collection_kind)
-               AND ($8::bigint IS NULL
-                    OR (image_shuffle_key(i.id), i.id)
-                       > ($8::bigint, $9::bigint))
-               AND ($10::bigint IS NULL
-                    OR (image_shuffle_key(i.id), i.id)
-                       < ($10::bigint, $11::bigint))
-             ORDER BY image_shuffle_key(i.id), i.id
-             LIMIT $12
+            SELECT
+                   fi.image_id AS "id!",
+                   fi.position::integer AS "position!",
+                   fic.image_collection_id AS "image_collection_id!",
+                   fic.kind AS "image_collection_kind!: ImageCollectionKind",
+                   fic.collection_id AS "collection_id!",
+                   fic.designer_id AS "designer_id!",
+                   fic.designer_name::text AS "designer_name!",
+                   fic.season_year::smallint AS "season_year!",
+                   fic.season_term AS "season_term!: SeasonTerm",
+                   fic.category AS "category!: Category",
+                   fic.gender AS "gender!: Gender",
+                   fic.city_id AS "city_id?",
+                   fic.city_name::text AS "city_name",
+                   fic.city_country::text AS "city_country",
+                   fi.thumbnail_sha256::bytea AS "thumbnail_sha256!",
+                   fi.thumbnail_width::integer AS "thumbnail_width!",
+                   fi.thumbnail_height::integer AS "thumbnail_height!",
+                   fi.thumbnail_byte_size::bigint AS "thumbnail_byte_size!",
+                   fi.thumbnail_content_type::text AS "thumbnail_content_type!",
+                   fi.full_sha256::bytea AS "full_sha256!",
+                   fi.full_width::integer AS "full_width!",
+                   fi.full_height::integer AS "full_height!",
+                   fi.full_byte_size::bigint AS "full_byte_size!",
+                   fi.full_content_type::text AS "full_content_type!"
+              FROM feed_image fi
+              JOIN feed_image_collection fic
+                ON fic.image_collection_id = fi.image_collection_id
+             WHERE (image_shuffle_key(fi.image_id), fi.image_id)
+                   > ((SELECT $8::bigint), (SELECT $9::bigint))
+               AND (image_shuffle_key(fi.image_id), fi.image_id)
+                   < (COALESCE((SELECT $10::bigint), 9223372036854775807),
+                      COALESCE((SELECT $11::bigint), 9223372036854775807))
+               AND CASE WHEN ((SELECT $1::bigint) IS NULL
+                              OR fic.designer_id = (
+                                  SELECT s.survivor_id FROM visible_designer s
+                                   WHERE s.designer_id = (SELECT $1::bigint)))
+                         AND ((SELECT $2::smallint) IS NULL
+                              OR fic.season_year = (SELECT $2::smallint))
+                         AND ((SELECT $3::text) IS NULL
+                              OR fic.season_term = (SELECT $3::text)::season_term)
+                         AND ((SELECT $4::text) IS NULL
+                              OR fic.category = (SELECT $4::text)::category)
+                         AND ((SELECT $5::text) IS NULL
+                              OR fic.gender = (SELECT $5::text)::gender)
+                         AND ((SELECT $6::integer) IS NULL
+                              OR fic.city_id = (SELECT $6::integer))
+                         AND ((SELECT $7::text) IS NULL
+                              OR fic.kind = (SELECT $7::text)::image_collection_kind)
+                        THEN true ELSE false END
+             ORDER BY image_shuffle_key(fi.image_id), fi.image_id
+             LIMIT (SELECT $12::bigint)
             "#,
             collection.designer.map(DesignerId::get),
             collection.season_year,
@@ -1333,29 +1394,15 @@ impl Storage {
             collection.gender.map(Gender::as_str),
             collection.city.map(CityId::get),
             filter.kind.map(ImageCollectionKind::as_str),
-            after.map(|(key, _)| key),
-            after.map(|(_, id)| id),
+            after.0,
+            after.1,
             before.map(|(key, _)| key),
             before.map(|(_, id)| id),
             limit
         )
         .fetch_all(&mut *self.connection().await?)
         .await
-        .map_err(Error::database("reading a page of the shuffled Image feed"))?;
-        Ok(rows.into_iter().map(|row| (row.key, row.id)).collect())
-    }
-
-    async fn catalogue_images_by_ids(&self, ids: &[ImageId]) -> Result<Vec<CatalogueImage>, Error> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut images: HashMap<ImageId, CatalogueImage> = self
-            .catalogue_images(ids)
-            .await?
-            .into_iter()
-            .map(|image| (image.id, image))
-            .collect();
-        Ok(ids.iter().filter_map(|id| images.remove(id)).collect())
+        .map_err(Error::database("reading a page of the shuffled Image feed"))
     }
 
     /// Up to 100 visible Images by id, each with both Renditions. An id that
@@ -1564,6 +1611,24 @@ fn image_from_row(row: ImageRow) -> CatalogueImage {
     }
 }
 
+/// The most rows one shuffled walk reads: the largest page, 100 Images, and
+/// one more to tell whether another page follows. The walk's SQL spells it as
+/// its `LIMIT 101`.
+const SHUFFLE_ROWS_MAX: i64 = 101;
+
+/// 0014's `image_shuffle_key`: the first 8 bytes of the sha256 of the id's
+/// big-endian bytes, read as a big-endian signed integer. It gives the seed's
+/// start key and a page's last key without a statement to Postgres.
+fn image_shuffle_key(id: i64) -> i64 {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(id.to_be_bytes());
+    i64::from_be_bytes(
+        digest[..8]
+            .try_into()
+            .expect("a sha256 digest has 32 bytes"),
+    )
+}
+
 /// A City row's three columns as one value, or `None` when there is no city.
 fn city(id: Option<i32>, name: Option<String>, country: Option<String>) -> Option<CatalogueCity> {
     match (id, name, country) {
@@ -1579,6 +1644,21 @@ fn city(id: Option<i32>, name: Option<String>, country: Option<String>) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shuffle_key_is_0014s_image_shuffle_key() {
+        // Values of `SELECT image_shuffle_key(x)` on Postgres 18.
+        for (id, key) in [
+            (0, -5_812_615_543_772_869_766),
+            (1, -3_664_133_403_169_687_886),
+            (-1, 1_343_108_722_416_799_325),
+            (2026, 7_637_610_887_362_221_506),
+            (i64::MAX, -4_168_944_849_395_744_189),
+            (i64::MIN, -5_642_800_441_407_207_179),
+        ] {
+            assert_eq!(image_shuffle_key(id), key, "image_shuffle_key({id})");
+        }
+    }
 
     #[test]
     fn a_database_error_names_the_read_and_keeps_its_cause() {
