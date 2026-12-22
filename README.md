@@ -133,7 +133,7 @@ devenv shell -- bench --baseline <starting-commit> --scale 0.05 --out docs/bench
 
 - `<starting-commit>` is the commit the change starts from, usually the `main` commit your branch was made on (`git merge-base origin/main HEAD`). Any revision git resolves to a commit works; `bench` refuses one that does not.
 - `--scale 0.05` with the default seed, `2026`, is the reduced scale of a proof. A default-scale `--baseline` run does not fit one Run on the shared VM: it seeds the full catalogue and builds `runway-api` twice ([how long it takes](#how-long-it-takes)).
-- `bench` checks out the baseline commit with `git worktree add --detach` in a temporary directory and builds `runway-api` there in release mode, in its own target directory, beside the working tree's build. It starts both on the one seeded database and measures each request shape on the baseline, then on the working tree, shape after shape, so a spike of load lands on both. The working tree is measured as it is, uncommitted changes included. The temporary checkout is removed when the run ends, also when it fails.
+- `bench` checks out the baseline commit with `git worktree add --detach` in a temporary directory and builds `runway-api` there in release mode, in its own target directory, `target/bench-baseline/<commit>`, beside the working tree's build. It keeps that directory, so a later `--baseline` run of the same commit reuses its compiled dependencies and rebuilds only `runway-storage` and `runway-api`, about 2 minutes instead of a release build from scratch. `cargo clean` removes them. It starts both on the one seeded database and measures each request shape on the baseline, then on the working tree, shape after shape, so a spike of load lands on both. The working tree is measured as it is, uncommitted changes included. The temporary checkout is removed when the run ends, also when it fails.
 - **The two builds must share their migrations.** Both run on one database, which has the working tree's schema, so `bench` compares the `migrations/` of the two commits before it seeds anything and stops, naming the files that differ. A change that adds or edits a migration cannot be proven this way: use [`--keep` and `--reuse`](#before-and-after-on-a-kept-catalogue), which apply the change's migrations to a catalogue seeded at the base.
 - Compare only the two sides of one run. A Ferro VM is shared, so the same variant in two runs differs by the load of their times. Process CPU per request is counted in clock ticks of 10 ms (the report's CPU tick resolution), so a difference of a few hundredths of a millisecond is noise.
 - The pull request of a change states, for the variants it changed, the p95 CPU Time and the process CPU per request before and after, from the report's Baseline comparison.
@@ -166,7 +166,7 @@ Then delete the bucket named by `--keep` from the RustFS console on `127.0.0.1:9
 
 | Run | Seeding | Release build of `runway-api` |
 | --- | --- | --- |
-| `--scale 0.05`, seed 2026, with `--baseline` | 244.70 to 329.02 s (4 to 5.5 min) in the four committed proofs: 329.02 s in `docs/benchmark/2026-12-18-request-cost.md`, 244.70 s in `2026-12-19-cheaper-fixed-cost.md`, 269.67 s in `2026-12-19-cheaper-image-items.md` and 254.70 s in `2026-12-19-stream-renditions.md` | 17 min 06 s before the release profile change and 23 min 47 s after (pull request #283); a `--baseline` run builds two |
+| `--scale 0.05`, seed 2026, with `--baseline` | 244.70 to 329.02 s (4 to 5.5 min) in the four committed proofs: 329.02 s in `docs/benchmark/2026-12-18-request-cost.md`, 244.70 s in `2026-12-19-cheaper-fixed-cost.md`, 269.67 s in `2026-12-19-cheaper-image-items.md` and 254.70 s in `2026-12-19-stream-renditions.md` | 17 min 06 s before the release profile change and 23 min 47 s after (pull request #283); a `--baseline` run builds two, and a repeat run with the same baseline commit about 2 min for each |
 | `--scale 0.25`, seed 2026, no `--baseline` | 1224.19 s (20.4 min) on commit d8369b5 (PR #257), with a complete run, API build and measurements included, of 26 min 49 s | before the release profile change, so the build is now longer |
 
 The reports record the seeding time, not the total of the run. The proof tickets estimated **60 to 80 minutes** for a reduced-scale `--baseline` run: seeding, two release builds of 15 to 24 minutes each, and the paired measurement. Start it early in a Run. A default-scale seeding took 37 to 42 minutes under load in the attempts to run `--baseline` at that scale, which is why that run does not fit one Run and why the default-scale final report is run without `--baseline`. `--reuse` skips the seed, so a default-scale before/after comparison on a kept catalogue only seeds once. The committed [Designers report](docs/benchmark/2026-12-16-designers.md) is the `--scale 0.01` run, where seeding took about 27 s. It predates the CPU cross-check columns, the top Postgres statements and the clock read cost, so it has fewer columns and parts than "Reading the report" describes; a report from the current `bench` has them all. The Request Budget is judged at the default scale, and `--scale 0.01` gives a quicker, indicative run.
@@ -299,17 +299,26 @@ devenv shell -- cargo sqlx prepare --workspace --check   # what reviewers run
 devenv test
 ```
 
-`devenv test` is the one check, for Agents, reviewers and developers alike. It starts Postgres and RustFS, but neither the Worker nor `runway-api`: the tests start their own binaries, and a test run never crawls the real firstVIEW. It then runs, in order, and stops at the first failure:
+`devenv test` is the one check a change must pass, for Agents, reviewers and developers alike. It starts Postgres and RustFS, but neither the Worker nor `runway-api`: the tests start their own binaries, and a test run never crawls the real firstVIEW. It then runs, in order, and stops at the first failure:
 
-1. `sqlx migrate run`, so the query macros compile;
-2. `cargo fmt --check`;
-3. `CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets`;
-4. `cargo test --workspace` under the same `CARGO_BUILD_WARNINGS=deny`, so a rustc warning in a test target fails too: the unit tests, the Worker's end-to-end tests in `worker/tests/worker.rs` and `runway-api`'s in `api/tests/*.rs`, one file per feature;
-5. `nix run .#schema-test`, the [schema harness](#testing-the-schema);
-6. the Nix linters: `nix fmt -- --ci` (the flake's `nixfmt-tree` over the whole tree), `statix check .` and `deadnix --fail .`;
-7. `nix flake check`, which builds the `runway` package with its unit tests, proves the NixOS module imports and evaluates, and runs the NixOS VM test: a machine with the module's Worker and `runway-api` on local Postgres 18 and RustFS, which checks the Heartbeat, both loopback ports, the units' hardening and `runway-create-admin`.
+1. `check`, the [fast checks](#fast-checks-while-working): `sqlx migrate run`, so the query macros compile; `cargo fmt --check`; `CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets`; `cargo test --workspace` under the same `CARGO_BUILD_WARNINGS=deny`, so a rustc warning in a test target fails too: the unit tests, the Worker's end-to-end tests in `worker/tests/worker.rs` and `runway-api`'s in `api/tests/*.rs`, one file per feature; and `nix run .#schema-test`, the [schema harness](#testing-the-schema);
+2. `cargo doc --no-deps --workspace` with `RUSTDOCFLAGS="-D warnings"`;
+3. `bench --scale 0.001 --smoke`, so the Benchmark does not go stale;
+4. the Nix linters: `nix fmt -- --ci` (the flake's `nixfmt-tree` over the whole tree), `statix check .` and `deadnix --fail .`;
+5. `nix flake check`, which builds the `runway` package with its unit tests, proves the NixOS module imports and evaluates, and runs the NixOS VM test: a machine with the module's Worker and `runway-api` on local Postgres 18 and RustFS, which checks the Heartbeat, both loopback ports, the units' hardening and `runway-create-admin`.
 
 `nix flake check` and the schema harness test the tree that git tracks, so `git add` a new file before running them.
+
+<a id="fast-checks-while-working"></a>
+**Fast checks while working.** A whole `devenv test` takes 12 to 17 minutes: about 3 for `cargo test --workspace` and 6 to 7 for `nix flake check`, which builds the package again in the Nix sandbox and boots the NixOS VM test. While working on a change, run its first step, `check`, on the stack `devenv up` runs, and `devenv test` once when the change is done:
+
+```sh
+devenv up -d postgres rustfs                       # or the whole stack with `devenv up -d`
+devenv shell -- check -p runway-api --test feed    # one test file: about 25 s with a warm build
+devenv shell -- check                              # every test
+```
+
+`check` passes its arguments to `cargo test`, or `--workspace` with none, and always runs fmt, clippy and the whole schema harness. It runs `sqlx migrate run` on the dev database, which refuses a migration edited since it was applied there. `devenv test` does not start while processes of `devenv up` run: stop them with `devenv processes down` first, and start the stack again after it.
 
 **The end-to-end tests** run on the Postgres and RustFS of `devenv test`, or of `devenv up` when you run `cargo test` yourself in `devenv shell` (the stack must be up). Each test makes its own database and bucket on that stack, so tests share nothing, and runs the real `runway-worker` or `runway-api` binary with its settings in the environment. A Worker test asserts through the storage crate and S3. An API test, with the shared harness in `api/tests/harness/mod.rs`, seeds the catalogue through SQL and asserts only through HTTP on the two ports. `devenv shell -- cargo test --bins` runs only the unit tests, but the `sqlx::query!` macros still connect to the database at compile time, so the stack must be up for it too; with it down, run `SQLX_OFFLINE=true cargo test --bins`, which builds from `.sqlx`.
 

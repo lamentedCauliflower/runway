@@ -458,7 +458,9 @@ struct BaselineReport {
     results: Vec<VariantResult>,
 }
 
-/// The baseline checkout and its own build directory, removed after the run.
+/// The baseline checkout, removed after the run, and its build directory, kept
+/// in `target/bench-baseline/<commit>` so a later run of the same commit
+/// reuses its compiled dependencies instead of a release build from scratch.
 #[derive(Debug)]
 struct Baseline {
     rev: String,
@@ -478,7 +480,7 @@ impl Baseline {
             unique_token()
         ));
         let checkout = root.join("checkout");
-        let target_dir = root.join("target");
+        let target_dir = cargo_target_dir(repo).join("bench-baseline").join(&commit);
         tokio::fs::create_dir_all(&root)
             .await
             .with_context(|| format!("creating the baseline workspace {}", root.display()))?;
@@ -2480,6 +2482,23 @@ fn hex(bytes: &[u8]) -> String {
     text
 }
 
+/// Cargo's target directory for a build in `repo`: `CARGO_TARGET_DIR`, taken
+/// relative to `repo` when relative, or `repo/target`.
+fn cargo_target_dir(repo: &Path) -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .map_or_else(
+            || repo.join("target"),
+            |path| {
+                if path.is_absolute() {
+                    path
+                } else {
+                    repo.join(path)
+                }
+            },
+        )
+}
+
 async fn build_api(repo: &Path, target_dir: Option<&Path>) -> Result<PathBuf> {
     let mut command = Command::new("cargo");
     command
@@ -2501,21 +2520,7 @@ async fn build_api(repo: &Path, target_dir: Option<&Path>) -> Result<PathBuf> {
             repo.display()
         );
     }
-    let target = match target_dir {
-        Some(path) => path.to_path_buf(),
-        None => std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .map_or_else(
-                || repo.join("target"),
-                |path| {
-                    if path.is_absolute() {
-                        path
-                    } else {
-                        repo.join(path)
-                    }
-                },
-            ),
-    };
+    let target = target_dir.map_or_else(|| cargo_target_dir(repo), Path::to_path_buf);
     let binary = target.join("release").join("runway-api");
     let metadata = tokio::fs::metadata(&binary)
         .await

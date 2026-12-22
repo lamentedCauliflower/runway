@@ -131,15 +131,31 @@ in
     };
   };
 
+  # The checks to run while working on a change, in seconds for one test file
+  # instead of the 12 to 17 minutes of `devenv test`: on the Postgres
+  # `devenv up` runs, which they leave running. Arguments go to `cargo test`, so
+  # `check -p runway-api --test feed` runs one test file; with none, every test.
+  scripts.check = {
+    description = "Run fmt, clippy, cargo test (given arguments, or the workspace) and the schema tests on the running stack";
+    exec = ''
+      set -euo pipefail
+      [ "$#" -gt 0 ] || set -- --workspace
+      sqlx migrate run
+      export CARGO_BUILD_WARNINGS=deny
+      cargo fmt --check
+      cargo clippy --workspace --all-targets
+      cargo test "$@"
+      nix run .#schema-test
+    '';
+  };
+
+  # `check`, then the slow checks: the docs, the Benchmark smoke run, the Nix
+  # checks and the package build with its NixOS VM tests.
   enterTest = ''
-    sqlx migrate run
+    check
     export CARGO_BUILD_WARNINGS=deny
-    cargo fmt --check
-    cargo clippy --workspace --all-targets
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
-    cargo test --workspace
     bench --scale 0.001 --smoke
-    nix run .#schema-test
     nix fmt -- --ci
     statix check .
     deadnix --fail .
