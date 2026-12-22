@@ -254,14 +254,26 @@ async fn every_response_on_both_routers_is_measured_and_logged() {
         .expect("GET an unknown path");
     check_response(&api, response, "api", "GET", "/v1/no-such-route", 404).await;
 
-    // A matched route logs its MatchedPath template.
+    // A matched route logs its MatchedPath template. This one is an unknown
+    // Image Collection, whose statement returns no enum column: the first
+    // statement that does on a new connection makes sqlx look the enum types
+    // up, which adds a statement and Database Time that overlaps its own, so a
+    // Designer's detail would count `db` over `total` here.
     let response = client
-        .get(api.url("/v1/designers/999999"))
+        .get(api.url("/v1/image-collections/999999/images"))
         .bearer_auth(KEY)
         .send()
         .await
-        .expect("GET an unknown Designer");
-    check_response(&api, response, "api", "GET", "/v1/designers/{id}", 404).await;
+        .expect("GET an unknown Image Collection");
+    check_response(
+        &api,
+        response,
+        "api",
+        "GET",
+        "/v1/image-collections/{id}/images",
+        404,
+    )
+    .await;
 
     // An Admin Console page.
     let response = client

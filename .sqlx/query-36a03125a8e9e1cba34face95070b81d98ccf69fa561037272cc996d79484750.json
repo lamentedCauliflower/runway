@@ -1,0 +1,387 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH RECURSIVE\n                found AS (\n                    SELECT d.id, d.name::text AS name\n                      FROM visible_designer vd\n                      JOIN designer d ON d.id = vd.survivor_id\n                     WHERE vd.designer_id = $1::bigint\n                ),\n                designers (id) AS (\n                    SELECT id FROM found\n                    UNION\n                    SELECT d.id\n                      FROM designers s\n                     CROSS JOIN LATERAL (\n                         SELECT d.id\n                           FROM designer d\n                          WHERE d.merged_into_id = s.id\n                          OFFSET 0\n                     ) d\n                ),\n                collections (id, merged_into_id, season_year, season_term, category,\n                             gender) AS (\n                    SELECT c.id, c.merged_into_id, c.season_year, c.season_term,\n                           c.category, c.gender\n                      FROM designers x\n                     CROSS JOIN LATERAL (\n                         SELECT c.id, c.merged_into_id, c.season_year, c.season_term,\n                                c.category, c.gender\n                           FROM collection c\n                          WHERE c.designer_id = x.id\n                          OFFSET 0\n                     ) c\n                    UNION\n                    SELECT c.id, c.merged_into_id, c.season_year, c.season_term,\n                           c.category, c.gender\n                      FROM collections ch\n                     CROSS JOIN LATERAL (\n                         SELECT c.id, c.merged_into_id, c.season_year, c.season_term,\n                                c.category, c.gender\n                           FROM collection c\n                          WHERE c.id = ch.merged_into_id\n                          OFFSET 0\n                     ) c\n                ),\n                listed AS (\n                    SELECT ch.id, ch.season_year, ch.season_term, ch.category, ch.gender,\n                           ct.id AS city_id, ct.name AS city_name,\n                           ct.country AS city_country,\n                           collection_cover(ch.id) AS cover_id\n                      FROM collections ch\n                     CROSS JOIN LATERAL (\n                         SELECT vc.collection_id\n                           FROM visible_collection vc\n                          WHERE vc.collection_id = ch.id\n                          OFFSET 0\n                     ) vc\n                      LEFT JOIN LATERAL (\n                         SELECT ct.id, ct.name, ct.country\n                           FROM collection_city cc\n                           JOIN city ct ON ct.id = cc.city_id\n                          WHERE cc.collection_id = ch.id\n                          OFFSET 0\n                     ) ct ON true\n                     WHERE ch.merged_into_id IS NULL\n                )\n            SELECT f.id AS \"designer_id!\",\n                   f.name AS \"designer_name!\",\n                   l.id AS \"id?\",\n                   l.season_year::smallint AS \"season_year?\",\n                   l.season_term AS \"season_term?: SeasonTerm\",\n                   l.category AS \"category?: Category\",\n                   l.gender AS \"gender?: Gender\",\n                   l.city_id AS \"city_id?\",\n                   l.city_name::text AS \"city_name\",\n                   l.city_country::text AS \"city_country\",\n                   l.cover_id AS \"cover_id?\",\n                   img.position::integer AS \"img_position?\",\n                   img.image_collection_id AS \"img_image_collection_id?\",\n                   img.kind AS \"img_kind?: ImageCollectionKind\",\n                   img.collection_id AS \"img_collection_id?\",\n                   img.designer_id AS \"img_designer_id?\",\n                   img.designer_name::text AS \"img_designer_name\",\n                   img.season_year::smallint AS \"img_season_year?\",\n                   img.season_term AS \"img_season_term?: SeasonTerm\",\n                   img.category AS \"img_category?: Category\",\n                   img.gender AS \"img_gender?: Gender\",\n                   img.city_id AS \"img_city_id?\",\n                   img.city_name::text AS \"img_city_name\",\n                   img.city_country::text AS \"img_city_country\",\n                   img.thumbnail_sha256::bytea AS \"img_thumbnail_sha256\",\n                   img.thumbnail_width::integer AS \"img_thumbnail_width?\",\n                   img.thumbnail_height::integer AS \"img_thumbnail_height?\",\n                   img.thumbnail_byte_size::bigint AS \"img_thumbnail_byte_size?\",\n                   img.thumbnail_content_type::text AS \"img_thumbnail_content_type\",\n                   img.full_sha256::bytea AS \"img_full_sha256\",\n                   img.full_width::integer AS \"img_full_width?\",\n                   img.full_height::integer AS \"img_full_height?\",\n                   img.full_byte_size::bigint AS \"img_full_byte_size?\",\n                   img.full_content_type::text AS \"img_full_content_type\"\n              FROM found f\n              LEFT JOIN listed l ON true\n              LEFT JOIN LATERAL (\n                  SELECT fi.position, fi.thumbnail_sha256, fi.thumbnail_width,\n                         fi.thumbnail_height, fi.thumbnail_byte_size,\n                         fi.thumbnail_content_type, fi.full_sha256, fi.full_width,\n                         fi.full_height, fi.full_byte_size, fi.full_content_type,\n                         fic.image_collection_id, fic.kind, fic.collection_id,\n                         fic.designer_id, fic.designer_name, fic.season_year,\n                         fic.season_term, fic.category, fic.gender, fic.city_id,\n                         fic.city_name, fic.city_country\n                    FROM feed_image fi\n                    JOIN feed_image_collection fic\n                      ON fic.image_collection_id = fi.image_collection_id\n                   WHERE fi.image_id = l.cover_id\n                   OFFSET 0\n              ) img ON true\n             ORDER BY l.season_year DESC, l.season_term DESC, l.id DESC\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "designer_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "designer",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "designer_name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "id?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "season_year?",
+        "type_info": "Int2",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "season_term?: SeasonTerm",
+        "type_info": {
+          "Custom": {
+            "name": "season_term",
+            "kind": {
+              "Enum": [
+                "year_only",
+                "cruise",
+                "spring_summer",
+                "prefall",
+                "fall_winter"
+              ]
+            }
+          }
+        },
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "category?: Category",
+        "type_info": {
+          "Custom": {
+            "name": "category",
+            "kind": {
+              "Enum": [
+                "ready_to_wear",
+                "haute_couture",
+                "swim",
+                "bridal"
+              ]
+            }
+          }
+        },
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "gender?: Gender",
+        "type_info": {
+          "Custom": {
+            "name": "gender",
+            "kind": {
+              "Enum": [
+                "women",
+                "men"
+              ]
+            }
+          }
+        },
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "city_id?",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "city",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "city_name",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "city_country",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "cover_id?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "img_position?",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "img_image_collection_id?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "feed_image_collection",
+            "name": "image_collection_id"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "img_kind?: ImageCollectionKind",
+        "type_info": {
+          "Custom": {
+            "name": "image_collection_kind",
+            "kind": {
+              "Enum": [
+                "runway",
+                "details",
+                "atmosphere",
+                "backstage",
+                "lookbook"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "feed_image_collection",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "img_collection_id?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "feed_image_collection",
+            "name": "collection_id"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "img_designer_id?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "feed_image_collection",
+            "name": "designer_id"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "img_designer_name",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 17,
+        "name": "img_season_year?",
+        "type_info": "Int2",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 18,
+        "name": "img_season_term?: SeasonTerm",
+        "type_info": {
+          "Custom": {
+            "name": "season_term",
+            "kind": {
+              "Enum": [
+                "year_only",
+                "cruise",
+                "spring_summer",
+                "prefall",
+                "fall_winter"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "feed_image_collection",
+            "name": "season_term"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "img_category?: Category",
+        "type_info": {
+          "Custom": {
+            "name": "category",
+            "kind": {
+              "Enum": [
+                "ready_to_wear",
+                "haute_couture",
+                "swim",
+                "bridal"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "feed_image_collection",
+            "name": "category"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "img_gender?: Gender",
+        "type_info": {
+          "Custom": {
+            "name": "gender",
+            "kind": {
+              "Enum": [
+                "women",
+                "men"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "feed_image_collection",
+            "name": "gender"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "img_city_id?",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "feed_image_collection",
+            "name": "city_id"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
+        "name": "img_city_name",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 23,
+        "name": "img_city_country",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 24,
+        "name": "img_thumbnail_sha256",
+        "type_info": "Bytea",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 25,
+        "name": "img_thumbnail_width?",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 26,
+        "name": "img_thumbnail_height?",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 27,
+        "name": "img_thumbnail_byte_size?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 28,
+        "name": "img_thumbnail_content_type",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 29,
+        "name": "img_full_sha256",
+        "type_info": "Bytea",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 30,
+        "name": "img_full_width?",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 31,
+        "name": "img_full_height?",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 32,
+        "name": "img_full_byte_size?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 33,
+        "name": "img_full_content_type",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      false,
+      null,
+      null,
+      null,
+      null,
+      false,
+      false,
+      false,
+      false,
+      null,
+      null,
+      false,
+      false,
+      false,
+      true,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "36a03125a8e9e1cba34face95070b81d98ccf69fa561037272cc996d79484750"
+}

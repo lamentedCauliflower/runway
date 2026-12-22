@@ -194,15 +194,14 @@ pub async fn designer(
     else {
         return Err(ApiError::not_found());
     };
-    let covers = cover_images(
-        &state,
-        found
-            .collections
-            .iter()
-            .filter_map(|collection| collection.cover)
-            .chain(found.cover),
-    )
-    .await?;
+    let covers: HashMap<ImageId, ImageItem> = found
+        .cover_images
+        .into_iter()
+        .map(|image| {
+            let id = image.id;
+            (id, image_item(image, &state.rendition_prefix))
+        })
+        .collect();
     let collections: Vec<CollectionWithCover> = found
         .collections
         .into_iter()

@@ -6,7 +6,8 @@ mod harness;
 
 use harness::{
     Api, designer_search_page, error_code, fresh_env, hide_collection, hide_designer, seed_city,
-    seed_client, seed_collection, seed_designer, seed_hidden_designer, seed_merged_designer,
+    seed_client, seed_collection, seed_designer, seed_hidden_designer, seed_merged_collection,
+    seed_merged_designer,
 };
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -220,6 +221,203 @@ async fn a_merged_designers_id_answers_with_its_survivor() {
         .map(|collection| collection["id"].as_i64().expect("a Collection id"))
         .collect();
     assert_eq!(ids, [survivor_collection, merged_collection]);
+}
+
+/// The ids of the Collections in a Designer's detail, in order.
+fn collection_ids(body: &Value) -> Vec<i64> {
+    body["collections"]
+        .as_array()
+        .expect("the Collections")
+        .iter()
+        .map(|collection| collection["id"].as_i64().expect("a Collection id"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_deep_merge_chain_and_a_merged_collection_answer_through_the_survivors() {
+    let env = fresh_env().await;
+    seed_client(&env, "browser", KEY).await;
+    let survivor = seed_designer(&env, "Chanel").await;
+    let middle = seed_merged_designer(&env, "Chanel Paris", survivor).await;
+    let leaf = seed_merged_designer(&env, "Chanel Paris Atelier", middle).await;
+    let other = seed_designer(&env, "Other House").await;
+    let own = seed_collection(
+        &env,
+        survivor,
+        2024,
+        "fall_winter",
+        "ready_to_wear",
+        "women",
+        None,
+    )
+    .await;
+    let leaf_collection = seed_collection(
+        &env,
+        leaf,
+        2023,
+        "fall_winter",
+        "ready_to_wear",
+        "women",
+        None,
+    )
+    .await;
+    // A Collection of the leaf merged into another Designer's Collection is
+    // listed through its survivor, which is the row that Designer's page shows.
+    let elsewhere = seed_collection(
+        &env,
+        other,
+        2021,
+        "fall_winter",
+        "ready_to_wear",
+        "women",
+        None,
+    )
+    .await;
+    let merged_away = seed_merged_collection(&env, leaf, elsewhere).await;
+    let api = Api::start(&env, &[]).await;
+    let client = client();
+
+    for id in [survivor, middle, leaf] {
+        let body = designer_detail(&client, &api, &id.to_string()).await;
+        assert_eq!(body["id"], survivor, "id {id} answers with the survivor");
+        assert_eq!(
+            collection_ids(&body),
+            [own, leaf_collection, elsewhere],
+            "id {id}"
+        );
+    }
+    // The Collection merged away is never listed; its survivor is, once.
+    assert!(
+        !collection_ids(&designer_detail(&client, &api, &leaf.to_string()).await)
+            .contains(&merged_away)
+    );
+    // The other Designer lists its own Collection, and not the leaf's.
+    let body = designer_detail(&client, &api, &other.to_string()).await;
+    assert_eq!(collection_ids(&body), [elsewhere]);
+}
+
+#[tokio::test]
+async fn a_hide_unhide_merge_and_unmerge_take_effect_on_the_next_request() {
+    let env = fresh_env().await;
+    seed_client(&env, "browser", KEY).await;
+    let survivor = seed_designer(&env, "Chanel").await;
+    let other = seed_designer(&env, "Other House").await;
+    let own = seed_collection(
+        &env,
+        survivor,
+        2024,
+        "fall_winter",
+        "ready_to_wear",
+        "women",
+        None,
+    )
+    .await;
+    let theirs = seed_collection(
+        &env,
+        other,
+        2020,
+        "fall_winter",
+        "ready_to_wear",
+        "women",
+        None,
+    )
+    .await;
+    let api = Api::start(&env, &[]).await;
+    let client = client();
+    let ids = |id: i64| {
+        let (client, api) = (&client, &api);
+        async move { collection_ids(&designer_detail(client, api, &id.to_string()).await) }
+    };
+
+    assert_eq!(ids(survivor).await, [own]);
+
+    // A Merge brings the other Designer's Collections in, and its id answers
+    // with the survivor.
+    sqlx::query("UPDATE designer SET merged_into_id = $1 WHERE id = $2")
+        .bind(survivor)
+        .bind(other)
+        .execute(&env.pool)
+        .await
+        .expect("merge the Designer");
+    assert_eq!(ids(survivor).await, [own, theirs]);
+    assert_eq!(ids(other).await, [own, theirs]);
+
+    // An Unmerge takes them out again.
+    sqlx::query("UPDATE designer SET merged_into_id = NULL WHERE id = $1")
+        .bind(other)
+        .execute(&env.pool)
+        .await
+        .expect("unmerge the Designer");
+    assert_eq!(ids(survivor).await, [own]);
+    assert_eq!(ids(other).await, [theirs]);
+
+    // A Hide of one Collection drops only it; an Unhide brings it back.
+    hide_collection(&env, own).await;
+    assert_eq!(ids(survivor).await, Vec::<i64>::new());
+    sqlx::query("DELETE FROM collection_hidden WHERE collection_id = $1")
+        .bind(own)
+        .execute(&env.pool)
+        .await
+        .expect("unhide the Collection");
+    assert_eq!(ids(survivor).await, [own]);
+
+    // A Hide of the Designer is a 404, and an Unhide answers again.
+    hide_designer(&env, survivor).await;
+    let response = client
+        .get(api.url(&format!("/v1/designers/{survivor}")))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .expect("GET /v1/designers/{id}");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    sqlx::query("DELETE FROM designer_hidden WHERE designer_id = $1")
+        .bind(survivor)
+        .execute(&env.pool)
+        .await
+        .expect("unhide the Designer");
+    assert_eq!(ids(survivor).await, [own]);
+}
+
+#[tokio::test]
+async fn a_designer_with_no_collection_answers() {
+    let env = fresh_env().await;
+    seed_client(&env, "browser", KEY).await;
+    let bare = seed_designer(&env, "Bare House").await;
+    let api = Api::start(&env, &[]).await;
+
+    // A new connection's first request counts one more statement than the
+    // later ones, so count the second request.
+    let mut response = None;
+    for _ in 0..2 {
+        response = Some(
+            client()
+                .get(api.url(&format!("/v1/designers/{bare}")))
+                .bearer_auth(KEY)
+                .send()
+                .await
+                .expect("GET /v1/designers/{id}"),
+        );
+    }
+    let response = response.expect("a response");
+    assert_eq!(response.status(), StatusCode::OK);
+    // The API key check and one statement for the Designer and its
+    // Collections.
+    let timing = response
+        .headers()
+        .get("server-timing")
+        .expect("a Server-Timing header")
+        .to_str()
+        .expect("ASCII")
+        .to_string();
+    assert!(
+        timing.contains("desc=\"2 statements\""),
+        "two statements: {timing}"
+    );
+    let body: Value = response.json().await.expect("the Designer as JSON");
+    assert_eq!(
+        body,
+        json!({"id": bare, "name": "Bare House", "cover": null, "collections": []})
+    );
 }
 
 #[tokio::test]

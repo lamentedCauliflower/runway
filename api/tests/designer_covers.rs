@@ -166,6 +166,62 @@ async fn a_designer_cover_is_its_newest_collection_that_has_one() {
 }
 
 #[tokio::test]
+async fn a_designer_detail_reads_its_covers_in_one_statement() {
+    let env = fresh_env().await;
+    seed_client(&env, "browser", KEY).await;
+    let chanel = seed_designer(&env, "Chanel").await;
+    let (newer, newer_image) =
+        collection_with_image(&env, chanel, 2026, "spring_summer", "chanel-2026").await;
+    let (older, older_image) =
+        collection_with_image(&env, chanel, 2025, "cruise", "chanel-2025").await;
+    let api = Api::start(&env, &[]).await;
+
+    // A new connection's first request counts one more statement than the
+    // later ones, so count the second request.
+    let mut response = None;
+    for _ in 0..2 {
+        response = Some(
+            client()
+                .get(api.url(&format!("/v1/designers/{chanel}")))
+                .bearer_auth(KEY)
+                .send()
+                .await
+                .expect("GET /v1/designers/{id}"),
+        );
+    }
+    let response = response.expect("a response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let timing = response
+        .headers()
+        .get("server-timing")
+        .expect("a Server-Timing header")
+        .to_str()
+        .expect("ASCII")
+        .to_string();
+    // The API key check, and one statement for the Designer, its Collections
+    // and their Cover items.
+    assert!(
+        timing.contains("desc=\"2 statements\""),
+        "two statements: {timing}"
+    );
+    let detail: Value = response.json().await.expect("a JSON Designer");
+    let collections = detail["collections"].as_array().expect("the Collections");
+    assert_eq!(collections.len(), 2);
+    for (collection, (id, image_id)) in collections
+        .iter()
+        .zip([(newer, newer_image), (older, older_image)])
+    {
+        assert_eq!(collection["id"], id);
+        assert_eq!(
+            collection["cover"],
+            image(&api, image_id).await,
+            "a Collection's Cover is the item /v1/images/{{id}} returns"
+        );
+    }
+    assert_eq!(detail["cover"], collections[0]["cover"]);
+}
+
+#[tokio::test]
 async fn a_survivors_cover_counts_the_collections_of_merged_designers() {
     let env = fresh_env().await;
     seed_client(&env, "browser", KEY).await;

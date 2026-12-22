@@ -306,6 +306,8 @@ pub struct DesignerWithCollections {
     pub cover: Option<ImageId>,
     /// Its visible Collections and those of every Designer merged into it.
     pub collections: Vec<CatalogueCollection>,
+    /// The Cover Image of each Collection that has one, as an item shows it.
+    pub cover_images: Vec<CatalogueImage>,
 }
 
 impl Storage {
@@ -490,8 +492,9 @@ impl Storage {
 
     /// One visible Designer, resolved to its Merge chain's survivor, with the
     /// visible Collections of the survivor and of every Designer merged into
-    /// it, newest Season first. `None` when the id is unknown or Hidden, itself
-    /// or through its chain.
+    /// it, newest Season first, and the item of each Collection's Cover. `None`
+    /// when the id is unknown or Hidden, itself or through its chain. One
+    /// statement.
     ///
     /// # Errors
     ///
@@ -500,100 +503,212 @@ impl Storage {
         &self,
         id: DesignerId,
     ) -> Result<Option<DesignerWithCollections>, Error> {
-        let designer = sqlx::query!(
+        // One statement. `found` is the survivor, read from visible_designer
+        // (0031) by the requested id: a row exists exactly when the Designer is
+        // visible. The Collections are the survivors of the Collections of the
+        // survivor's merged tree, walked through collection_designer_id_idx and
+        // collection_pkey with the columns carried along, and kept when
+        // visible_collection (0031) has their row. Every probe is a LATERAL with
+        // OFFSET 0, the fence 0029 uses: a recursive CTE's row count is a guess,
+        // and without the fence the planner hashes whole tables instead. The
+        // Designer's Cover is the Cover of its newest Collection that has one,
+        // which is what designer_cover (0029) answers, so it is read off the
+        // list here instead of walking the Collections again. Each Cover's item
+        // is read from 0032's stored rows in the same statement, one probe of
+        // feed_image and one of feed_image_collection: an Image has both rows
+        // exactly when it is visible and has both Renditions, as a Cover is.
+        let rows = sqlx::query!(
             r#"
-            WITH RECURSIVE chain (id, merged_into_id) AS (
-                SELECT d.id, d.merged_into_id
-                  FROM designer d
-                 WHERE d.id = $1
-                UNION
-                SELECT d.id, d.merged_into_id
-                  FROM designer d
-                  JOIN chain ON d.id = chain.merged_into_id
-            )
-            SELECT d.id AS "id!",
-                   d.name::text AS "name!",
-                   designer_cover($1) AS "cover_id?"
-              FROM designer d
-             WHERE d.id = (SELECT id FROM chain WHERE merged_into_id IS NULL)
-               AND designer_visible($1)
+            WITH RECURSIVE
+                found AS (
+                    SELECT d.id, d.name::text AS name
+                      FROM visible_designer vd
+                      JOIN designer d ON d.id = vd.survivor_id
+                     WHERE vd.designer_id = $1::bigint
+                ),
+                designers (id) AS (
+                    SELECT id FROM found
+                    UNION
+                    SELECT d.id
+                      FROM designers s
+                     CROSS JOIN LATERAL (
+                         SELECT d.id
+                           FROM designer d
+                          WHERE d.merged_into_id = s.id
+                          OFFSET 0
+                     ) d
+                ),
+                collections (id, merged_into_id, season_year, season_term, category,
+                             gender) AS (
+                    SELECT c.id, c.merged_into_id, c.season_year, c.season_term,
+                           c.category, c.gender
+                      FROM designers x
+                     CROSS JOIN LATERAL (
+                         SELECT c.id, c.merged_into_id, c.season_year, c.season_term,
+                                c.category, c.gender
+                           FROM collection c
+                          WHERE c.designer_id = x.id
+                          OFFSET 0
+                     ) c
+                    UNION
+                    SELECT c.id, c.merged_into_id, c.season_year, c.season_term,
+                           c.category, c.gender
+                      FROM collections ch
+                     CROSS JOIN LATERAL (
+                         SELECT c.id, c.merged_into_id, c.season_year, c.season_term,
+                                c.category, c.gender
+                           FROM collection c
+                          WHERE c.id = ch.merged_into_id
+                          OFFSET 0
+                     ) c
+                ),
+                listed AS (
+                    SELECT ch.id, ch.season_year, ch.season_term, ch.category, ch.gender,
+                           ct.id AS city_id, ct.name AS city_name,
+                           ct.country AS city_country,
+                           collection_cover(ch.id) AS cover_id
+                      FROM collections ch
+                     CROSS JOIN LATERAL (
+                         SELECT vc.collection_id
+                           FROM visible_collection vc
+                          WHERE vc.collection_id = ch.id
+                          OFFSET 0
+                     ) vc
+                      LEFT JOIN LATERAL (
+                         SELECT ct.id, ct.name, ct.country
+                           FROM collection_city cc
+                           JOIN city ct ON ct.id = cc.city_id
+                          WHERE cc.collection_id = ch.id
+                          OFFSET 0
+                     ) ct ON true
+                     WHERE ch.merged_into_id IS NULL
+                )
+            SELECT f.id AS "designer_id!",
+                   f.name AS "designer_name!",
+                   l.id AS "id?",
+                   l.season_year::smallint AS "season_year?",
+                   l.season_term AS "season_term?: SeasonTerm",
+                   l.category AS "category?: Category",
+                   l.gender AS "gender?: Gender",
+                   l.city_id AS "city_id?",
+                   l.city_name::text AS "city_name",
+                   l.city_country::text AS "city_country",
+                   l.cover_id AS "cover_id?",
+                   img.position::integer AS "img_position?",
+                   img.image_collection_id AS "img_image_collection_id?",
+                   img.kind AS "img_kind?: ImageCollectionKind",
+                   img.collection_id AS "img_collection_id?",
+                   img.designer_id AS "img_designer_id?",
+                   img.designer_name::text AS "img_designer_name",
+                   img.season_year::smallint AS "img_season_year?",
+                   img.season_term AS "img_season_term?: SeasonTerm",
+                   img.category AS "img_category?: Category",
+                   img.gender AS "img_gender?: Gender",
+                   img.city_id AS "img_city_id?",
+                   img.city_name::text AS "img_city_name",
+                   img.city_country::text AS "img_city_country",
+                   img.thumbnail_sha256::bytea AS "img_thumbnail_sha256",
+                   img.thumbnail_width::integer AS "img_thumbnail_width?",
+                   img.thumbnail_height::integer AS "img_thumbnail_height?",
+                   img.thumbnail_byte_size::bigint AS "img_thumbnail_byte_size?",
+                   img.thumbnail_content_type::text AS "img_thumbnail_content_type",
+                   img.full_sha256::bytea AS "img_full_sha256",
+                   img.full_width::integer AS "img_full_width?",
+                   img.full_height::integer AS "img_full_height?",
+                   img.full_byte_size::bigint AS "img_full_byte_size?",
+                   img.full_content_type::text AS "img_full_content_type"
+              FROM found f
+              LEFT JOIN listed l ON true
+              LEFT JOIN LATERAL (
+                  SELECT fi.position, fi.thumbnail_sha256, fi.thumbnail_width,
+                         fi.thumbnail_height, fi.thumbnail_byte_size,
+                         fi.thumbnail_content_type, fi.full_sha256, fi.full_width,
+                         fi.full_height, fi.full_byte_size, fi.full_content_type,
+                         fic.image_collection_id, fic.kind, fic.collection_id,
+                         fic.designer_id, fic.designer_name, fic.season_year,
+                         fic.season_term, fic.category, fic.gender, fic.city_id,
+                         fic.city_name, fic.city_country
+                    FROM feed_image fi
+                    JOIN feed_image_collection fic
+                      ON fic.image_collection_id = fi.image_collection_id
+                   WHERE fi.image_id = l.cover_id
+                   OFFSET 0
+              ) img ON true
+             ORDER BY l.season_year DESC, l.season_term DESC, l.id DESC
             "#,
             id.get()
         )
-        .fetch_optional(&mut *self.connection().await?)
-        .await
-        .map_err(Error::database(format!("reading Designer {id}")))?;
-        let Some(designer) = designer else {
-            return Ok(None);
-        };
-        let cover = designer.cover_id.map(ImageId::new);
-
-        let rows = sqlx::query!(
-            r#"
-            WITH RECURSIVE designers (id) AS (
-                SELECT $1::bigint
-                UNION
-                SELECT d.id
-                  FROM designer d
-                  JOIN designers ON d.merged_into_id = designers.id
-            ),
-            collections (id, merged_into_id) AS (
-                SELECT c.id, c.merged_into_id
-                  FROM collection c
-                 WHERE c.designer_id IN (SELECT id FROM designers)
-                UNION
-                SELECT c.id, c.merged_into_id
-                  FROM collection c
-                  JOIN collections ch ON c.id = ch.merged_into_id
-            )
-            SELECT c.id AS "id!",
-                   c.season_year::smallint AS "season_year!",
-                   c.season_term AS "season_term!: SeasonTerm",
-                   c.category AS "category!: Category",
-                   c.gender AS "gender!: Gender",
-                   ct.id AS "city_id?",
-                   ct.name::text AS "city_name",
-                   ct.country::text AS "city_country",
-                   collection_cover(c.id) AS "cover_id?"
-              FROM collections ch
-              JOIN collection c ON c.id = ch.id AND c.merged_into_id IS NULL
-              LEFT JOIN collection_city cc ON cc.collection_id = c.id
-              LEFT JOIN city ct ON ct.id = cc.city_id
-             WHERE collection_visible(c.id)
-             ORDER BY c.season_year DESC, c.season_term DESC, c.id DESC
-            "#,
-            designer.id
-        )
         .fetch_all(&mut *self.connection().await?)
         .await
-        .map_err(Error::database(format!(
-            "reading Designer {}'s Collections",
-            designer.id
-        )))?;
+        .map_err(Error::database(format!("reading Designer {id}")))?;
+        let Some(first) = rows.first() else {
+            return Ok(None);
+        };
 
         let designer = Designer {
-            id: DesignerId::new(designer.id),
-            name: designer.name,
+            id: DesignerId::new(first.designer_id),
+            name: first.designer_name.clone(),
         };
-        let collections = rows
-            .into_iter()
-            .map(|row| CatalogueCollection {
-                id: CollectionId::new(row.id),
+        let mut collections = Vec::with_capacity(rows.len());
+        let mut cover_images = Vec::new();
+        for row in rows {
+            let (Some(id), Some(year), Some(term), Some(category), Some(gender)) = (
+                row.id,
+                row.season_year,
+                row.season_term,
+                row.category,
+                row.gender,
+            ) else {
+                continue;
+            };
+            collections.push(CatalogueCollection {
+                id: CollectionId::new(id),
                 designer: designer.clone(),
-                season: Season {
-                    year: row.season_year,
-                    term: row.season_term,
-                },
-                category: row.category,
-                gender: row.gender,
+                season: Season { year, term },
+                category,
+                gender,
                 city: city(row.city_id, row.city_name, row.city_country),
                 cover: row.cover_id.map(ImageId::new),
-            })
-            .collect();
+            });
+            // The Cover's item. A Cover whose stored rows are missing has no
+            // item, as a Cover that the Image read left out never had.
+            if let Some(image) = row.cover_id.and_then(|id| {
+                Some(ImageRow {
+                    id,
+                    position: row.img_position?,
+                    image_collection_id: row.img_image_collection_id?,
+                    image_collection_kind: row.img_kind?,
+                    collection_id: row.img_collection_id?,
+                    designer_id: row.img_designer_id?,
+                    designer_name: row.img_designer_name?,
+                    season_year: row.img_season_year?,
+                    season_term: row.img_season_term?,
+                    category: row.img_category?,
+                    gender: row.img_gender?,
+                    city_id: row.img_city_id,
+                    city_name: row.img_city_name,
+                    city_country: row.img_city_country,
+                    thumbnail_sha256: row.img_thumbnail_sha256?,
+                    thumbnail_width: row.img_thumbnail_width?,
+                    thumbnail_height: row.img_thumbnail_height?,
+                    thumbnail_byte_size: row.img_thumbnail_byte_size?,
+                    thumbnail_content_type: row.img_thumbnail_content_type?,
+                    full_sha256: row.img_full_sha256?,
+                    full_width: row.img_full_width?,
+                    full_height: row.img_full_height?,
+                    full_byte_size: row.img_full_byte_size?,
+                    full_content_type: row.img_full_content_type?,
+                })
+            }) {
+                cover_images.push(image_from_row(image));
+            }
+        }
+        let cover = collections.iter().find_map(|collection| collection.cover);
         Ok(Some(DesignerWithCollections {
             designer,
             cover,
             collections,
+            cover_images,
         }))
     }
 
@@ -941,7 +1056,7 @@ impl Storage {
         }
 
         let mut rows = self
-            .catalogue_image_rows(Some(image_collection), None, after, limit + 1)
+            .catalogue_image_rows(image_collection, after, limit + 1)
             .await?;
         let has_more = rows.len() as i64 > limit;
         if has_more {
@@ -968,9 +1083,7 @@ impl Storage {
     ///
     /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn catalogue_image(&self, id: ImageId) -> Result<Option<CatalogueImage>, Error> {
-        let mut rows = self
-            .catalogue_image_rows(None, Some(std::slice::from_ref(&id)), None, 1)
-            .await?;
+        let mut rows = self.image_rows_by_id(std::slice::from_ref(&id)).await?;
         Ok(rows.pop().map(image_from_row))
     }
 
@@ -1412,24 +1525,67 @@ impl Storage {
     ///
     /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn catalogue_images(&self, ids: &[ImageId]) -> Result<Vec<CatalogueImage>, Error> {
-        let rows = self
-            .catalogue_image_rows(None, Some(ids), None, ids.len() as i64)
-            .await?;
+        let rows = self.image_rows_by_id(ids).await?;
         Ok(rows.into_iter().map(image_from_row).collect())
     }
 
-    /// The Image rows both reads share: the Image Collection filter selects a
-    /// list, the Image filter one or more Images, and `after` pages a list.
-    /// The Image rows both reads share: the Image Collection filter selects a
-    /// list, the Image filter one or more Images, and `after` pages a list.
+    /// The Image rows of the given ids, from 0032's stored rows: an Image has a
+    /// `feed_image` row exactly when it has both Renditions and is not Hidden,
+    /// and its Image Collection a `feed_image_collection` row exactly when it
+    /// and its Collection and Designer are visible, so the join is the
+    /// visibility rule and the two Renditions the Image shows. Each Image costs
+    /// one probe of each table, in `position`, `id` order.
+    async fn image_rows_by_id(&self, ids: &[ImageId]) -> Result<Vec<ImageRow>, Error> {
+        let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
+        sqlx::query_as!(
+            ImageRow,
+            r#"
+            SELECT
+                   fi.image_id AS "id!",
+                   fi.position::integer AS "position!",
+                   fic.image_collection_id AS "image_collection_id!",
+                   fic.kind AS "image_collection_kind!: ImageCollectionKind",
+                   fic.collection_id AS "collection_id!",
+                   fic.designer_id AS "designer_id!",
+                   fic.designer_name::text AS "designer_name!",
+                   fic.season_year::smallint AS "season_year!",
+                   fic.season_term AS "season_term!: SeasonTerm",
+                   fic.category AS "category!: Category",
+                   fic.gender AS "gender!: Gender",
+                   fic.city_id AS "city_id?",
+                   fic.city_name::text AS "city_name",
+                   fic.city_country::text AS "city_country",
+                   fi.thumbnail_sha256::bytea AS "thumbnail_sha256!",
+                   fi.thumbnail_width::integer AS "thumbnail_width!",
+                   fi.thumbnail_height::integer AS "thumbnail_height!",
+                   fi.thumbnail_byte_size::bigint AS "thumbnail_byte_size!",
+                   fi.thumbnail_content_type::text AS "thumbnail_content_type!",
+                   fi.full_sha256::bytea AS "full_sha256!",
+                   fi.full_width::integer AS "full_width!",
+                   fi.full_height::integer AS "full_height!",
+                   fi.full_byte_size::bigint AS "full_byte_size!",
+                   fi.full_content_type::text AS "full_content_type!"
+              FROM feed_image fi
+              JOIN feed_image_collection fic
+                ON fic.image_collection_id = fi.image_collection_id
+             WHERE fi.image_id = ANY($1::bigint[])
+             ORDER BY fi.position, fi.image_id
+            "#,
+            &ids
+        )
+        .fetch_all(&mut *self.connection().await?)
+        .await
+        .map_err(Error::database("reading Images by id"))
+    }
+
+    /// One Image Collection's Image rows, after `after`, with the shared
+    /// statement that reads them from the base tables.
     async fn catalogue_image_rows(
         &self,
-        image_collection: Option<ImageCollectionId>,
-        images: Option<&[ImageId]>,
+        image_collection: ImageCollectionId,
         after: Option<&ImagePosition>,
         limit: i64,
     ) -> Result<Vec<ImageRow>, Error> {
-        let images: Option<Vec<i64>> = images.map(|ids| ids.iter().map(|id| id.get()).collect());
         sqlx::query_as!(
             ImageRow,
             r#"
@@ -1456,8 +1612,7 @@ impl Storage {
                   JOIN rendition rf
                     ON rf.image_id = i.id AND rf.kind = 'full'::rendition_kind
                   JOIN stored_object sf ON sf.sha256 = rf.sha256
-                 WHERE ($1::bigint IS NULL OR ic.id = $1::bigint)
-                   AND ($5::bigint[] IS NULL OR i.id = ANY($5))
+                 WHERE ic.id = $1::bigint
                    AND image_visible(i.id)
                    AND ($2::integer IS NULL
                         OR (i.position, i.id) > ($2::integer, $3::bigint))
@@ -1521,11 +1676,10 @@ impl Storage {
               LEFT JOIN city ct ON ct.id = cc.city_id
              ORDER BY p.position, p.id
             "#,
-            image_collection.map(ImageCollectionId::get),
+            image_collection.get(),
             after.map(|position| position.position),
             after.map(|position| position.id.get()),
-            limit,
-            images.as_deref()
+            limit
         )
         .fetch_all(&mut *self.connection().await?)
         .await
