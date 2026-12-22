@@ -507,8 +507,11 @@ impl Storage {
         // (0031) by the requested id: a row exists exactly when the Designer is
         // visible. The Collections are the survivors of the Collections of the
         // survivor's merged tree, walked through collection_designer_id_idx and
-        // collection_pkey with the columns carried along, and kept when
-        // visible_collection (0031) has their row. Every probe is a LATERAL with
+        // collection_pkey with the columns carried along. A survivor is visible
+        // when it has a Cover row, because 0028 stores a Cover only for a
+        // visible Collection, and otherwise when visible_collection (0031) has
+        // its row, so the second probe is paid only by a Collection without a
+        // Cover. Every probe is a LATERAL with
         // OFFSET 0, the fence 0029 uses: a recursive CTE's row count is a guess,
         // and without the fence the planner hashes whole tables instead. The
         // Designer's Cover is the Cover of its newest Collection that has one,
@@ -517,6 +520,9 @@ impl Storage {
         // is read from 0032's stored rows in the same statement, one probe of
         // feed_image and one of feed_image_collection: an Image has both rows
         // exactly when it is visible and has both Renditions, as a Cover is.
+        // That row also carries the survivor Collection's City (0032), so the
+        // City is read from collection_city and city only for a Collection
+        // whose Cover item is missing.
         let rows = sqlx::query!(
             r#"
             WITH RECURSIVE
@@ -564,24 +570,23 @@ impl Storage {
                 ),
                 listed AS (
                     SELECT ch.id, ch.season_year, ch.season_term, ch.category, ch.gender,
-                           ct.id AS city_id, ct.name AS city_name,
-                           ct.country AS city_country,
-                           collection_cover(ch.id) AS cover_id
+                           cv.image_id AS cover_id
                       FROM collections ch
-                     CROSS JOIN LATERAL (
-                         SELECT vc.collection_id
-                           FROM visible_collection vc
-                          WHERE vc.collection_id = ch.id
-                          OFFSET 0
-                     ) vc
                       LEFT JOIN LATERAL (
-                         SELECT ct.id, ct.name, ct.country
-                           FROM collection_city cc
-                           JOIN city ct ON ct.id = cc.city_id
+                         SELECT cc.image_id
+                           FROM collection_cover cc
                           WHERE cc.collection_id = ch.id
                           OFFSET 0
-                     ) ct ON true
+                     ) cv ON true
+                      LEFT JOIN LATERAL (
+                         SELECT true AS visible
+                           FROM visible_collection vc
+                          WHERE vc.collection_id = ch.id
+                            AND cv.image_id IS NULL
+                          OFFSET 0
+                     ) vc ON true
                      WHERE ch.merged_into_id IS NULL
+                       AND (cv.image_id IS NOT NULL OR vc.visible)
                 )
             SELECT f.id AS "designer_id!",
                    f.name AS "designer_name!",
@@ -590,9 +595,9 @@ impl Storage {
                    l.season_term AS "season_term?: SeasonTerm",
                    l.category AS "category?: Category",
                    l.gender AS "gender?: Gender",
-                   l.city_id AS "city_id?",
-                   l.city_name::text AS "city_name",
-                   l.city_country::text AS "city_country",
+                   COALESCE(img.city_id, ct.id) AS "city_id?",
+                   COALESCE(img.city_name, ct.name)::text AS "city_name",
+                   COALESCE(img.city_country, ct.country)::text AS "city_country",
                    l.cover_id AS "cover_id?",
                    img.position::integer AS "img_position?",
                    img.image_collection_id AS "img_image_collection_id?",
@@ -634,6 +639,15 @@ impl Storage {
                    WHERE fi.image_id = l.cover_id
                    OFFSET 0
               ) img ON true
+              LEFT JOIN LATERAL (
+                  SELECT ct.id, ct.name, ct.country
+                    FROM collection_city cc
+                    JOIN city ct ON ct.id = cc.city_id
+                   WHERE cc.collection_id = l.id
+                     AND l.id IS NOT NULL
+                     AND img.image_collection_id IS NULL
+                   OFFSET 0
+              ) ct ON true
              ORDER BY l.season_year DESC, l.season_term DESC, l.id DESC
             "#,
             id.get()

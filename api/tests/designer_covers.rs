@@ -7,7 +7,7 @@ mod harness;
 
 use harness::{
     Api, TestEnv, designer_search_page, designers_page, fresh_env, hide_collection, hide_image,
-    hide_image_collection, seed_client, seed_collection, seed_designer, seed_image_at,
+    hide_image_collection, seed_city, seed_client, seed_collection, seed_designer, seed_image_at,
     seed_image_collection, seed_merged_designer,
 };
 use reqwest::StatusCode;
@@ -219,6 +219,65 @@ async fn a_designer_detail_reads_its_covers_in_one_statement() {
         );
     }
     assert_eq!(detail["cover"], collections[0]["cover"]);
+}
+
+#[tokio::test]
+async fn a_collection_with_a_cover_keeps_its_city_and_hiding_it_removes_it_at_once() {
+    let env = fresh_env().await;
+    seed_client(&env, "browser", KEY).await;
+    let chanel = seed_designer(&env, "Chanel").await;
+    let paris = seed_city(&env, "France", "Paris").await;
+    let london = seed_city(&env, "United Kingdom", "London").await;
+    // One Collection with a City and a Cover, one with a City and no Cover.
+    let covered = seed_collection(
+        &env,
+        chanel,
+        2026,
+        "spring_summer",
+        "ready_to_wear",
+        "women",
+        Some(paris),
+    )
+    .await;
+    let image_collection = seed_image_collection(&env, covered, "runway", "chanel-city").await;
+    let image = seed_image_at(&env, image_collection, "chanel-city", 0, true).await;
+    store(&env, image, "chanel-city").await;
+    let bare = seed_collection(
+        &env,
+        chanel,
+        2025,
+        "cruise",
+        "ready_to_wear",
+        "women",
+        Some(london),
+    )
+    .await;
+    let api = Api::start(&env, &[]).await;
+
+    let detail = designer_detail(&api, chanel).await;
+    let collections = detail["collections"].as_array().expect("the Collections");
+    assert_eq!(collections.len(), 2);
+    assert_eq!(collections[0]["id"], covered);
+    assert_eq!(collections[0]["city"]["name"], "Paris");
+    assert_eq!(collections[0]["cover"]["id"], image);
+    assert_eq!(collections[1]["id"], bare);
+    assert_eq!(collections[1]["city"]["name"], "London");
+    assert_eq!(collections[1]["cover"], Value::Null);
+
+    hide_collection(&env, covered).await;
+    let detail = designer_detail(&api, chanel).await;
+    let ids: Vec<&Value> = detail["collections"]
+        .as_array()
+        .expect("the Collections")
+        .iter()
+        .map(|collection| &collection["id"])
+        .collect();
+    assert_eq!(
+        ids,
+        [&Value::from(bare)],
+        "a Hidden Collection with a Cover is gone"
+    );
+    assert_eq!(detail["cover"], Value::Null);
 }
 
 #[tokio::test]
