@@ -993,7 +993,7 @@ impl Storage {
         }
 
         let mut rows = self
-            .catalogue_image_rows(image_collection, after, limit + 1)
+            .catalogue_image_rows(Some(image_collection), None, after, limit + 1)
             .await?;
         let has_more = rows.len() as i64 > limit;
         if has_more {
@@ -1020,7 +1020,9 @@ impl Storage {
     ///
     /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn catalogue_image(&self, id: ImageId) -> Result<Option<CatalogueImage>, Error> {
-        let mut rows = self.image_rows_by_id(std::slice::from_ref(&id)).await?;
+        let mut rows = self
+            .catalogue_image_rows(None, Some(std::slice::from_ref(&id)), None, 1)
+            .await?;
         Ok(rows.pop().map(image_from_row))
     }
 
@@ -1462,67 +1464,24 @@ impl Storage {
     ///
     /// Returns [`Error::Database`] when the rows cannot be read.
     pub async fn catalogue_images(&self, ids: &[ImageId]) -> Result<Vec<CatalogueImage>, Error> {
-        let rows = self.image_rows_by_id(ids).await?;
+        let rows = self
+            .catalogue_image_rows(None, Some(ids), None, ids.len() as i64)
+            .await?;
         Ok(rows.into_iter().map(image_from_row).collect())
     }
 
-    /// The Image rows of the given ids, from 0032's stored rows: an Image has a
-    /// `feed_image` row exactly when it has both Renditions and is not Hidden,
-    /// and its Image Collection a `feed_image_collection` row exactly when it
-    /// and its Collection and Designer are visible, so the join is the
-    /// visibility rule and the two Renditions the Image shows. Each Image costs
-    /// one probe of each table, in `position`, `id` order.
-    async fn image_rows_by_id(&self, ids: &[ImageId]) -> Result<Vec<ImageRow>, Error> {
-        let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
-        sqlx::query_as!(
-            ImageRow,
-            r#"
-            SELECT
-                   fi.image_id AS "id!",
-                   fi.position::integer AS "position!",
-                   fic.image_collection_id AS "image_collection_id!",
-                   fic.kind AS "image_collection_kind!: ImageCollectionKind",
-                   fic.collection_id AS "collection_id!",
-                   fic.designer_id AS "designer_id!",
-                   fic.designer_name::text AS "designer_name!",
-                   fic.season_year::smallint AS "season_year!",
-                   fic.season_term AS "season_term!: SeasonTerm",
-                   fic.category AS "category!: Category",
-                   fic.gender AS "gender!: Gender",
-                   fic.city_id AS "city_id?",
-                   fic.city_name::text AS "city_name",
-                   fic.city_country::text AS "city_country",
-                   fi.thumbnail_sha256::bytea AS "thumbnail_sha256!",
-                   fi.thumbnail_width::integer AS "thumbnail_width!",
-                   fi.thumbnail_height::integer AS "thumbnail_height!",
-                   fi.thumbnail_byte_size::bigint AS "thumbnail_byte_size!",
-                   fi.thumbnail_content_type::text AS "thumbnail_content_type!",
-                   fi.full_sha256::bytea AS "full_sha256!",
-                   fi.full_width::integer AS "full_width!",
-                   fi.full_height::integer AS "full_height!",
-                   fi.full_byte_size::bigint AS "full_byte_size!",
-                   fi.full_content_type::text AS "full_content_type!"
-              FROM feed_image fi
-              JOIN feed_image_collection fic
-                ON fic.image_collection_id = fi.image_collection_id
-             WHERE fi.image_id = ANY($1::bigint[])
-             ORDER BY fi.position, fi.image_id
-            "#,
-            &ids
-        )
-        .fetch_all(&mut *self.connection().await?)
-        .await
-        .map_err(Error::database("reading Images by id"))
-    }
-
-    /// One Image Collection's Image rows, after `after`, with the shared
-    /// statement that reads them from the base tables.
+    /// The Image rows both reads share: the Image Collection filter selects a
+    /// list, the Image filter one or more Images, and `after` pages a list.
+    /// The Image rows both reads share: the Image Collection filter selects a
+    /// list, the Image filter one or more Images, and `after` pages a list.
     async fn catalogue_image_rows(
         &self,
-        image_collection: ImageCollectionId,
+        image_collection: Option<ImageCollectionId>,
+        images: Option<&[ImageId]>,
         after: Option<&ImagePosition>,
         limit: i64,
     ) -> Result<Vec<ImageRow>, Error> {
+        let images: Option<Vec<i64>> = images.map(|ids| ids.iter().map(|id| id.get()).collect());
         sqlx::query_as!(
             ImageRow,
             r#"
@@ -1549,7 +1508,8 @@ impl Storage {
                   JOIN rendition rf
                     ON rf.image_id = i.id AND rf.kind = 'full'::rendition_kind
                   JOIN stored_object sf ON sf.sha256 = rf.sha256
-                 WHERE ic.id = $1::bigint
+                 WHERE ($1::bigint IS NULL OR ic.id = $1::bigint)
+                   AND ($5::bigint[] IS NULL OR i.id = ANY($5))
                    AND image_visible(i.id)
                    AND ($2::integer IS NULL
                         OR (i.position, i.id) > ($2::integer, $3::bigint))
@@ -1613,10 +1573,11 @@ impl Storage {
               LEFT JOIN city ct ON ct.id = cc.city_id
              ORDER BY p.position, p.id
             "#,
-            image_collection.get(),
+            image_collection.map(ImageCollectionId::get),
             after.map(|position| position.position),
             after.map(|position| position.id.get()),
-            limit
+            limit,
+            images.as_deref()
         )
         .fetch_all(&mut *self.connection().await?)
         .await

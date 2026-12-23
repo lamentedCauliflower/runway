@@ -275,6 +275,26 @@ async fn every_response_on_both_routers_is_measured_and_logged() {
     )
     .await;
 
+    // The Designer's detail. The first statement with an enum column on a
+    // connection looks the enum types up, which adds a statement and Database
+    // Time that overlaps its own, so a Designer's detail (the seeded Designer
+    // is the first, id 1; its own status and so its own log line) warms the
+    // connection, and the unknown Designer's 404 is then measured with its two
+    // statements.
+    client
+        .get(api.url("/v1/designers/1"))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .expect("warm the connection");
+    let response = client
+        .get(api.url("/v1/designers/999999"))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .expect("GET an unknown Designer");
+    check_response(&api, response, "api", "GET", "/v1/designers/{id}", 404).await;
+
     // An Admin Console page.
     let response = client
         .get(api.admin_url("/sign-in"))

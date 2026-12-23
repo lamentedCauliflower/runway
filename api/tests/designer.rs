@@ -256,6 +256,43 @@ async fn a_rename_of_the_survivor_shows_on_the_next_request_through_every_merged
     assert_eq!(name(deeper).await, "House of Chanel");
 }
 
+#[tokio::test]
+async fn a_rename_that_overlaps_a_merge_leaves_no_stale_name() {
+    let env = fresh_env().await;
+    let survivor = seed_designer(&env, "Chanel").await;
+    let other = seed_designer(&env, "Chanel Paris").await;
+
+    // The Merge is open and holds its tree's lock; the rename starts, and its
+    // trigger must wait for the Merge instead of missing the rows it wrote.
+    let mut merge = env.pool.begin().await.expect("begin the Merge");
+    sqlx::query("UPDATE designer SET merged_into_id = $1 WHERE id = $2")
+        .bind(survivor)
+        .bind(other)
+        .execute(&mut *merge)
+        .await
+        .expect("merge the Designer");
+    let pool = env.pool.clone();
+    let rename = tokio::spawn(async move {
+        sqlx::query("UPDATE designer SET name = 'House of Chanel' WHERE id = $1")
+            .bind(survivor)
+            .execute(&pool)
+            .await
+            .expect("rename the survivor");
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    merge.commit().await.expect("commit the Merge");
+    rename.await.expect("the rename finishes");
+
+    let name: String = sqlx::query_scalar(
+        "SELECT survivor_name::text FROM visible_designer WHERE designer_id = $1",
+    )
+    .bind(other)
+    .fetch_one(&env.pool)
+    .await
+    .expect("the merged Designer's row");
+    assert_eq!(name, "House of Chanel");
+}
+
 /// The ids of the Collections in a Designer's detail, in order.
 fn collection_ids(body: &Value) -> Vec<i64> {
     body["collections"]
