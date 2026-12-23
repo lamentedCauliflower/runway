@@ -427,6 +427,193 @@ async fn hidden_and_unknown_images_and_image_collections_answer_404() {
     }
 }
 
+/// The Image Collection's first page, with the `Server-Timing` header's
+/// statement count and the ids of its items.
+async fn first_page_statements(api: &Api, image_collection: i64) -> (u64, Vec<i64>) {
+    let response = client()
+        .get(api.url(&format!("/v1/image-collections/{image_collection}/images")))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .expect("GET an Image Collection's Images");
+    assert_eq!(response.status(), StatusCode::OK);
+    let timing = response
+        .headers()
+        .get("server-timing")
+        .expect("Server-Timing")
+        .to_str()
+        .expect("ASCII")
+        .to_string();
+    let statements = timing
+        .split("desc=\"")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("{timing:?} names its statements"));
+    let page: Value = response.json().await.expect("a JSON page of Images");
+    let ids = page["items"]
+        .as_array()
+        .expect("a list of items")
+        .iter()
+        .map(|item| item["id"].as_i64().expect("an id"))
+        .collect();
+    (statements, ids)
+}
+
+#[tokio::test]
+async fn a_page_is_one_statement_and_an_empty_one_is_not_a_404() {
+    let env = fresh_env().await;
+    seed_client(&env, "browser", KEY).await;
+    let chanel = seed_designer(&env, "Chanel").await;
+    let collection = seed_collection(
+        &env,
+        chanel,
+        2027,
+        "spring_summer",
+        "ready_to_wear",
+        "women",
+        None,
+    )
+    .await;
+    let image_collection = seed_image_collection(&env, collection, "runway", "runway-1").await;
+    let empty = seed_image_collection(&env, collection, "details", "details-1").await;
+    let only_incomplete = seed_image_collection(&env, collection, "lookbook", "lookbook-1").await;
+    seed_stored_image(&env, only_incomplete, "full-only", 0, true, false).await;
+    let first = seed_stored_image(&env, image_collection, "image-1", 0, true, true).await;
+    let second = seed_stored_image(&env, image_collection, "image-2", 1, true, true).await;
+
+    let api = Api::start(&env, &[]).await;
+
+    // The first statement with an enum column on a connection looks the enum
+    // types up, which adds a statement: warm the connection first.
+    first_page_statements(&api, image_collection).await;
+    let (statements, ids) = first_page_statements(&api, image_collection).await;
+    assert_eq!(ids, vec![first.id, second.id]);
+    assert_eq!(
+        statements, 2,
+        "the API key check and one statement for the page"
+    );
+
+    // Visible, with no servable Image: an empty page, not a 404.
+    for id in [empty, only_incomplete] {
+        let page = image_page(&api, id, 25, None).await;
+        assert_eq!(page, json!({"items": [], "next_cursor": null}), "{id}");
+    }
+
+    // A cursor that has run past the last Image is an empty page too.
+    let page = image_page(&api, image_collection, 1, None).await;
+    let cursor = page["next_cursor"].as_str().expect("a second page follows");
+    let page = image_page(&api, image_collection, 1, Some(cursor)).await;
+    assert_eq!(page["items"][0]["id"], second.id);
+    assert!(page["next_cursor"].is_null());
+    hide_image(&env, second.id).await;
+    let page = image_page(&api, image_collection, 1, Some(cursor)).await;
+    assert_eq!(page, json!({"items": [], "next_cursor": null}));
+}
+
+#[tokio::test]
+async fn a_hide_unhide_merge_unmerge_or_rename_shows_in_the_next_list() {
+    let env = fresh_env().await;
+    seed_client(&env, "browser", KEY).await;
+    let chanel = seed_designer(&env, "Chanel").await;
+    let dior = seed_designer(&env, "Dior").await;
+    let spring = seed_collection(
+        &env,
+        chanel,
+        2027,
+        "spring_summer",
+        "ready_to_wear",
+        "women",
+        None,
+    )
+    .await;
+    let autumn = seed_collection(
+        &env,
+        dior,
+        2026,
+        "fall_winter",
+        "ready_to_wear",
+        "women",
+        None,
+    )
+    .await;
+    let image_collection = seed_image_collection(&env, spring, "runway", "runway-1").await;
+    let first = seed_stored_image(&env, image_collection, "image-1", 0, true, true).await;
+    let second = seed_stored_image(&env, image_collection, "image-2", 1, true, true).await;
+    let api = Api::start(&env, &[]).await;
+
+    let item = |page: &Value| {
+        let collection = &page["items"][0]["collection"];
+        (
+            collection["id"].as_i64().expect("a Collection id"),
+            collection["designer"]["name"]
+                .as_str()
+                .expect("a Designer name")
+                .to_string(),
+            collection["season"]["year"].as_i64().expect("a year"),
+        )
+    };
+    let page = image_page(&api, image_collection, 25, None).await;
+    assert_eq!(item(&page), (spring, "Chanel".to_string(), 2027));
+
+    // A rename.
+    sqlx::query("UPDATE designer SET name = 'Chanel No. 5' WHERE id = $1")
+        .bind(chanel)
+        .execute(&env.pool)
+        .await
+        .expect("rename the Designer");
+    let page = image_page(&api, image_collection, 25, None).await;
+    assert_eq!(item(&page), (spring, "Chanel No. 5".to_string(), 2027));
+
+    // A Merge shows its survivor's Collection, Designer and Season; an Unmerge
+    // takes it back.
+    sqlx::query("UPDATE collection SET merged_into_id = $1 WHERE id = $2")
+        .bind(autumn)
+        .bind(spring)
+        .execute(&env.pool)
+        .await
+        .expect("merge the Collection");
+    let page = image_page(&api, image_collection, 25, None).await;
+    assert_eq!(item(&page), (autumn, "Dior".to_string(), 2026));
+    sqlx::query("UPDATE collection SET merged_into_id = NULL WHERE id = $1")
+        .bind(spring)
+        .execute(&env.pool)
+        .await
+        .expect("unmerge the Collection");
+    let page = image_page(&api, image_collection, 25, None).await;
+    assert_eq!(item(&page), (spring, "Chanel No. 5".to_string(), 2027));
+
+    // A Hide of one Image, then of the Image Collection, then their Unhides.
+    hide_image(&env, first.id).await;
+    assert_eq!(paged_ids(&api, image_collection, 25).await, vec![second.id]);
+    sqlx::query("DELETE FROM image_hidden WHERE image_id = $1")
+        .bind(first.id)
+        .execute(&env.pool)
+        .await
+        .expect("unhide the Image");
+    assert_eq!(
+        paged_ids(&api, image_collection, 25).await,
+        vec![first.id, second.id]
+    );
+    hide_image_collection(&env, image_collection).await;
+    let response = client()
+        .get(api.url(&format!("/v1/image-collections/{image_collection}/images")))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .expect("GET a Hidden Image Collection's Images");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    sqlx::query("DELETE FROM image_collection_hidden WHERE image_collection_id = $1")
+        .bind(image_collection)
+        .execute(&env.pool)
+        .await
+        .expect("unhide the Image Collection");
+    assert_eq!(
+        paged_ids(&api, image_collection, 25).await,
+        vec![first.id, second.id]
+    );
+}
+
 #[tokio::test]
 async fn the_document_declares_the_image_routes_and_shape() {
     let env = fresh_env().await;

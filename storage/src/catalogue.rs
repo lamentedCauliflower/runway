@@ -970,6 +970,13 @@ impl Storage {
     /// Collection is unknown or Hidden, so its list answers 404. An Image its
     /// Source no longer lists is still returned.
     ///
+    /// A page is one statement over 0032's stored rows: the Image Collection's
+    /// `feed_image_collection` row, which exists exactly when the Image
+    /// Collection is visible, and a range of `feed_image_page_idx` (0036) from
+    /// the cursor, `limit + 1` rows of it, read from the index alone. A page
+    /// with no row is empty or 404, and only then does a second statement tell
+    /// which.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Database`] when the rows cannot be read.
@@ -979,22 +986,71 @@ impl Storage {
         after: Option<&ImagePosition>,
         limit: i64,
     ) -> Result<Option<ImagePage>, Error> {
-        let visible = sqlx::query_scalar!(
-            r#"SELECT image_collection_visible($1) AS "visible!""#,
-            image_collection.get()
+        // Every Image sorts after (i32::MIN, i64::MIN), so the first page needs
+        // no `IS NULL` branch that would keep the range from bounding the index.
+        let (after_position, after_id) = after.map_or((i32::MIN, i64::MIN), |after| {
+            (after.position, after.id.get())
+        });
+        let mut rows = sqlx::query_as!(
+            ImageRow,
+            r#"
+            SELECT fi.image_id AS "id!",
+                   fi.position::integer AS "position!",
+                   fic.image_collection_id AS "image_collection_id!",
+                   fic.kind AS "image_collection_kind!: ImageCollectionKind",
+                   fic.collection_id AS "collection_id!",
+                   fic.designer_id AS "designer_id!",
+                   fic.designer_name::text AS "designer_name!",
+                   fic.season_year::smallint AS "season_year!",
+                   fic.season_term AS "season_term!: SeasonTerm",
+                   fic.category AS "category!: Category",
+                   fic.gender AS "gender!: Gender",
+                   fic.city_id AS "city_id?",
+                   fic.city_name::text AS "city_name",
+                   fic.city_country::text AS "city_country",
+                   fi.thumbnail_sha256::bytea AS "thumbnail_sha256!",
+                   fi.thumbnail_width::integer AS "thumbnail_width!",
+                   fi.thumbnail_height::integer AS "thumbnail_height!",
+                   fi.thumbnail_byte_size::bigint AS "thumbnail_byte_size!",
+                   fi.thumbnail_content_type::text AS "thumbnail_content_type!",
+                   fi.full_sha256::bytea AS "full_sha256!",
+                   fi.full_width::integer AS "full_width!",
+                   fi.full_height::integer AS "full_height!",
+                   fi.full_byte_size::bigint AS "full_byte_size!",
+                   fi.full_content_type::text AS "full_content_type!"
+              FROM feed_image fi
+              JOIN feed_image_collection fic
+                ON fic.image_collection_id = fi.image_collection_id
+             WHERE fi.image_collection_id = (SELECT $1::bigint)
+               AND (fi.position, fi.image_id)
+                   > ((SELECT $2::integer), (SELECT $3::bigint))
+             ORDER BY fi.position, fi.image_id
+             LIMIT (SELECT $4::bigint)
+            "#,
+            image_collection.get(),
+            after_position,
+            after_id,
+            limit + 1
         )
-        .fetch_one(&mut *self.connection().await?)
+        .fetch_all(&mut *self.connection().await?)
         .await
-        .map_err(Error::database(format!(
-            "reading Image Collection {image_collection}'s visibility"
-        )))?;
-        if !visible {
-            return Ok(None);
+        .map_err(Error::database("reading a page of Images"))?;
+
+        if rows.is_empty() {
+            let visible = sqlx::query_scalar!(
+                r#"SELECT image_collection_visible($1) AS "visible!""#,
+                image_collection.get()
+            )
+            .fetch_one(&mut *self.connection().await?)
+            .await
+            .map_err(Error::database(format!(
+                "reading Image Collection {image_collection}'s visibility"
+            )))?;
+            if !visible {
+                return Ok(None);
+            }
         }
 
-        let mut rows = self
-            .catalogue_image_rows(Some(image_collection), None, after, limit + 1)
-            .await?;
         let has_more = rows.len() as i64 > limit;
         if has_more {
             rows.truncate(limit as usize);
@@ -1470,10 +1526,10 @@ impl Storage {
         Ok(rows.into_iter().map(image_from_row).collect())
     }
 
-    /// The Image rows both reads share: the Image Collection filter selects a
-    /// list, the Image filter one or more Images, and `after` pages a list.
-    /// The Image rows both reads share: the Image Collection filter selects a
-    /// list, the Image filter one or more Images, and `after` pages a list.
+    /// The Image rows the Image detail and the batch share, read from the base
+    /// tables: the Image filter selects one or more Images. The Image
+    /// Collection filter and `after` are for a list; the Image Collection's own
+    /// list reads 0032's stored rows instead and no longer passes them.
     async fn catalogue_image_rows(
         &self,
         image_collection: Option<ImageCollectionId>,

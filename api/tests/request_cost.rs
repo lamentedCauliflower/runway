@@ -254,11 +254,18 @@ async fn every_response_on_both_routers_is_measured_and_logged() {
         .expect("GET an unknown path");
     check_response(&api, response, "api", "GET", "/v1/no-such-route", 404).await;
 
-    // A matched route logs its MatchedPath template. This one is an unknown
-    // Image Collection, whose statement returns no enum column: the first
-    // statement that does on a new connection makes sqlx look the enum types
-    // up, which adds a statement and Database Time that overlaps its own, so a
-    // Designer's detail would count `db` over `total` here.
+    // A matched route logs its MatchedPath template. The first statement with
+    // an enum column on a connection looks the enum types up, which adds a
+    // statement and Database Time that overlaps its own, so a Designer's detail
+    // (the seeded Designer is the first, id 1; its own status and so its own
+    // log line) warms the connection, and the unknown Image Collection's 404
+    // and the unknown Designer's 404 are then measured with their statements.
+    client
+        .get(api.url("/v1/designers/1"))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .expect("warm the connection");
     let response = client
         .get(api.url("/v1/image-collections/999999/images"))
         .bearer_auth(KEY)
@@ -275,18 +282,6 @@ async fn every_response_on_both_routers_is_measured_and_logged() {
     )
     .await;
 
-    // The Designer's detail. The first statement with an enum column on a
-    // connection looks the enum types up, which adds a statement and Database
-    // Time that overlaps its own, so a Designer's detail (the seeded Designer
-    // is the first, id 1; its own status and so its own log line) warms the
-    // connection, and the unknown Designer's 404 is then measured with its two
-    // statements.
-    client
-        .get(api.url("/v1/designers/1"))
-        .bearer_auth(KEY)
-        .send()
-        .await
-        .expect("warm the connection");
     let response = client
         .get(api.url("/v1/designers/999999"))
         .bearer_auth(KEY)
