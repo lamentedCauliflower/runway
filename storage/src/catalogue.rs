@@ -1526,7 +1526,64 @@ impl Storage {
         Ok(rows.into_iter().map(image_from_row).collect())
     }
 
-    /// The Image rows the Image detail and the batch share, read from the base
+    /// Up to 100 visible Images by id, each with both Renditions, for
+    /// `GET /v1/images/batch`. An id that is unknown, Hidden or short of a
+    /// Rendition, or under a Hidden or merged-away Image Collection,
+    /// Collection or Designer, is simply absent. The rows come in no order.
+    ///
+    /// One statement over 0039's `image_batch_item`, which holds the join of
+    /// each Image's `feed_image` row (0032) and its Image Collection's
+    /// `feed_image_collection` row, so an id is one probe of one row through
+    /// `image_batch_item_image_id_hash_idx`: 2 blocks. There is no
+    /// `image_visible()` call, no Merge walk and no sort.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the rows cannot be read.
+    pub async fn catalogue_images_batch(
+        &self,
+        ids: &[ImageId],
+    ) -> Result<Vec<CatalogueImage>, Error> {
+        let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
+        let rows = sqlx::query_as!(
+            ImageRow,
+            r#"
+            SELECT b.image_id AS "id!",
+                   b.position::integer AS "position!",
+                   b.image_collection_id AS "image_collection_id!",
+                   b.kind AS "image_collection_kind!: ImageCollectionKind",
+                   b.collection_id AS "collection_id!",
+                   b.designer_id AS "designer_id!",
+                   b.designer_name::text AS "designer_name!",
+                   b.season_year::smallint AS "season_year!",
+                   b.season_term AS "season_term!: SeasonTerm",
+                   b.category AS "category!: Category",
+                   b.gender AS "gender!: Gender",
+                   b.city_id AS "city_id?",
+                   b.city_name::text AS "city_name",
+                   b.city_country::text AS "city_country",
+                   b.thumbnail_sha256::bytea AS "thumbnail_sha256!",
+                   b.thumbnail_width::integer AS "thumbnail_width!",
+                   b.thumbnail_height::integer AS "thumbnail_height!",
+                   b.thumbnail_byte_size::bigint AS "thumbnail_byte_size!",
+                   b.thumbnail_content_type::text AS "thumbnail_content_type!",
+                   b.full_sha256::bytea AS "full_sha256!",
+                   b.full_width::integer AS "full_width!",
+                   b.full_height::integer AS "full_height!",
+                   b.full_byte_size::bigint AS "full_byte_size!",
+                   b.full_content_type::text AS "full_content_type!"
+              FROM unnest($1::bigint[]) AS u (id)
+              JOIN image_batch_item b ON b.image_id = u.id
+            "#,
+            &ids
+        )
+        .fetch_all(&mut *self.connection().await?)
+        .await
+        .map_err(Error::database("reading a batch of Images"))?;
+        Ok(rows.into_iter().map(image_from_row).collect())
+    }
+
+    /// The Image rows the Image detail and the covers share, read from the base
     /// tables: the Image filter selects one or more Images. The Image
     /// Collection filter and `after` are for a list; the Image Collection's own
     /// list reads 0032's stored rows instead and no longer passes them.

@@ -575,7 +575,7 @@ pub async fn hide_image(env: &TestEnv, image_id: i64) {
         .expect("hide the Image");
 }
 
-async fn seed_admin(env: &TestEnv) -> i64 {
+pub async fn seed_admin(env: &TestEnv) -> i64 {
     sqlx::query_scalar(
         "INSERT INTO admin (login, password_hash) VALUES ('tester', $1::text)
          ON CONFLICT (login) DO UPDATE SET login = EXCLUDED.login RETURNING id",

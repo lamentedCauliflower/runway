@@ -466,7 +466,7 @@ pub async fn images_batch(
     let ids = batch_ids(query.ids.as_deref())?;
     let found = state
         .storage
-        .catalogue_images(&ids)
+        .catalogue_images_batch(&ids)
         .await
         .map_err(|error| ApiError::internal(error.into()))?;
     let mut found: HashMap<ImageId, CatalogueImage> =
